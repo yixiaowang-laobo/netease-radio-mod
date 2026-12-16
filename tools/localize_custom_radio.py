@@ -20,6 +20,9 @@ r"""GTA6 Custom Radio 插件补丁工具：菜单汉化 + 稳定性补丁（原�
   4. 稳定期 fresh 门限 80ms -> 400ms（cave；修偶现吞键）
   5. pause_row::install 入口 ret（撤暂停菜单「网络电台设置」入口，修设置串页）
   6. shuffle 键响应禁用（je→jmp）：控制面板「显示歌词 Y」行借用 shuffle 绑定（radio.ini pad_shuffle=Y）
+  7. 电台时钟续播禁用（jbe→jmp）：首次打开 / 从别的电台切回网易云电台时歌曲从头播（歌词从 0 对上）
+  8. 快进快退禁用（seek_by 入口 ret）：LT/RT 与键盘 O/U 不再快进快退
+  9. 控制面板隐藏「快进 / 快退」两行（4 条 lea 指向空串 + radio.ini key_scrub_fwd= / key_scrub_back= 留空）
 """
 import argparse
 import hashlib
@@ -629,12 +632,49 @@ def apply_all(data):
     if bytes(new[SHUF_OFF - 2:SHUF_OFF + 4]) == b"\x84\xdb\x74\x3a\x80\x3d" and new[SHUF_OFF] == 0x74:
         new[SHUF_OFF] = 0xEB
         shuffle_disabled = True
+    # 禁用「电台时钟」续播（切回网易云电台时歌曲从头播，歌词才能从 0 对上）：
+    # radio_engine.cpp worker() 里 `if (clock_skip_s > 0 && !is_stream(st)) { ...src->seek(clock_skip_s)... }`
+    # 编译为 VA 0x18009063c `comisd xmm9, xmm12` + VA 0x180090641 `0F 86 rel32`(jbe 0x180090825)。
+    # 把 jbe 改成 jmp（同目标），该块永不执行 → 首次打开 / 从别的电台切回来都从 0 开始播。
+    CLOCK_OFF = 0x8FA41   # VA 0x180090641
+    clock_disabled = False
+    if bytes(new[CLOCK_OFF:CLOCK_OFF + 6]) == b"\x0f\x86\xde\x01\x00\x00":
+        new[CLOCK_OFF:CLOCK_OFF + 6] = b"\xe9\xdf\x01\x00\x00\x90"
+        clock_disabled = True
+    # 禁用快进/快退（LT/RT 与键盘 O/U）：RadioEngine::seek_by()（VA 0x18008bfc0 -> file 0x8B3C0，
+    # 唯一调用点 plugin.cpp `else if(seek) g_engine.seek_by(seek*1000)`）入口直接 ret。
+    SEEK_OFF = 0x8B3C0
+    seek_disabled = False
+    if bytes(new[SEEK_OFF:SEEK_OFF + 7]) == b"\x4c\x63\x81\xc8\x02\x00\x00":
+        new[SEEK_OFF] = 0xC3
+        seek_disabled = True
+    # 控制面板隐藏「快进 / 快退」两行：controls_list() 里这两行的按钮名是写死的 "RT"/"R2"、"LT"/"L2"
+    # （bind() 只有在 key>0 或按钮名非空时才加行）。把这 4 条 lea 的目标改成空串（"RT" 的结尾 NUL，
+    # VA 0x180170c02），再配合 radio.ini 的 key_scrub_fwd= / key_scrub_back= 留空 → 两行不再出现。
+    EMPTY_VA = 0x180170C02
+    ROW_LEAS = [   # (文件偏移, 期望的 7 字节)
+        (0x5E3D5, b"\x48\x8d\x0d\x24\x1c\x11\x00"),   # VA 0x18005efd5  lea rcx,[rip+...] -> "RT"
+        (0x5E3DC, b"\x48\x8d\x1d\x21\x1c\x11\x00"),   # VA 0x18005efdc  lea rbx,[rip+...] -> "R2"
+        (0x5E447, b"\x48\x8d\x0d\xba\x1b\x11\x00"),   # VA 0x18005f047  lea rcx,[rip+...] -> "LT"
+        (0x5E44E, b"\x48\x8d\x1d\xb7\x1b\x11\x00"),   # VA 0x18005f04e  lea rbx,[rip+...] -> "L2"
+    ]
+    rows_hidden = 0
+    for off, expect in ROW_LEAS:
+        if bytes(new[off:off + 7]) != expect:
+            continue
+        va = 0x180000000 + off + 0xC00
+        disp = EMPTY_VA - (va + 7)
+        new[off + 3:off + 7] = disp.to_bytes(4, "little", signed=True)
+        rows_hidden += 1
     new = bytes(new)
     print("  HUD 超时补丁: %s" % ("120ms -> 400ms" if timeout_fixed else "未应用（字节不匹配/插件版本可能已变）"))
     print("  轮盘输入门限补丁: %d/2 处 (120ms -> 400ms, cave)" % input_fixed)
     print("  稳定期 fresh 门限补丁: %s" % ("80ms -> 400ms（偶现吞键修复）" if fresh_fixed else "未应用（字节不匹配）"))
     print("  暂停菜单入口补丁: %s" % ("已禁用 pause_row::install（设置串页修复）" if pause_disabled else "未应用（字节不匹配/插件版本可能已变）"))
     print("  shuffle 键禁用补丁: %s" % ("已禁用（控制面板「显示歌词 Y」行借用 shuffle 绑定）" if shuffle_disabled else "未应用（字节不匹配/插件版本可能已变）"))
+    print("  电台时钟续播禁用补丁: %s" % ("已禁用（首次打开/切回网易云电台都从头播）" if clock_disabled else "未应用（字节不匹配/插件版本可能已变）"))
+    print("  快进快退禁用补丁: %s" % ("已禁用 seek_by（LT/RT 与键盘 O/U 不再快进快退）" if seek_disabled else "未应用（字节不匹配/插件版本可能已变）"))
+    print("  控制面板快进/快退行隐藏: %d/4 处" % rows_hidden)
     if fails:
         print("  [空间不足，未替换] %d 条:" % len(fails))
         for old, newtxt, lo, ln, av in fails:
