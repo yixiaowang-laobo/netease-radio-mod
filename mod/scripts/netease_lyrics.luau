@@ -35,6 +35,7 @@ local STORAGE_KEY = "lyrics_on"
 local STORAGE_LABEL_KEY = "lyrics_label_id"   -- 上次识别到的歌曲文字标签 id（热重载后直接命中）
 local PROBE_INTERVAL = 0.15     -- 歌曲名探测间隔（秒）
 local PAUSE_STALL = 0.5         -- MISC::GET_GAME_TIMER 在墙钟上停走超过这么久 = 游戏暂停（暂停菜单/加载）
+local RESTART_AWAY = 3.2        -- 离开网易云电台这么久（秒，游戏运行且未暂停）再切回来：插件会从头重播，歌词归零
 local LABEL_BUF_SIZE = 256      -- VISE::_GET_TEXT_LABEL 输出缓冲（最大 255 字节）
 
 -- GTA6 主题色：霓虹粉 → 橙（VI 的粉橙渐变 + 白字）
@@ -90,6 +91,7 @@ local state = {
     gt = nil,           -- 上一帧 MISC::GET_GAME_TIMER（只用来判断暂停）
     gt_at = nil,        -- 游戏时钟最后一次变化时的墙钟时间（vise.time.clock）
     paused = false,     -- 游戏暂停（暂停菜单/加载）：冻结歌词时间
+    away_s = 0.0,       -- 不在网易云电台且游戏未暂停的累计秒数（对齐插件 away_s；>=3s 切回来会重播）
     draw_fail = false,
     hud_err = false,
     lib_missing = false,
@@ -330,12 +332,23 @@ vise.on_tick(function(dt)
         dt_real = 0.5
     end
 
-    -- 电台切换检测：从别的电台切回网易云电台时，插件会从头重播当前这首歌（asi 补丁禁用了
-    -- 「电台时钟」续播），歌词时间必须归零；切走时保留（radio_clock=0，插件在原地等）。
+    -- 电台切换检测：插件的「电台时钟」（radio.ini radio_clock=1）会累计你不在听的时间
+    -- （游戏运行、未暂停时才算），离开 >= 3 秒再切回网易云电台时插件会从头重播当前这首歌
+    -- （asi 补丁 11 把恢复位置 target 改成 0）→ 歌词时间跟着归零；
+    -- 离开不足 3 秒时插件是原地继续，歌词保持冻结后的时间（不能归零，否则歌词会比声音慢）。
     local on_custom_now = station_hash() == CUSTOM_HASH
     if on_custom_now and not state.on_custom then
-        state.t = 0.0
-        pcall(vise.log, "[netease-lyrics] back on Custom: song restarts -> t=0")
+        local away = state.away_s or 0.0
+        if away >= RESTART_AWAY then
+            state.t = 0.0
+            pcall(vise.log, string.format("[netease-lyrics] back on Custom after %.1fs away: song restarts -> t=0", away))
+        else
+            pcall(vise.log, string.format("[netease-lyrics] back on Custom after %.1fs away: resume in place", away))
+        end
+        state.away_s = 0.0
+    end
+    if not on_custom_now and not state.paused then
+        state.away_s = (state.away_s or 0.0) + dt_real
     end
     state.on_custom = on_custom_now
 

@@ -23,6 +23,8 @@ r"""GTA6 Custom Radio 插件补丁工具：菜单汉化 + 稳定性补丁（原�
   7. 电台时钟续播禁用（jbe→jmp）：首次打开 / 从别的电台切回网易云电台时歌曲从头播（歌词从 0 对上）
   8. 快进快退禁用（seek_by 入口 ret）：LT/RT 与键盘 O/U 不再快进快退
   9. 控制面板隐藏「快进 / 快退」两行（4 条 lea 指向空串 + radio.ini key_scrub_fwd= / key_scrub_back= 留空）
+ 10. 歌曲进度条两端的 LT/RT 提示隐藏（fm::hud::triggers 两个实例化入口 ret）
+ 11. 离开 >=3 秒再切回网易云电台时从头播（恢复块 target 归零；需 radio.ini radio_clock=1）
 """
 import argparse
 import hashlib
@@ -666,6 +668,28 @@ def apply_all(data):
         disp = EMPTY_VA - (va + 7)
         new[off + 3:off + 7] = disp.to_bytes(4, "little", signed=True)
         rows_hidden += 1
+    # 歌曲进度条两端的 LT/RT 提示也隐藏：overlay.cpp 里两处 `if (s.seek_prompts ...) hud::triggers(...)`
+    # 调用的 fm::hud::triggers（radio_hud.hpp 的模板，void，两个实例化）入口直接 ret。
+    # VA 0x18009fe90（file 0x9F290）与 VA 0x1800a0300（file 0x9F700），原首字节 48 8B C4（mov rax,rsp）。
+    TRIG_OFFS = (0x9F290, 0x9F700)
+    trig_disabled = 0
+    for off in TRIG_OFFS:
+        if bytes(new[off:off + 3]) == b"\x48\x8b\xc4":
+            new[off] = 0xC3
+            trig_disabled += 1
+    # 离开 >= 3 秒再切回网易云电台时「从头播」：radio_engine.cpp worker() 的恢复块
+    #   if (!was_playing && away_s >= 3.0 && clock_on_ && src && src->rate && !is_stream(src_station)) {
+    #       const double adv = away_s; away_s = 0;
+    #       const uint64_t target = played + (uint64_t)(adv * src->rate);   // ← 改成 0
+    #       ... if (src->seek(target)) { played = target; np_pos_ = played; ... } }
+    # 编译为 VA 0x180090bf5 `4D 03 F0`(add r14, r8；r14=target)。改成 `45 31 F6`(xor r14d,r14d)
+    # → target=0 → src->seek(0)、played=0 → 回到网易云电台时歌曲从头播（需 radio.ini radio_clock=1，
+    # 否则 away_s 不累计、这个块不会执行）。游戏暂停/插件暂停期间 away_s 不累计 → 不会误触发。
+    RESUME_OFF = 0x8FFF5   # VA 0x180090bf5
+    resume_restart = False
+    if bytes(new[RESUME_OFF:RESUME_OFF + 3]) == b"\x4d\x03\xf0":
+        new[RESUME_OFF:RESUME_OFF + 3] = b"\x45\x31\xf6"
+        resume_restart = True
     new = bytes(new)
     print("  HUD 超时补丁: %s" % ("120ms -> 400ms" if timeout_fixed else "未应用（字节不匹配/插件版本可能已变）"))
     print("  轮盘输入门限补丁: %d/2 处 (120ms -> 400ms, cave)" % input_fixed)
@@ -675,6 +699,8 @@ def apply_all(data):
     print("  电台时钟续播禁用补丁: %s" % ("已禁用（首次打开/切回网易云电台都从头播）" if clock_disabled else "未应用（字节不匹配/插件版本可能已变）"))
     print("  快进快退禁用补丁: %s" % ("已禁用 seek_by（LT/RT 与键盘 O/U 不再快进快退）" if seek_disabled else "未应用（字节不匹配/插件版本可能已变）"))
     print("  控制面板快进/快退行隐藏: %d/4 处" % rows_hidden)
+    print("  进度条 LT/RT 提示隐藏: %d/2 处" % trig_disabled)
+    print("  切回网易云电台从头播补丁: %s" % ("已应用（恢复块 target 归零；需 radio_clock=1）" if resume_restart else "未应用（字节不匹配/插件版本可能已变）"))
     if fails:
         print("  [空间不足，未替换] %d 条:" % len(fails))
         for old, newtxt, lo, ln, av in fails:
