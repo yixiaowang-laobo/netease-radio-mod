@@ -25,13 +25,16 @@
 --   正在查询」，让它左下角控制面板/进度条一直收不起来。
 --   ⚠ 不要用 AUDIO::_GET_CURRENT_TRACK_TIME 校准进度：实测它返回的秒数不跟着 Custom 电台
 --   的歌走（会停在别的值上把歌词锁死）。
--- 歌词速度微调：呼出电台轮盘（按住十字键左）时 **RT = 加快歌词、LT = 减慢歌词**（每档 ±0.05 秒，
---   范围 ±2 秒，存 storage 跨会话记住）；左侧控制面板对应两行「加快歌词 RT / 减慢歌词 LT」
+-- 歌词速度微调：呼出电台轮盘（按住十字键左）时 **RT = 加快歌词、LT = 减慢歌词**（每档 ±0.1 秒，
+--   范围 ±4 秒）。⚠ **偏移量不跨会话记住，也不跨歌继承**：每次进游戏、以及每次换歌都从 0
+--   （歌词原本的速度）开始，只对当前这一首歌有效 —— 每首歌都从头播，上次调出来的偏移对新歌没有意义。
+--   左侧控制面板对应两行「加快歌词 RT / 减慢歌词 LT」
 --   （radio.ini 的 key_scrub_fwd/back 留空、asi 补丁 9 已撤销 → 面板显示这两行；补丁 8 让 seek_by 直接 ret，
 --   所以 LT/RT 不会再拖动歌曲）。偏移量作用在绘制时间上：t + cfg.offset（正 = 歌词提前/加快）。
 -- 位置 / 大小：单独一个模块 `scripts/lib/netease_lyrics_settings.luau` 管（storage 持久化 +
---   游戏「设置 → 歌词」分区 + F8 overlay 面板 + 键盘 [ / ] 调字号）；本脚本只读 cfg.font / cfg.right /
---   cfg.bottom / cfg.offset / cfg.show。字号只是缩放预渲染的 46px 长条 PNG，放大到 1.4 以上会略微发虚。
+--   游戏「设置 → 显示（Display）标签页末尾」的「歌词」分区）；本脚本只读 cfg.font / cfg.right /
+--   cfg.bottom / cfg.offset / cfg.show。**没有 F8 面板、也没有键盘快捷键**：大小和位置只在设置里调。
+--   字号只是缩放预渲染的 46px 长条 PNG，放大到 1.4 以上会略微发虚。
 -- 长度：单行歌词最长不超过屏宽的 MAX_LINE_FRAC（超出的行自动缩小到刚好放下），避免长句铺满屏幕。
 -- 数据：scripts/lib/netease_lyrics_library.luau 由 tools/lyrics_pregen.py 预生成（全部歌曲的时间轴 +
 --   每行宽度 + 分页 + 查表索引），换歌/换歌单后重新运行预生成（05-预生成歌词.bat / 同步歌单时自动跑）。
@@ -46,7 +49,7 @@ local LABEL_BUF_SIZE = 256      -- VISE::_GET_TEXT_LABEL 输出缓冲（最大 2
 local MAX_DT = 5.0              -- 单帧最多按这么多秒累加（防挂起后一次跳太远；卡顿不再吞时间）
 local KEY_REPEAT = 0.22         -- 按住 LT/RT 时每 0.22s 再调一档
 
--- 「位置 / 大小 / 速度」设置单独一个模块：负责 storage 持久化 + 游戏「设置」里的「歌词」分区 + F8 面板。
+-- 「位置 / 大小」设置单独一个模块：负责 storage 持久化 + 游戏「设置 → 显示」里的「歌词」分区。
 -- 这里只读它的 cfg.font / cfg.right / cfg.bottom / cfg.offset / cfg.show。
 local cfg = nil
 do
@@ -314,6 +317,12 @@ local function probe_song()
     state.song_label = found_id
     if not same_song then
         state.t = 0.0
+        -- 换歌 → 上次用 RT/LT 调出来的歌词速度偏移作废，新歌按原本速度播
+        if type(cfg.reset_offset) == "function" then
+            pcall(cfg.reset_offset, "song change")
+        else
+            cfg.offset = 0.0
+        end
     end
     state.entry, state.entry_idx = lookup(key)
     if state.entry ~= nil then
@@ -399,7 +408,8 @@ vise.on_tick(function(dt)
     end
 
     -- 歌词速度微调：呼出电台轮盘（按住十字键左）时 RT = 加快歌词、LT = 减慢歌词；
-    -- 每档 ±cfg.OFFSET_STEP 秒，按住每 KEY_REPEAT 秒再调一档；偏移量由设置模块持久化（玩家自己校准用）。
+    -- 每档 ±cfg.OFFSET_STEP 秒，按住每 KEY_REPEAT 秒再调一档；
+    -- 偏移量**只对当前这首歌有效**（不写 storage，换歌时 probe_song 会调 cfg.reset_offset 清零）。
     -- 只在网易云电台 + 轮盘打开时生效（和左侧控制面板的「加快歌词 RT / 减慢歌词 LT」两行对应）。
     do
         local dir = 0
@@ -425,17 +435,9 @@ vise.on_tick(function(dt)
         state.font_dir = dir
     end
 
-    -- 字号快捷键 [ / ]（完整调节在「设置 → 歌词」分区和 F8 面板里）
-    if state.on_custom then
-        local ok_s, small = pcall(vise.input.just_pressed, "[")
-        local ok_b, big = pcall(vise.input.just_pressed, "]")
-        local fdir = (ok_b and big) and 1 or ((ok_s and small) and -1 or 0)
-        if fdir ~= 0 and type(cfg.step) == "function" then
-            pcall(cfg.step, "font", fdir)
-        end
-    end
+    -- 字号 / 位置只在游戏「设置 → 显示 → 歌词」分区里调（没有键盘快捷键、没有 F8 面板）
 
-    -- 设置模块每帧：处理「设置行需要重建」+ F8 面板开关
+    -- 设置模块每帧：处理「设置行需要重建」
     if type(cfg.tick) == "function" then
         pcall(cfg.tick)
     end
@@ -627,7 +629,7 @@ local function draw_lyrics()
     -- 文字在长条 PNG 里是右对齐到 text_right（1548），离长条右边缘还有 strip_w - text_right 的空白；
     -- 所以屏幕上文字的右边缘 = 长条左缘 x0 + text_right * 缩放，而不是长条右缘 right。
     -- 染色裁剪和背景底都必须以文字真实边缘为准，否则左边会空出 strip_w - text_right 那一截。
-    -- 字号 = cfg.font（设置页 / F8 面板 / 键盘 [ ] 调）；单行最长不超过屏宽的 MAX_LINE_FRAC：
+    -- 字号 = cfg.font（只在游戏「设置 → 显示 → 歌词」里调）；单行最长不超过屏宽的 MAX_LINE_FRAC：
     -- 某一行的 宽度像素 × 缩放 超过上限时，只把这一行缩小到刚好放下（不裁字、不换行）。
     local max_line_w = sw * MAX_LINE_FRAC
     local function fit(w_px, base)
@@ -792,9 +794,6 @@ end
 
 pcall(function()
     vise.ui.on_hud(function()
-        if type(cfg.draw_panel) == "function" then
-            pcall(cfg.draw_panel)
-        end
         local ok, err = pcall(draw_lyrics)
         if not ok and not state.hud_err then
             state.hud_err = true
