@@ -25,10 +25,13 @@
 --   正在查询」，让它左下角控制面板/进度条一直收不起来。
 --   ⚠ 不要用 AUDIO::_GET_CURRENT_TRACK_TIME 校准进度：实测它返回的秒数不跟着 Custom 电台
 --   的歌走（会停在别的值上把歌词锁死）。
--- 字号：呼出电台轮盘（按住十字键左）时 **RT = 放大歌词、LT = 缩小歌词**（每档 ±0.05，范围 0.60~1.60，
---   存 vise.storage 的 lyrics_font_scale，跨会话记住）；左侧控制面板对应两行「放大歌词 RT / 缩小歌词 LT」
+-- 歌词速度微调：呼出电台轮盘（按住十字键左）时 **RT = 加快歌词、LT = 减慢歌词**（每档 ±0.05 秒，
+--   范围 ±2 秒，存 storage 跨会话记住）；左侧控制面板对应两行「加快歌词 RT / 减慢歌词 LT」
 --   （radio.ini 的 key_scrub_fwd/back 留空、asi 补丁 9 已撤销 → 面板显示这两行；补丁 8 让 seek_by 直接 ret，
---   所以 LT/RT 不会再拖动歌曲）。字号只是缩放预渲染的 46px 长条 PNG，放大到 1.4 以上会略微发虚。
+--   所以 LT/RT 不会再拖动歌曲）。偏移量作用在绘制时间上：t + cfg.offset（正 = 歌词提前/加快）。
+-- 位置 / 大小：单独一个模块 `scripts/lib/netease_lyrics_settings.luau` 管（storage 持久化 +
+--   游戏「设置 → 歌词」分区 + F8 overlay 面板 + 键盘 [ / ] 调字号）；本脚本只读 cfg.font / cfg.right /
+--   cfg.bottom / cfg.offset / cfg.show。字号只是缩放预渲染的 46px 长条 PNG，放大到 1.4 以上会略微发虚。
 -- 长度：单行歌词最长不超过屏宽的 MAX_LINE_FRAC（超出的行自动缩小到刚好放下），避免长句铺满屏幕。
 -- 数据：scripts/lib/netease_lyrics_library.luau 由 tools/lyrics_pregen.py 预生成（全部歌曲的时间轴 +
 --   每行宽度 + 分页 + 查表索引），换歌/换歌单后重新运行预生成（05-预生成歌词.bat / 同步歌单时自动跑）。
@@ -36,19 +39,28 @@
 --       状态存 vise.storage 的 lyrics_on（默认开，跨会话记住）。
 
 local CUSTOM_HASH = 0xF60CF1EA
-local STORAGE_KEY = "lyrics_on"
-local STORAGE_FONT_KEY = "lyrics_font_scale"  -- 用户字号（LT/RT 调，跨会话记住）
 local STORAGE_LABEL_KEY = "lyrics_label_id"   -- 上次识别到的歌曲文字标签 id（热重载后直接命中）
-local PROBE_INTERVAL = 0.15     -- 歌曲名探测间隔（秒）
+local PROBE_INTERVAL = 0.15     -- 完整歌曲名探测间隔（秒）
 local PAUSE_STALL = 0.5         -- MISC::GET_GAME_TIMER 在墙钟上停走超过这么久 = 游戏暂停（暂停菜单/加载）
 local LABEL_BUF_SIZE = 256      -- VISE::_GET_TEXT_LABEL 输出缓冲（最大 255 字节）
 local MAX_DT = 5.0              -- 单帧最多按这么多秒累加（防挂起后一次跳太远；卡顿不再吞时间）
+local KEY_REPEAT = 0.22         -- 按住 LT/RT 时每 0.22s 再调一档
 
--- 字号（LT/RT）
-local FONT_MIN = 0.60
-local FONT_MAX = 1.60
-local FONT_STEP = 0.05
-local FONT_REPEAT = 0.22        -- 按住 LT/RT 时每 0.22s 再调一档
+-- 「位置 / 大小 / 速度」设置单独一个模块：负责 storage 持久化 + 游戏「设置」里的「歌词」分区 + F8 面板。
+-- 这里只读它的 cfg.font / cfg.right / cfg.bottom / cfg.offset / cfg.show。
+local cfg = nil
+do
+    local ok, mod = pcall(require, "netease_lyrics_settings")
+    if ok and type(mod) == "table" then
+        cfg = mod
+        pcall(cfg.load)
+        pcall(cfg.register)
+    end
+end
+if cfg == nil then
+    -- 模块缺失时的兜底（正常不会走到）：只读默认值，保证歌词还能画
+    cfg = { show = true, font = 1.0, right = 0.035, bottom = 0.962, offset = 0.0 }
+end
 
 -- GTA6 主题色：霓虹粉 → 橙（VI 的粉橙渐变 + 白字）
 local PINK = { 0.98, 0.26, 0.56 }
@@ -59,46 +71,11 @@ local STRIP_SCALE = 0.90       -- 长条像素 → 屏幕像素（× s）
 local NEXT_SCALE = 0.62        -- 下一句相对当前句的比例
 local UPCOMING_SCALE = 0.80    -- 间奏/未到第一句时预告的下一句比例
 local PLACEHOLDER_SCALE = 0.78 -- 「暂无歌词」占位比例
-local RIGHT_FRAC = 0.035       -- 右边缘留白（屏宽比例）
-local BOTTOM_FRAC = 0.962      -- 文字块底边（屏高比例）
 local MAX_LINE_FRAC = 0.46     -- 单行歌词最大宽度（屏宽比例）：超出的行自动缩小到刚好放下
 local DIM_ALPHA = 0.34         -- 未唱部分的白色透明度
 local NEXT_ALPHA = 0.52
 local UPCOMING_ALPHA = 0.46
 local PLACEHOLDER_ALPHA = 0.62
-
-local function load_bool(key, fallback)
-    local ok, v = pcall(vise.storage.get, key)
-    if ok and type(v) == "boolean" then
-        return v
-    end
-    return fallback
-end
-
-local function save_bool(key, v)
-    pcall(vise.storage.set, key, v)
-end
-
-local function load_num(key, fallback)
-    local ok, v = pcall(vise.storage.get, key)
-    if ok and type(v) == "number" then
-        return v
-    end
-    return fallback
-end
-
-local function clamp(x, lo, hi)
-    if x < lo then
-        return lo
-    end
-    if x > hi then
-        return hi
-    end
-    return x
-end
-
-local show = load_bool(STORAGE_KEY, true)
-local font_scale = clamp(load_num(STORAGE_FONT_KEY, 1.0), FONT_MIN, FONT_MAX)
 
 -- 预生成的歌词库（全部歌曲打成一个模块）；没生成过/生成失败时为 nil
 local lib = nil
@@ -125,8 +102,8 @@ local state = {
     gt_at = nil,        -- 游戏时钟最后一次变化时的墙钟时间（vise.time.clock）
     paused = false,     -- 游戏暂停（暂停菜单/加载）：冻结歌词时间
     away_s = 0.0,       -- 不在网易云电台且游戏未暂停的累计秒数（只用于日志）
-    font_dir = 0,       -- LT/RT 当前按住方向（-1 缩小 / +1 放大 / 0 无）
-    font_at = 0.0,      -- 上次调字号的时间（按住时按 FONT_REPEAT 重复）
+    font_dir = 0,       -- LT/RT 当前按住方向（-1 减慢 / +1 加快 / 0 无）
+    font_at = 0.0,      -- 上次调 LT/RT 的时间（按住时按 KEY_REPEAT 重复）
     draw_fail = false,
     hud_err = false,
     lib_missing = false,
@@ -411,15 +388,19 @@ vise.on_tick(function(dt)
         end
     end
 
-    -- Y 键开关歌词：只在网易云电台生效
+    -- Y 键开关歌词：只在网易云电台生效（状态交给设置模块，设置页里的「显示歌词」开关同步）
     if state.on_custom and vise.input.pad_just_pressed("Y") then
-        show = not show
-        save_bool(STORAGE_KEY, show)
-        pcall(vise.log, "[netease-lyrics] toggle -> " .. (show and "on" or "off"))
+        if type(cfg.set_show) == "function" then
+            pcall(cfg.set_show, not cfg.show)
+        else
+            cfg.show = not cfg.show
+        end
+        pcall(vise.log, "[netease-lyrics] toggle -> " .. (cfg.show and "on" or "off"))
     end
 
-    -- 字号：呼出电台轮盘（按住十字键左）时 RT = 放大、LT = 缩小；每档 ±FONT_STEP，按住每 FONT_REPEAT 秒再调一档。
-    -- 只在网易云电台 + 轮盘打开时生效（和左侧控制面板的「放大歌词 RT / 缩小歌词 LT」两行对应）。
+    -- 歌词速度微调：呼出电台轮盘（按住十字键左）时 RT = 加快歌词、LT = 减慢歌词；
+    -- 每档 ±cfg.OFFSET_STEP 秒，按住每 KEY_REPEAT 秒再调一档；偏移量由设置模块持久化（玩家自己校准用）。
+    -- 只在网易云电台 + 轮盘打开时生效（和左侧控制面板的「加快歌词 RT / 减慢歌词 LT」两行对应）。
     do
         local dir = 0
         local okw, wheel = pcall(vise.input.pad_is_down, "DPAD_LEFT")
@@ -433,30 +414,55 @@ vise.on_tick(function(dt)
             end
         end
         if dir ~= 0 then
-            local fire = (dir ~= state.font_dir) or (now - (state.font_at or 0.0) >= FONT_REPEAT)
+            local fire = (dir ~= state.font_dir) or (now - (state.font_at or 0.0) >= KEY_REPEAT)
             if fire then
                 state.font_at = now
-                local old = font_scale
-                font_scale = clamp(font_scale + dir * FONT_STEP, FONT_MIN, FONT_MAX)
-                if math.abs(font_scale - old) > 1e-6 then
-                    pcall(vise.storage.set, STORAGE_FONT_KEY, font_scale)
-                    pcall(vise.log, string.format("[netease-lyrics] font scale -> %.2f (%s)",
-                        font_scale, dir > 0 and "RT 放大" or "LT 缩小"))
+                if type(cfg.step) == "function" then
+                    pcall(cfg.step, "offset", dir)
                 end
             end
         end
         state.font_dir = dir
     end
 
-    -- 只在网易云电台时探测当前歌曲；切走时保留上次的歌与计时（切回时 on_tick 已把 t 归零）
+    -- 字号快捷键 [ / ]（完整调节在「设置 → 歌词」分区和 F8 面板里）
+    if state.on_custom then
+        local ok_s, small = pcall(vise.input.just_pressed, "[")
+        local ok_b, big = pcall(vise.input.just_pressed, "]")
+        local fdir = (ok_b and big) and 1 or ((ok_s and small) and -1 or 0)
+        if fdir ~= 0 and type(cfg.step) == "function" then
+            pcall(cfg.step, "font", fdir)
+        end
+    end
+
+    -- 设置模块每帧：处理「设置行需要重建」+ F8 面板开关
+    if type(cfg.tick) == "function" then
+        pcall(cfg.tick)
+    end
+
+    -- 只在网易云电台时探测当前歌曲。
+    -- ⚠ 每帧先快速看一眼「下一首」的标签（id+1）：换歌时插件会把标签写成 9900000+n+1，
+    --   命中就立刻切歌，把识别延迟从「最多 0.15s」压到「最多 1 个 tick」——
+    --   原来这 0.15s 就是「歌词整体偏慢」的固定来源（t 在认出歌的那一刻才归零，而音频已经开始放了）。
+    --   没命中才按 PROBE_INTERVAL 做完整探测（含 0..31 与线性扫描兜底）。
     if state.on_custom then
         if not state.paused then
             state.probe = state.probe + dt_real
-            if state.probe >= PROBE_INTERVAL then
+            local quick = false
+            if state.label_id ~= nil and (now - (state.quick_off_at or 0.0)) > 2.0 then
+                local nid = SONG_LABEL_BASE + ((state.label_id - SONG_LABEL_BASE + 1) % SONG_LABEL_MOD)
+                local okq, s = pcall(song_label, nid, "S")
+                quick = okq and s ~= ""
+            end
+            if quick or state.probe >= PROBE_INTERVAL then
                 state.probe = 0.0
+                local before = state.key
                 local ok, err = pcall(probe_song)
                 if not ok then
                     log_once("probe", "[netease-lyrics] probe error: " .. tostring(err))
+                elseif quick and state.key == before then
+                    -- 快速探测命中但歌没变（残留标签）：先停 2 秒，避免每帧都跑完整探测
+                    state.quick_off_at = now
                 end
             end
         end
@@ -464,7 +470,7 @@ vise.on_tick(function(dt)
         state.probe = PROBE_INTERVAL
     end
 
-    -- 只在网易云电台且游戏未暂停时累加歌曲时间（切走时冻结，切回时 on_tick 归零）。
+    -- 只在网易云电台且游戏未暂停时累加歌曲时间（切走时冻结）。
     if not state.paused and state.on_custom then
         state.t = state.t + dt_real
     end
@@ -536,7 +542,7 @@ end
 -- HUD
 -- ---------------------------------------------------------------------------
 local function draw_lyrics()
-    if not show or not state.on_custom or lib == nil then
+    if not cfg.show or not state.on_custom or lib == nil then
         return
     end
     local ent = state.entry
@@ -558,7 +564,7 @@ local function draw_lyrics()
     end
 
     local nol = ent.nol == true
-    local t = state.t
+    local t = state.t + (tonumber(cfg.offset) or 0.0)   -- 歌词速度偏移：正=提前/加快，负=延后/减慢
 
     -- 每条行数据是 { 时间秒, 行号, 宽度像素 }（数组下标 1/2/3，模块最小化）
     local idx = 0
@@ -615,13 +621,13 @@ local function draw_lyrics()
     local strip_h = tonumber(lib.strip_h) or 3536
     local line_h = tonumber(lib.line_h) or 68
     local text_right = tonumber(lib.text_right) or 1548
-    local right = sw - sw * RIGHT_FRAC
-    local bottom = sh * BOTTOM_FRAC
+    local right = sw - sw * (tonumber(cfg.right) or 0.035)
+    local bottom = sh * (tonumber(cfg.bottom) or 0.962)
 
     -- 文字在长条 PNG 里是右对齐到 text_right（1548），离长条右边缘还有 strip_w - text_right 的空白；
     -- 所以屏幕上文字的右边缘 = 长条左缘 x0 + text_right * 缩放，而不是长条右缘 right。
     -- 染色裁剪和背景底都必须以文字真实边缘为准，否则左边会空出 strip_w - text_right 那一截。
-    -- 字号 = font_scale（LT/RT 调，存 storage）；单行最长不超过屏宽的 MAX_LINE_FRAC：
+    -- 字号 = cfg.font（设置页 / F8 面板 / 键盘 [ ] 调）；单行最长不超过屏宽的 MAX_LINE_FRAC：
     -- 某一行的 宽度像素 × 缩放 超过上限时，只把这一行缩小到刚好放下（不裁字、不换行）。
     local max_line_w = sw * MAX_LINE_FRAC
     local function fit(w_px, base)
@@ -636,7 +642,7 @@ local function draw_lyrics()
     end
     -- ---- 情况 A：有当前句，可带下一句 ----
     if cur ~= nil and not nol then
-        local ds = fit(cur[3], STRIP_SCALE * s * font_scale)
+        local ds = fit(cur[3], STRIP_SCALE * s * (tonumber(cfg.font) or 1.0))
         local rowH = line_h * ds
         local stripW = strip_w * ds
         local stripH = strip_h * ds
@@ -645,7 +651,7 @@ local function draw_lyrics()
         local cur_edge = x0 + text_right * ds
 
         local has_nxt = nxt ~= nil
-        local ds2 = fit(has_nxt and nxt[3] or 0, STRIP_SCALE * NEXT_SCALE * s * font_scale)
+        local ds2 = fit(has_nxt and nxt[3] or 0, STRIP_SCALE * NEXT_SCALE * s * (tonumber(cfg.font) or 1.0))
         local rowH2 = line_h * ds2
         local stripW2 = strip_w * ds2
         local stripH2 = strip_h * ds2
@@ -735,7 +741,7 @@ local function draw_lyrics()
     end
     local scale = nol and PLACEHOLDER_SCALE or UPCOMING_SCALE
     local alpha = nol and PLACEHOLDER_ALPHA or UPCOMING_ALPHA
-    local ds = fit(nxt[3], STRIP_SCALE * scale * s * font_scale)
+    local ds = fit(nxt[3], STRIP_SCALE * scale * s * (tonumber(cfg.font) or 1.0))
     local rowH = line_h * ds
     local stripW = strip_w * ds
     local stripH = strip_h * ds
@@ -786,6 +792,9 @@ end
 
 pcall(function()
     vise.ui.on_hud(function()
+        if type(cfg.draw_panel) == "function" then
+            pcall(cfg.draw_panel)
+        end
         local ok, err = pcall(draw_lyrics)
         if not ok and not state.hud_err then
             state.hud_err = true
