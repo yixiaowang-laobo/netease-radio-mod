@@ -83,6 +83,7 @@ local state = {
     gt = nil,           -- 上一帧 MISC::GET_GAME_TIMER
     gt_at = nil,        -- 游戏时钟最后一次变化时的 clock
     paused = false,     -- 游戏暂停（暂停菜单/加载）：冻结歌词时间
+    seek_logs = 0,      -- 已记录的 seek 日志条数（每次触发记一条，带 rt/lt 原始值，排查用）
     draw_fail = false,
     hud_err = false,
     lib_missing = false,
@@ -174,18 +175,103 @@ local SONG_LABEL_BASE = 9900000
 local SONG_LABEL_MOD = 10000
 local SONG_SCAN_PER_PROBE = 64
 
--- 上次的标签 id 存进 vise.storage：脚本热重载后第一次探测就能命中，不用再从 0 -linear 扫
--- （之前每次从 0 扫 16 个/0.15s，当前歌 id 大时要几秒才出歌词）
+-- 上次的标签 id 存进 vise.storage：脚本热重载（同一局游戏）后第一次探测就能命中。
+-- ⚠ 游戏重启后插件的 n 会从 0 重新数，旧 id 失效——所以 scan_idx 固定从 0 起，
+-- 旧 id 附近找不到时也把 scan_idx 重置回 0，避免从旧偏移一路扫一整圈（10000 个 id ≈ 20 秒）。
 do
     local ok, v = pcall(vise.storage.get, STORAGE_LABEL_KEY)
     if ok and type(v) == "number" and v >= SONG_LABEL_BASE and v < SONG_LABEL_BASE + SONG_LABEL_MOD then
         state.label_id = math.floor(v)
         state.label_saved = state.label_id
-        state.scan_idx = (state.label_id - SONG_LABEL_BASE + 1) % SONG_LABEL_MOD
     end
 end
 
 local MOD32 = 4294967296
+
+-- ---------------------------------------------------------------------------
+-- 游戏曲目时间（AUDIO::_GET_CURRENT_TRACK_TIME）自动验证
+-- ---------------------------------------------------------------------------
+-- 如果游戏对网易云电台的 hash 真的返回「Custom 当前歌曲的已播秒数」，那它是最准的时间源
+-- （任何来源的 LT/RT/拖动 seek 都会自动跟上）。但它也可能是 0 或别的值，所以不能直接信：
+--   1) 先要求 |nt - state.t| <= 3（和当前计时对得上）作为候选；
+--   2) 0.5 秒后 nt 必须跟着真实时间涨了差不多 0.5 秒 → 认定有效，之后以 nt 为准（每 0.25s 采样）；
+--   3) 有效期间 nt 超过 1.5 秒没变化 → 认定不可信，本曲永久放弃，回到「真实时钟 + LT/RT 模拟」。
+-- 切歌时重置重新验证。
+local native = { next_at = 0.0, cand_nt = nil, cand_t = 0.0, ok = false, bad = false, last_nt = -1.0, last_t = 0.0 }
+
+local function native_reset()
+    native.cand_nt = nil
+    native.ok = false
+    native.bad = false
+    native.last_nt = -1.0
+    native.next_at = 0.0
+end
+
+local function native_track_time()
+    if native.bad then
+        return nil
+    end
+    local ok, v = pcall(vise.native.call, "AUDIO::_GET_CURRENT_TRACK_TIME", "u32->f32", CUSTOM_HASH)
+    if not ok then
+        native.bad = true
+        log_once("ntime_err", "[netease-lyrics] track time native error: " .. tostring(v))
+        return nil
+    end
+    if type(v) == "number" and v > 0.0 and v < 36000.0 then
+        return v
+    end
+    return nil
+end
+
+local function sync_native_time(now)
+    if native.bad or now < native.next_at then
+        return
+    end
+    native.next_at = now + 0.25
+    local nt = native_track_time()
+    if nt == nil then
+        native.cand_nt = nil
+        if native.ok then
+            native.ok = false
+            native.last_nt = -1.0
+        end
+        return
+    end
+    if native.ok then
+        if nt == native.last_nt then
+            if now - native.last_t > 1.5 then
+                native.ok = false
+                native.bad = true
+                pcall(vise.log, "[netease-lyrics] native track time stalled -> ignored")
+            end
+            return
+        end
+        native.last_nt = nt
+        native.last_t = now
+        state.t = nt
+        return
+    end
+    if native.cand_nt == nil then
+        if math.abs(nt - state.t) <= 3.0 then
+            native.cand_nt = nt
+            native.cand_t = now
+        end
+        return
+    end
+    local el = now - native.cand_t
+    if el >= 0.5 then
+        local diff = math.abs((nt - native.cand_nt) - el)
+        if diff <= math.max(0.6, el * 0.45) then
+            native.ok = true
+            native.last_nt = nt
+            native.last_t = now
+            state.t = nt
+            pcall(vise.log, "[netease-lyrics] native track time verified -> syncing (nt=" .. string.format("%.2f", nt) .. ")")
+        else
+            native.cand_nt = nil
+        end
+    end
+end
 local bit_bxor, bit_lshift, bit_rshift = bit32.bxor, bit32.lshift, bit32.rshift
 
 -- 与游戏 / Custom Radio 相同的 joaat（ASCII 大小写不敏感；这里只用于「数字+S/A」短串）。
@@ -219,8 +305,7 @@ local function probe_song()
             pcall(vise.log, "[netease-lyrics] library missing: run tools/lyrics_pregen.py (05-预生成歌词.bat)")
         end
         return
-    end
-    local title, artist, found_id = "", "", nil
+    end    local title, artist, found_id = "", "", nil
     -- 1) 从上次找到的 id 往后看几个（每换一首歌 n+1）
     if state.label_id ~= nil then
         for step = 0, 6 do
@@ -234,6 +319,7 @@ local function probe_song()
         end
         if found_id == nil then
             state.label_id = nil
+            state.scan_idx = 0
         end
     end
     -- 2) 还不知道 / 上次的已经失效：从扫描指针线性扫一小段
@@ -269,6 +355,7 @@ local function probe_song()
     end
     state.key = key
     state.t = 0.0
+    native_reset()
     state.entry, state.entry_idx = lookup(key)
     if state.entry ~= nil then
         pcall(vise.log, "[netease-lyrics] song: " .. key .. " -> entry " .. tostring(state.entry_idx)
@@ -334,8 +421,11 @@ local function seek_update(now, apply)
     if state.t < 0 then
         state.t = 0.0
     end
-    log_once("seek" .. tostring(dir), "[netease-lyrics] seek " .. (dir > 0 and "forward" or "back")
-        .. " " .. tostring(sec) .. "s -> t=" .. string.format("%.1f", state.t))
+    if state.seek_logs < 80 then
+        state.seek_logs = state.seek_logs + 1
+        pcall(vise.log, string.format("[netease-lyrics] seek %s %ds (rt=%.3f lt=%.3f) t=%.1f",
+            dir > 0 and "forward" or "back", sec, rt, lt, state.t))
+    end
 end
 
 vise.on_tick(function(dt)
@@ -399,6 +489,9 @@ vise.on_tick(function(dt)
         else
             state.t = state.t + real_dt
             seek_update(now, true)
+            if state.on_custom then
+                sync_native_time(now)
+            end
         end
     end
 end)
