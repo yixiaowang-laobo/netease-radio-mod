@@ -10,10 +10,12 @@
 -- 歌曲识别：每 0.15s 用 VISE::_GET_TEXT_LABEL 读 Custom Radio 写进游戏文字表的歌名/歌手标签
 --   （joaat("9900000+n" + "S"/"A")，n 每换一首 +1；见下方 probe_song 注释），
 --   按「歌手 - 歌名」查 scripts/lib/netease_lyrics_library.luau；
---   歌名一变就重置计时，用 vise.time.clock() 的真实时间画进度（不依赖任何后台进程）。
+--   歌名一变就重置计时，用 vise.time.clock()（墙钟/单调时钟，1:1 真实时间）画进度（不依赖任何后台进程）。
 --   进度同步：轮盘打开时手柄 LT/RT 快退/快进由 Custom Radio 插件处理（轻按 ±1s、深按 ±5s、
 --   按住每 250ms 一次），本脚本读同一组扳机输入把 state.t 按相同规则步进；
---   游戏暂停（暂停菜单，GET_GAME_TIMER 停走）时冻结计时，恢复后继续。
+--   游戏暂停（暂停菜单/加载/过场：MISC::GET_GAME_TIMER 在墙钟上停走超过 0.5s）时冻结计时。
+--   ⚠ 计时不要用 MISC::GET_GAME_TIMER：按住十字键左打开电台轮盘时游戏会减速（时间膨胀），
+--   游戏时钟变慢 → 歌词跟着变慢/停住，而歌是正常播的。GET_GAME_TIMER 只用于判断暂停。
 --   ⚠ 不要定时调用 AUDIO::_FIND_ENTITY_RADIO_SONG_TEXT：会被 Custom Radio 当成「音箱界面
 --   正在查询」，让它左下角控制面板/进度条一直收不起来。
 --   ⚠ 不要用 AUDIO::_GET_CURRENT_TRACK_TIME 校准进度：实测它返回的秒数不跟着 Custom 电台
@@ -27,7 +29,7 @@ local CUSTOM_HASH = 0xF60CF1EA
 local STORAGE_KEY = "lyrics_on"
 local STORAGE_LABEL_KEY = "lyrics_label_id"   -- 上次识别到的歌曲文字标签 id（热重载后直接命中）
 local PROBE_INTERVAL = 0.15     -- 歌曲名探测间隔（秒）
-local PAUSE_SAME_TICKS = 3      -- MISC::GET_GAME_TIMER 连续这么多个 tick 没变 = 游戏暂停（~0.1-0.15s）
+local PAUSE_STALL = 0.5         -- MISC::GET_GAME_TIMER 在墙钟上停走超过这么久 = 游戏暂停（暂停菜单/加载）
 local LABEL_BUF_SIZE = 256      -- VISE::_GET_TEXT_LABEL 输出缓冲（最大 255 字节）
 
 -- GTA6 主题色：霓虹粉 → 橙（VI 的粉橙渐变 + 白字）
@@ -80,8 +82,8 @@ local state = {
     label_saved = nil,  -- 上次写进 vise.storage 的标签 id
     scan_idx = 0,       -- 找标签时的线性扫描指针（0..9999）
     last_clock = nil,   -- 上一帧的 vise.time.clock（真实经过时间）
-    gt = nil,           -- 上一帧 MISC::GET_GAME_TIMER
-    gt_same = 0,        -- 游戏时钟连续没变的 tick 数（判断暂停）
+    gt = nil,           -- 上一帧 MISC::GET_GAME_TIMER（只用来判断暂停）
+    gt_at = nil,        -- 游戏时钟最后一次变化时的墙钟时间（vise.time.clock）
     paused = false,     -- 游戏暂停（暂停菜单/加载）：冻结歌词时间
     seek_logs = 0,      -- 已记录的 seek 日志条数（每次触发记一条，带 rt/lt 原始值，排查用）
     draw_fail = false,
@@ -189,90 +191,6 @@ end
 
 local MOD32 = 4294967296
 
--- ---------------------------------------------------------------------------
--- 游戏曲目时间（AUDIO::_GET_CURRENT_TRACK_TIME）自动验证
--- ---------------------------------------------------------------------------
--- 如果游戏对网易云电台的 hash 真的返回「Custom 当前歌曲的已播秒数」，那它是最准的时间源
--- （任何来源的 LT/RT/拖动 seek 都会自动跟上）。但它也可能是 0 或别的值，所以不能直接信：
---   1) 先要求 |nt - state.t| <= 3（和当前计时对得上）作为候选；
---   2) 0.5 秒后 nt 必须跟着真实时间涨了差不多 0.5 秒 → 认定有效，之后以 nt 为准（每 0.25s 采样）；
---   3) 有效期间 nt 超过 1.5 秒没变化 → 认定不可信，本曲永久放弃，回到「真实时钟 + LT/RT 模拟」。
--- 切歌时重置重新验证。
-local native = { next_at = 0.0, cand_nt = nil, cand_t = 0.0, ok = false, bad = false, last_nt = -1.0, last_t = 0.0 }
-
-local function native_reset()
-    native.cand_nt = nil
-    native.ok = false
-    native.bad = false
-    native.last_nt = -1.0
-    native.next_at = 0.0
-end
-
-local function native_track_time()
-    if native.bad then
-        return nil
-    end
-    local ok, v = pcall(vise.native.call, "AUDIO::_GET_CURRENT_TRACK_TIME", "u32->f32", CUSTOM_HASH)
-    if not ok then
-        native.bad = true
-        log_once("ntime_err", "[netease-lyrics] track time native error: " .. tostring(v))
-        return nil
-    end
-    if type(v) == "number" and v > 0.0 and v < 36000.0 then
-        return v
-    end
-    return nil
-end
-
-local function sync_native_time(now)
-    if native.bad or now < native.next_at then
-        return
-    end
-    native.next_at = now + 0.25
-    local nt = native_track_time()
-    if nt == nil then
-        native.cand_nt = nil
-        if native.ok then
-            native.ok = false
-            native.last_nt = -1.0
-        end
-        return
-    end
-    if native.ok then
-        if nt == native.last_nt then
-            if now - native.last_t > 1.5 then
-                native.ok = false
-                native.bad = true
-                pcall(vise.log, "[netease-lyrics] native track time stalled -> ignored")
-            end
-            return
-        end
-        native.last_nt = nt
-        native.last_t = now
-        state.t = nt
-        return
-    end
-    if native.cand_nt == nil then
-        if math.abs(nt - state.t) <= 3.0 then
-            native.cand_nt = nt
-            native.cand_t = now
-        end
-        return
-    end
-    local el = now - native.cand_t
-    if el >= 0.5 then
-        local diff = math.abs((nt - native.cand_nt) - el)
-        if diff <= math.max(0.6, el * 0.45) then
-            native.ok = true
-            native.last_nt = nt
-            native.last_t = now
-            state.t = nt
-            pcall(vise.log, "[netease-lyrics] native track time verified -> syncing (nt=" .. string.format("%.2f", nt) .. ")")
-        else
-            native.cand_nt = nil
-        end
-    end
-end
 local bit_bxor, bit_lshift, bit_rshift = bit32.bxor, bit32.lshift, bit32.rshift
 
 -- 与游戏 / Custom Radio 相同的 joaat（ASCII 大小写不敏感；这里只用于「数字+S/A」短串）。
@@ -372,7 +290,6 @@ local function probe_song()
     end
     state.key = key
     state.t = 0.0
-    native_reset()
     state.entry, state.entry_idx = lookup(key)
     if state.entry ~= nil then
         pcall(vise.log, "[netease-lyrics] song: " .. key .. " -> entry " .. tostring(state.entry_idx)
@@ -446,51 +363,47 @@ local function seek_update(now, apply)
 end
 
 vise.on_tick(function(dt)
-    -- 时间基准：MISC::GET_GAME_TIMER（毫秒，真实 1:1；暂停菜单/加载/过场时停走）。
-    -- ⚠ 不能用 vise.time.clock() 当墙钟：它是 Luau 的 os.clock（本进程 CPU 时间），
-    --   游戏占空比低时走得比真实时间慢 → 歌词越走越慢、LT/RT 的 250ms 重复也变慢（歌词偏慢的原因）。
-    --   VISE 的 on_tick 的 dt 也不行（tick 低于 60Hz 时被截断）。两处都只作 fallback。
-    local gt = ncall("MISC::GET_GAME_TIMER", "->i32")
+    -- 时间基准：vise.time.clock()（墙钟/单调时钟，1:1 真实时间，含等待时间；Windows 下 Luau 的
+    --   os.clock 是进程起算的墙钟，不受游戏时间缩放影响）。
+    -- ⚠ 不要用 MISC::GET_GAME_TIMER 累加时间：按住十字键左打开电台轮盘时游戏会减速（时间膨胀），
+    --   游戏时钟变慢 → 歌词跟着变慢/停住，而歌照样正常播（实测）。它只用来判断「真暂停」。
+    --   on_tick 的 dt 在 tick 低于 60Hz 时会被截断，只在 clock 不可用时 fallback。
     local now = 0.0
-    local dt_real = 0.0
+    local okc, c = pcall(vise.time.clock)
+    if okc and type(c) == "number" then
+        now = c
+    else
+        local d = (type(dt) == "number" and dt > 0 and dt < 0.5) and dt or (1.0 / 60.0)
+        now = (state.last_clock or 0.0) + d
+    end
+    local dt_real = now - (state.last_clock or now)
+    state.last_clock = now
+    if dt_real < 0 then
+        dt_real = 0.0
+    elseif dt_real > 0.5 then
+        dt_real = 0.5
+    end
+
+    state.on_custom = station_hash() == CUSTOM_HASH
+
+    -- 暂停检测：暂停菜单/加载/过场时游戏时钟不再前进；按墙钟算它多久没变过。
+    -- 轮盘打开期间游戏可能减速甚至停走（时间膨胀），此时把参考时间刷成现在，不算暂停。
+    local gt = ncall("MISC::GET_GAME_TIMER", "->i32")
     if type(gt) == "number" then
-        if state.gt ~= nil and gt ~= state.gt then
-            local d = gt - state.gt
-            if d < 0 then
-                d = d + 4294967296
-            end
-            dt_real = d / 1000.0
-            if dt_real > 2.0 then
-                dt_real = 2.0
-            end
-        end
         if state.gt == nil or gt ~= state.gt then
             state.gt = gt
-            state.gt_same = 0
-        else
-            state.gt_same = state.gt_same + 1
+            state.gt_at = now
         end
-        now = gt / 1000.0
-        -- 暂停：游戏时钟连续几个 tick 没变（正常每个 tick 都会前进）——暂停菜单/加载/过场，
-        -- 和插件 g_game_paused 一致；期间冻结 state.t、不探测、不响应 LT/RT。
-        local paused = state.gt_same >= PAUSE_SAME_TICKS
+        local ok_w, wheel = pcall(vise.input.pad_is_down, "DPAD_LEFT")
+        if ok_w and wheel then
+            state.gt_at = now
+        end
+        local paused = state.gt_at ~= nil and (now - state.gt_at) > PAUSE_STALL
         if paused ~= state.paused then
             state.paused = paused
             pcall(vise.log, "[netease-lyrics] game " .. (paused and "paused (lyrics frozen)" or "resumed"))
         end
-    else
-        local okc, c = pcall(vise.time.clock)
-        now = (okc and type(c) == "number") and c or 0.0
-        dt_real = now - (state.last_clock or now)
-        if dt_real < 0 then
-            dt_real = 0.0
-        elseif dt_real > 0.5 then
-            dt_real = 0.5
-        end
-        state.last_clock = now
     end
-
-    state.on_custom = station_hash() == CUSTOM_HASH
 
     -- Y 键开关歌词：只在网易云电台生效
     if state.on_custom and vise.input.pad_just_pressed("Y") then
@@ -521,9 +434,6 @@ vise.on_tick(function(dt)
         else
             state.t = state.t + dt_real
             seek_update(now, true)
-            if state.on_custom then
-                sync_native_time(now)
-            end
         end
     end
 end)
@@ -800,6 +710,32 @@ local function draw_lyrics()
         clip_push(x0, top - 2 * s, stripW, rowH + 4 * s)
         draw_img(path, x0, top - row_in * rowH, stripW, stripH, 1, 1, 1, alpha)
         clip_pop()
+    end
+
+    -- 前奏/间奏里的细进度条：从上一句到下一句之间随时间从左往右填满。长时间只有一句预告时
+    -- 也能看出进度在走（不会像卡住不动）。
+    if not nol then
+        local gap_start = 0.0
+        if idx >= 1 and type(lines[idx]) == "table" and type(lines[idx][1]) == "number" then
+            gap_start = lines[idx][1]
+        end
+        local t_next = tonumber(nxt[1]) or 0.0
+        local frac = 0.0
+        if t_next > gap_start then
+            frac = (t - gap_start) / (t_next - gap_start)
+            if frac < 0 then
+                frac = 0.0
+            elseif frac > 1 then
+                frac = 1.0
+            end
+        end
+        local bh = math.max(2.0, 3.0 * s)
+        local bx = back_x + padL
+        local by = top + rowH + padV * 0.45
+        draw_rect(bx, by, w, bh, 1.0, 1.0, 1.0, 0.16, bh * 0.5)
+        if frac > 0.002 and w > 0 then
+            draw_rect(bx, by, math.max(bh, w * frac), bh, PINK[1], PINK[2], PINK[3], 0.95, bh * 0.5)
+        end
     end
 end
 
