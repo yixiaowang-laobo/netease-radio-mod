@@ -14,7 +14,7 @@
    - 自动装 Python 依赖 → 自动探测 runner 并部署 Mod → 自动同步歌单
    - 没装 Python 时会自动打开 python.org 下载页（安装时勾选 `Add python.exe to PATH`，装完重新双击）
 4. 双击 `03-启动游戏+同步.bat`（或手动开 VODKA 启动器）→ 上车 → 电台轮盘 → 「网易云电台」
-   - 想用歌词：双击一次 `05-启动歌词服务.bat`（后台常驻，重复运行不会多开）；之后在游戏里电台为「网易云电台」时按手柄 **Y** 开关歌词。用 `03-启动游戏+同步.bat` 进游戏会自动带起歌词服务。
+   - 歌词在同步歌单时会自动预生成（全部歌曲的歌词时间轴打包进 `<runner>\scripts\lib\netease_lyrics_library.luau` + 歌词长条图 `<runner>\scripts\lyrics\*.png`），**不需要任何后台服务**；之后在游戏里电台为「网易云电台」时按手柄 **Y** 开关歌词。换过歌后可双击 `05-预生成歌词.bat` 重新生成。
 
 ## 从 Git 仓库安装（和压缩包等价）
 
@@ -29,7 +29,7 @@ python tools\sync_radio.py            # 读取本机网易云客户端登录态�
 
 - 仓库里**不含任何账号 cookie / 缓存 / 歌曲**：`tools\config.json` 由安装器从 `config.example.json` 生成，运行时读你本机网易云客户端的登录态
 - 歌曲池数量在 `tools\config.json` 的 `game_radio.pool_tracks`（默认 30，可改 100 或更多）
-- 依赖同下方第 1 步：`requests` `mutagen` `cryptography`
+- 依赖同下方第 1 步：`requests` `mutagen` `cryptography` `pillow`（pillow 用来渲染歌词长条图）
 - 进游戏验证：电台轮盘 → 「网易云电台」（按键 X/B=下一首、十字键上=音量加、十字键下=音量减）
 
 ---
@@ -99,10 +99,10 @@ python tools\sync_radio.py            # 读取本机网易云客户端登录态�
 运行 `python --version`，需要 Python 3.8+。若没有，先安装 Python（勾选 Add to PATH），再装依赖：
 
 ```
-python -m pip install requests mutagen cryptography -i https://mirrors.cloud.tencent.com/pypi/simple/
+python -m pip install requests mutagen cryptography pillow -i https://mirrors.cloud.tencent.com/pypi/simple/
 ```
 
-只要这三个包：`requests`（网易云接口）、`mutagen`（写歌曲标签）、`cryptography`（解密客户端 cookie）。**不需要** pygame / pystray / pycaw 等外挂播放器依赖。
+只要这四个包：`requests`（网易云接口）、`mutagen`（写/读歌曲标签）、`cryptography`（解密客户端 cookie）、`pillow`（渲染歌词长条图）。**不需要** pygame / pystray / pycaw 等外挂播放器依赖。
 
 ### 第 2 步：安装 Mod（自动探测路径）
 
@@ -159,7 +159,9 @@ python tools\sync_radio.py
 音量调节在车内生效（音量属于车载电台），每次 ±0.1，跨会话记住。首次按键会写 `<runner>\vise.log`
 （搜 `[radio-pad]`），可用于排错。
 
-**歌词**（`mod\scripts\netease_lyrics.luau` + 后台 `tools\lyrics_daemon.py`）：当前电台是「网易云电台」时按手柄 **Y** 打开/关闭歌词（**仅限网易云电台**；别的电台按 Y 无效），开关状态跨会话记住（默认开）。显示在**屏幕右下角**（VISE overlay 自绘）：当前句大字，已唱过的部分按本句时长从左到右染成 GTA6 霓虹粉（卡拉OK 进度），未唱部分是暗白色；下面一行是下一句（小一号半透明）；左边一条粉→橙渐变强调条，背后一块半透明深色圆角底；间奏空行时只暗色预告下一句。歌词服务监听 `radio.log` 的 `[Local Music]` 换歌行，查网易云歌词后用 PIL 预渲染成透明长条 PNG（`<runner>\scripts\lyrics\<id>_pN.png`，白字黑描边），并重写 `<runner>\scripts\lib\netease_lyrics_data.luau`（行时间表+每行宽度+分页；VISE 自动热重载；`--prewarm` 已预生成歌池全部 PNG；`tools\lyrics_cache.json` 缓存，开头「作词/作曲…」制作信息已过滤）；服务没运行就没有歌词数据（不影响电台播放），测前先双击一次 `05-启动歌词服务.bat`。排错：`tools\lyrics_daemon.log`、`<runner>\vise.log`（搜 `[netease-lyrics]`）。
+**歌词**（`mod\scripts\netease_lyrics.luau` + 预生成脚本 `tools\lyrics_pregen.py`，**不需要任何后台常驻进程**）：当前电台是「网易云电台」时按手柄 **Y** 打开/关闭歌词（**仅限网易云电台**；别的电台按 Y 无效），开关状态跨会话记住（默认开）。显示在**屏幕右下角**（VISE overlay 自绘）：当前句大字，已唱过的部分按本句时长从左到右染成 GTA6 霓虹粉（卡拉OK 进度），未唱部分是暗白色；下面一行是下一句（小一号半透明）；左边一条粉→橙渐变强调条，背后一块半透明深色圆角底；间奏空行时只暗色预告下一句。
+歌词预生成（一次性运行，`02-同步歌单.bat` / `03-启动游戏+同步.bat` 会在同步歌单后自动调用，也可双击 `05-预生成歌词.bat`）：扫描 `<runner>\plugins\gta6-custom-radio\music` 里每首歌的标签（歌名/歌手，和游戏轮盘显示的一致），查网易云歌词（`tools\lyrics_cache.json` 缓存，开头「作词/作曲…」制作信息已过滤），用 PIL 渲染透明长条 PNG（`<runner>\scripts\lyrics\<id>_<内容指纹>_pN.png`，白字黑描边，歌词没变就复用旧图），并把**全部歌曲**的歌词时间轴 + 每行宽度 + 分页 + 歌名索引打包成一个 Luau 模块 `<runner>\scripts\lib\netease_lyrics_library.luau`。
+游戏里脚本每 0.15 秒用 native 读当前歌曲名（`AUDIO::_FIND_ENTITY_RADIO_SONG_TEXT` / `_ARTIST_TEXT` 给文字标签 hash，再用 `VISE::_GET_TEXT_LABEL` 读成字符串），按「歌手 - 歌名」查库、自己按帧计时画进度——**不需要任何后台服务**。没预生成 / 歌不在库里就不显示歌词（不影响电台播放）。排错：`<runner>\vise.log`（搜 `[netease-lyrics]`，会打印识别到的歌名和是否命中歌词库）。
 
 若电台没出现或没声音，看这两个日志定位：
 
@@ -171,8 +173,8 @@ python tools\sync_radio.py
 - 换一批歌：删掉 `<runner>\plugins\gta6-custom-radio\music\` 里不想要的歌，重跑 `python tools\sync_radio.py`（自动补满）。
 - 改歌单来源：编辑 `tools\config.json` 的 `game_radio.playlists`（`fav` / `daily` / `all_mine` / 歌单数字 id）。
 - 改数量/音质：`game_radio.pool_tracks`、`game_radio.quality`。
-- 一键启动：`03-启动游戏+同步.bat`（后台同步 + 歌词服务 + 自动找启动器；找不到时可用 `tools\launcher_path.txt` 指定）。
-- 歌词服务：`05-启动歌词服务.bat`（后台 `pythonw lyrics_daemon.py`，单实例）；`python tools\lyrics_daemon.py --status` 看当前识别到的歌，`--prewarm` 预取歌池歌词进缓存。
+- 一键启动：`03-启动游戏+同步.bat`（后台同步歌单 + 自动预生成歌词 + 自动找启动器；找不到时可用 `tools\launcher_path.txt` 指定）。
+- 歌词预生成：`05-预生成歌词.bat`（一次性运行 `python tools\lyrics_pregen.py`，几秒钟；同步歌单后也会自动跑）。换过歌 / 删过歌 / 想重拉歌词时双击一次即可；也可命令行 `python tools\lyrics_pregen.py --runner "D:\你的VODKA目录"`。
 - 如果以后换了游戏/启动器目录：重新跑一次 `python tools\install_mod.py --yes` 即可重新探测并更新配置。
 
 ---

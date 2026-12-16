@@ -2,7 +2,7 @@
 chcp 65001 >nul
 cd /d "%~dp0"
 echo ============================================================
-echo  安装 Python 依赖（requests / mutagen / cryptography）
+echo  安装 Python 依赖（requests / mutagen / cryptography / pillow）
 echo ============================================================
 echo.
 python --version >nul 2>&1
@@ -12,7 +12,7 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-python -m pip install requests mutagen cryptography -i https://mirrors.cloud.tencent.com/pypi/simple/
+python -m pip install requests mutagen cryptography pillow -i https://mirrors.cloud.tencent.com/pypi/simple/
 echo.
 echo 依赖安装完成。
 pause
