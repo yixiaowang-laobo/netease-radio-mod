@@ -26,7 +26,7 @@ r"""GTA6 Custom Radio 插件补丁工具：菜单汉化 + 稳定性补丁（原�
  10. 歌曲进度条两端的 LT/RT 提示隐藏（fm::hud::triggers 两个实例化入口 ret）
  11. 切到网易云电台（含切走再切回）时歌曲从头播：恢复块 target 归零（需 radio.ini radio_clock=1）
  12. 取消恢复块「离开 >= 3 秒」门槛（jb → NOP）：只要离开过就一定走恢复块 → 从头播
- 13. （已撤销）切回不换下一首 —— target 归零后永远走不到「换下一首」分支
+ 13. 切到网易云电台时换一首新歌从头播：永远走「换下一首」分支（jb → NOP）+ 溢出量清零（shuffle=1 → 随机新歌）
 """
 import argparse
 import hashlib
@@ -691,8 +691,28 @@ def apply_all(data):
     if bytes(new[AWAY_JB_OFF:AWAY_JB_OFF + 6]) == b"\x0f\x82\xa2\x01\x00\x00":
         new[AWAY_JB_OFF:AWAY_JB_OFF + 6] = b"\x90" * 6
         away_always = True
-    # 补丁 13（已撤销）：target 归零后 target(0) 永远不会 >= length，原「换下一首」分支（VA 0x180090c02 起）
-    #   走不到，不需要再改。
+    # 补丁 13：切到网易云电台时**换一首新歌从头播**（而不是把当前这首歌从头重播）。
+    #   恢复块原本：target < length → seek(target)；target >= length（离开期间歌会播完）→ 走「换下一首」
+    #   并按溢出秒数 seek 进新歌。补丁 11 把 target 归零后永远走 seek(0)（同一首从头播）。
+    #   现在改成永远走「换下一首」分支，并把溢出量清零 → 换歌 + 从 0 开始：
+    #     ① VA 0x180090c00 `72 77`(jb 0x180090c79；target < length 就去 seek) → 2× NOP，永远往下走；
+    #     ② VA 0x180090c34 `44 0F 28 CE`(movaps xmm9, xmm6；xmm9 = 溢出秒数 adv - 剩余) →
+    #        `45 0F 57 C9`(xorps xmm9, xmm9)，并把紧跟着的 VA 0x180090c38 `F2 44 0F 5C C8`
+    #        (subsd xmm9, xmm0) 改成 5× NOP → 溢出量恒为 0（只 xor 不再减）。
+    #   溢出量怎么用的：换歌后循环在 VA 0x18008f02e 起遍历播放列表，用 `dur > xmm9` 找到第一首放得下的歌，
+    #   并 seek 到剩余的 xmm9 —— 清零后就是「列表里的下一首，从 0 开始」。
+    #   radio.ini shuffle=1 时插件在选歌前会重新洗牌（VA 0x18008ee9d 读 [r13+0x230] → call 0x1800831a0），
+    #   所以「下一首」实际就是随机的一首新歌。
+    NEXT_OFF = 0x90000   # VA 0x180090c00
+    OVERFLOW_OFF = 0x90034   # VA 0x180090c34
+    next_on_resume = False
+    if (bytes(new[NEXT_OFF:NEXT_OFF + 2]) == b"\x72\x77"
+            and bytes(new[OVERFLOW_OFF:OVERFLOW_OFF + 4]) == b"\x44\x0f\x28\xce"
+            and bytes(new[OVERFLOW_OFF + 4:OVERFLOW_OFF + 9]) == b"\xf2\x44\x0f\x5c\xc8"):
+        new[NEXT_OFF:NEXT_OFF + 2] = b"\x90\x90"
+        new[OVERFLOW_OFF:OVERFLOW_OFF + 4] = b"\x45\x0f\x57\xc9"
+        new[OVERFLOW_OFF + 4:OVERFLOW_OFF + 9] = b"\x90" * 5
+        next_on_resume = True
     new = bytes(new)
     print("  HUD 超时补丁: %s" % ("120ms -> 400ms" if timeout_fixed else "未应用（字节不匹配/插件版本可能已变）"))
     print("  轮盘输入门限补丁: %d/2 处 (120ms -> 400ms, cave)" % input_fixed)
@@ -704,6 +724,7 @@ def apply_all(data):
     print("  进度条 LT/RT 提示隐藏: %d/2 处" % trig_disabled)
     print("  切到网易云电台从头播补丁: %s" % ("已应用（恢复块 target 归零；需 radio_clock=1）" if resume_restart else "未应用（字节不匹配/插件版本可能已变）"))
     print("  切回门槛取消补丁: %s" % ("已应用（离开过就一定走恢复块 → 从头播）" if away_always else "未应用（字节不匹配/插件版本可能已变）"))
+    print("  切到网易云换新歌从头播补丁: %s" % ("已应用（永远走换下一首分支 + 溢出量清零；shuffle=1 → 随机新歌）" if next_on_resume else "未应用（字节不匹配/插件版本可能已变）"))
     if fails:
         print("  [空间不足，未替换] %d 条:" % len(fails))
         for old, newtxt, lo, ln, av in fails:
