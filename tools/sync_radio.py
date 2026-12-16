@@ -312,7 +312,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="只看会下载什么，不写文件")
     ap.add_argument("--list", action="store_true", help="列出当前歌曲池")
     ap.add_argument("--restore", nargs="?", const="*", default=None, help="把 removed-music 里的歌移回 music")
-    ap.add_argument("--pool", type=int, default=None, help="临时覆盖 pool_tracks")
+    ap.add_argument("--pool", type=int, default=None, help="覆盖歌曲池数量并写回 config.json（之后 02 同步也按这个数）")
     args = ap.parse_args()
     log = setup_log(args.quiet)
 
@@ -418,6 +418,17 @@ def main():
     pool_target = int(args.pool or gr.get("pool_tracks") or 30)
     quality = gr.get("quality") or cfg.get("quality") or "exhigh"
 
+    # 命令行明确给了 --pool：写回 config.json，避免下次直接双击 02（不带 --pool）时按旧数量把歌缩掉
+    if args.pool is not None:
+        try:
+            if int(gr.get("pool_tracks") or 0) != pool_target:
+                gr["pool_tracks"] = pool_target
+                cfg["game_radio"] = gr
+                C.save_config(cfg)
+                log.info("歌曲池数量已写回 config.json：pool_tracks=%d", pool_target)
+        except Exception as e:
+            log.info("写回 pool_tracks 失败（不影响本次同步）: %r", e)
+
     # ---- 先缩池（多了把最旧的移到 removed-music，不硬删，可用 --restore 找回）
     if len(tracks) > pool_target:
         items = sorted(tracks.items(), key=lambda kv: kv[1].get("ts", 0))
@@ -448,7 +459,8 @@ def main():
     # ---- 计算还要加几首
     want = (pool_target - len(tracks)) if args.count is None else max(0, args.count)
     if want <= 0:
-        log.info("歌曲池已满（%d/%d 首）；如需换一批可删掉 music 里的文件或用 --count", len(tracks), pool_target)
+        log.info("歌曲池已满（%d/%d 首）。想加歌/扩容：把 tools\\config.json 的 game_radio.pool_tracks 改大"
+                 "（或命令行 --pool 新数量）后再双击 02-同步歌单.bat", len(tracks), pool_target)
         save_state(state)
         _run_lyrics_pregen(dirs, log)
         return 0
