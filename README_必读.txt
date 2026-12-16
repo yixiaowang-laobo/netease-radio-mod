@@ -35,7 +35,7 @@
 【包里有什么】
 - AI安装指令.md   —— 给 AI 看的完整部署步骤（核心）
 - mod\             —— VISE + 电台插件的干净文件（歌是空的，等你账号的歌填进去）
-- tools\           —— 安装器 + 同步脚本 + 路径探测 + 脱敏配置模板
+- tools\           —— 安装器 + 同步脚本 + 路径探测 + 脱敏配置模板 + localize_custom_radio.py（asi 汉化/补丁生成器）
 - 01~04.bat        —— 手动兜底脚本，不想用 AI 也能自己点
 
 【隐私提醒】
@@ -49,3 +49,14 @@
 4. 需要 100 首：python tools\sync_radio.py --pool 100（或改 tools\config.json 的 game_radio.pool_tracks）
 4. 进游戏 → 上车 → 电台轮盘选「网易云电台」
 详细排错见 AI安装指令.md。
+【开发/维护：修改 .asi 补丁（汉化 / 稳定性补丁）】
+- 原版 asi（官方 Custom Radio 1.7.3，未打补丁）：mod\plugins\gta6-custom-radio.asi.orig
+- 实际部署的 asi 是生成物：mod\plugins\gta6-custom-radio.asi（由下面命令从 .orig 重建）
+- 改补丁：编辑 tools\localize_custom_radio.py 里的 MAPPING 或补丁代码，然后运行
+    python tools\localize_custom_radio.py --build
+  生成后用 git 一并提交 .asi 和 .orig；再跑 install_mod.py --yes 就会部署新 asi。
+- 对已经装好的 runner 单独打/还原补丁（自动探测 runner，也可加 --target "D://...//VODKA"）：
+    python tools\localize_custom_radio.py --dry-run   # 只报告，不写入
+    python tools\localize_custom_radio.py             # 打补丁（备份 .asi.orig，幂等）
+    python tools\localize_custom_radio.py --reset     # 用 .asi.orig 还原
+

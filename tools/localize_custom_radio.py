@@ -1,0 +1,737 @@
+# -*- coding: utf-8 -*-
+r"""GTA6 Custom Radio 插件补丁工具：菜单汉化 + 稳定性补丁（原位替换，不改文件大小，可还原/可重建）。
+
+本仓库同时保存两份 asi：
+    mod/plugins/gta6-custom-radio.asi.orig  —— 官方 Custom Radio 1.7.3 原版（未改动，是补丁的“源”）
+    mod/plugins/gta6-custom-radio.asi       —— 本脚本的生成产物（安装/部署实际用的是它）
+
+常用命令（在仓库根目录执行）：
+    python tools\localize_custom_radio.py --build     # 由 .orig 重新生成仓库里的 .asi（改完 MAPPING/补丁逻辑必跑）
+    python tools\localize_custom_radio.py --dry-run   # 只报告：给本机 runner 打补丁会发生什么
+    python tools\localize_custom_radio.py             # 自动探测本机 runner 并打补丁（备份 .orig，幂等）
+    python tools\localize_custom_radio.py --reset     # 用 runner 里的 .asi.orig 还原
+    python tools\localize_custom_radio.py --target "D:\...\VODKA"   # 手动指定 runner 目录（可多次）
+    python tools\localize_custom_radio.py --search "D:\Games"       # 额外扫描一个根目录找 runner
+
+补丁内容（依次叠加到原版 asi 上）：
+  1. 菜单文案汉化（MAPPING，原位 UTF-8 替换，394 处）
+  2. HUD 超时 120ms -> 400ms（修轮盘 HUD 闪烁）
+  3. 轮盘输入门限 120ms -> 400ms（两处 cave；修 X/B 按键不灵。勿改回 NOP jae）
+  4. 稳定期 fresh 门限 80ms -> 400ms（cave；修偶现吞键）
+  5. pause_row::install 入口 ret（撤暂停菜单「网络电台设置」入口，修设置串页）
+"""
+import argparse
+import hashlib
+import os
+import shutil
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))        # <repo>/tools
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+PKG_ROOT = os.path.dirname(HERE)                          # 仓库根
+REPO_ORIG = os.path.join(PKG_ROOT, "mod", "plugins", "gta6-custom-radio.asi.orig")
+REPO_ASI = os.path.join(PKG_ROOT, "mod", "plugins", "gta6-custom-radio.asi")
+ASI_REL = os.path.join("plugins", "gta6-custom-radio.asi")
+
+# 英文原文 -> 中文译文（译文 UTF-8 字节数必须 <= 原串可用空间，由脚本校验）
+MAPPING = {
+    # ---- 选项卡 ----
+    "Playback & volume": "播放与音量",
+    "Music sources": "音乐来源",
+    "World radios": "世界电台",
+    "Wheel & appearance": "轮盘与外观",
+    "Controller - Radio wheel": "手柄电台轮盘",
+    "Keyboard shortcuts": "键盘快捷键",
+    "Controller - Anytime": "手柄-随时",
+    "Advanced settings": "高级设置",
+    # ---- 按钮 / 短标签 ----
+    "Refresh list": "刷新列表",
+    "Local Files": "本地文件",
+    "YouTube Links": "YouTube链接",
+    "Remove link": "移除链接",
+    "Retry link": "重试",
+    "Built-in stations": "内置电台",
+    "Custom Radio": "网易云电台",
+    "Custom Radio Settings": "网易云电台设置",
+    "CUSTOM RADIO SETTINGS": "网易云电台设置",
+    "CUSTOM RADIO CONTROLS": "网易云电台控制",
+    "RADIO CONTROLS": "电台控制",
+    "NOW PLAYING": "正在播放",
+    "Now Playing": "正在播放",
+    "Now Playing time (ms)": "正在播放(ms)",
+    "Cache size (MiB)": "缓存大小(MiB)",
+    "Open Spotify if closed": "Spotify未开时打开",
+    "Spotify boost": "Spotify增益",
+    "Play / pause": "播放/暂停",
+    "Next track": "下一首",
+    "Previous track": "上一首",
+    "Volume up": "音量加",
+    "Volume down": "音量减",
+    "Next source": "换音源",
+    "Previous source": "上一音源",
+    "Toggle Custom": "开关电台",
+    "Seek forward": "快进",
+    "Seek back": "快退",
+    "Wheel volume up": "轮盘音量+",
+    "Wheel volume down": "轮盘音量-",
+    "Next source (wheel)": "换音源(轮盘)",
+    "Next song (wheel)": "下一首(轮盘)",
+    "Previous song (wheel)": "上一首(轮盘)",
+    "Radio wheel": "电台轮盘",
+    "When game radio is off": "游戏电台关闭时",
+    "Desktop app": "桌面端",
+    "Web player": "网页端",
+    "Per track": "每首",
+    "Per album": "按专辑",
+    "On radio changes": "换台时",
+    "Every song": "每首歌",
+    "Any taste": "不限",
+    "Volume step (%)": "音量步进(%)",
+    "Toggle shuffle": "切换随机",
+    "Toggle Custom Radio": "开关网易云电台",
+    "Music boost": "音乐增益",
+    "Loudness mode": "响度模式",
+    "Target loudness": "目标响度",
+    "Seek step (seconds)": "快进步长(秒)",
+    "Wheel volume controls": "轮盘音量控制",
+    "Next song": "下一首",
+    "Previous song": "上一首",
+    # ---- 设置标签 ----
+    "Station name": "电台名称",
+    "Station icon": "电台图标",
+    "Station activation mode": "电台激活方式",
+    "Custom logo filename": "自定义图标名",
+    "Mute game radio": "静音游戏电台",
+    "Show song details": "显示歌曲",
+    "Show song": "显示歌曲",
+    "Show song details ": "显示歌曲",
+    "Wheel text template": "轮盘文字模板",
+    "Maximum title length": "标题最大长度",
+    "Show progress bar": "显示进度条",
+    "Show radio controls": "显示电台控件",
+    "Controller icons": "手柄图标",
+    "Volume step": "音量步进",
+    "Volume indicator duration (s)": "音量条时长(秒)",
+    "Play outside car": "车外播放",
+    "Outside car range (metres)": "车外范围(米)",
+    "Outside volume": "车外音量",
+    "Car muffle": "车外闷音",
+    "Play from radios": "电台播放",
+    "Speaker range (metres)": "喇叭范围(米)",
+    "Radio volume": "电台音量",
+    "Spatial sound": "空间音效",
+    "Youtube auto download": "YouTube自动下载",
+    "Youtube auto update": "YouTube自动更新",
+    "YouTube cache size": "YouTube缓存",
+    "Spotify player": "Spotify播放",
+    "Spotify boost (dB)": "Spotify增益(dB)",
+    "Apple Music (experimental build)": "Apple Music(实验版)",
+    "Apple Music player": "Apple Music播放",
+    "Open Apple Music if closed": "Apple Music未开时打开",
+    "Speaker bar x": "喇叭条 X",
+    "Speaker bar y": "喇叭条 Y",
+    "Game media volume channel": "游戏媒体音量通道",
+    "Wheel bar: horizontal position": "轮盘进度条:水平位置",
+    "Wheel bar: vertical position": "轮盘条:垂直位置",
+    "Bar width": "条宽",
+    "Bar height": "条高",
+    "Bar text": "字号",
+    "Bar color": "颜色",
+    "Now playing left edge": "播放卡左边缘",
+    "Now playing bottom edge": "播放卡底边缘",
+    "Vol bar height": "音量条高",
+    "Now Playing duration (seconds)": "正在播放时长(秒)",
+    "Music boost (dB)": "音乐增益(dB)",
+    "Target loudness (LUFS)": "目标响度(LUFS)",
+    "Silence the original station": "静音原电台",
+    "Use custom station text": "使用自定义台名",
+    "Genre filter": "风格过滤",
+    "Custom Radio chance": "电台出现几率",
+    "Even out song volume": "均衡歌曲音量",
+    "Pause when unfocused": "失焦时暂停",
+    "Radio Clock": "电台时钟",
+    "Toggle Custom Radio": "开关网易云电台",
+    # ---- 键位标签 ----
+    "Keyboard: toggle": "键盘: 开关",
+    "Keyboard: pause": "键盘: 暂停",
+    "Keyboard: next track": "键盘: 下一首",
+    "Keyboard: prev track": "键盘: 上一首",
+    "Keyboard: vol up": "键盘: 音量+",
+    "Keyboard: vol down": "键盘: 音量-",
+    "Keyboard: scrub fwd": "键盘: 快进",
+    "Keyboard: scrub back": "键盘: 快退",
+    "Keyboard: shuffle": "键盘: 随机",
+    "Keyboard: next source": "键盘: 下一音源",
+    "Keyboard: prev source": "键盘: 上一音源",
+    "Controller: toggle": "手柄: 开关",
+    "Controller: pause": "手柄: 暂停",
+    "Controller: next track": "手柄: 下一首",
+    "Controller: prev track": "手柄: 上一首",
+    "Controller: vol up": "手柄: 音量+",
+    "Controller: vol down": "手柄: 音量-",
+    "Controller: shuffle": "手柄: 随机",
+    "Controller: wheel vol up": "手柄: 轮盘音量+",
+    "Controller: wheel vol down": "手柄: 轮盘音量-",
+    "Controller: next song on wheel": "手柄: 轮盘下一首",
+    "Controller: previous song on wheel": "手柄: 轮盘上一首",
+    "Controller: wheel source": "手柄: 轮盘音源",
+    "Controller: next source": "手柄: 下一音源",
+    "Controller: prev source": "手柄: 上一音源",
+    # ---- 动态前缀 ----
+    "Volume down: ": "音量减: ",
+    "Volume up: ": "音量加: ",
+    "Step: ": "步进: ",
+    "Wheel shortcut: ": "轮盘快捷键: ",
+    "Current: ": "当前: ",
+    "Default: ": "默认: ",
+    "No boost: ": "无增益: ",
+    "New: ": "新值: ",
+    "New name: ": "新名称: ",
+    "New value: ": "新值: ",
+    "Range: ": "范围: ",
+    "Character: ": "字符: ",
+    "Save: ": "保存: ",
+    "Source: ": "来源: ",
+    "Play a song in ": "播放歌曲于 ",
+    "Open ": "打开 ",
+    "Added to Custom: ": "已加入电台: ",
+    "Removed from Custom: ": "已移出电台: ",
+    "Back on Custom: ": "回到电台: ",
+    # ---- 说明（选项卡/滑块下的小字）----
+    "Adjust the volume of Custom Radio.": "调整网易云电台的音量。",
+    "Adjust the volume of built-in stations only.": "仅调整内置电台音量。",
+    "Play local, YouTube and Plex songs in random order.": "随机播放本地、YouTube 和 Plex 歌曲。",
+    "Spotify follows this setting if its player supports shuffle.": "Spotify 播放器支持时也会随机播放。",
+    "Let songs continue when you tune away or move out of range.": "切台或离开范围时继续播放。",
+    "Does not affect Spotify or live streams.": "不影响 Spotify 或直播流。",
+    "Pause Custom Radio when you switch to another app.": "切到其他应用时暂停网易云电台。",
+    "Reduce volume differences between songs.": "减小歌曲之间的音量差异。",
+    "Applies to local, YouTube and Plex music from the next track. Spotify uses its own volume settings.": "从下一首起对本地、YouTube、Plex 生效；Spotify 用自身设置。",
+    "Choose Custom on the wheel, by shortcut, or when Radio Off is selected.": "选择在轮盘选台、快捷键或电台关闭时启用。",
+    "Change the name shown on the radio wheel.": "修改电台轮盘显示的名称。",
+    "Reopen the radio wheel to see the new name.": "重开电台轮盘查看新名称。",
+    "Play through the game's speakers": "通过游戏扬声器播放",
+    "Uses the game's speakers and effects instead of the mod's own player.": "使用游戏扬声器与音效，而非插件播放器。",
+    "Make Custom Radio louder or quieter through the game speakers.": "调整经游戏扬声器播放时的响度。",
+    "Loud peaks are softened to prevent distortion.": "压低峰值以防爆音。",
+    "Set how loud songs should sound after volume adjustment.": "设定音量调整后的目标响度。",
+    "Values closer to zero are louder. Takes effect on the next track.": "越接近 0 越响，下一首生效。",
+    "Choose how to even out song volume.": "选择均衡歌曲音量的方式。",
+    "Starts with the next track.": "从下一首开始生效。",
+    "Choose which cars and places can play Custom Radio.": "选择哪些车辆和场所有机会播放网易云电台。",
+    "Off: Only you can tune in.": "关闭：仅你自己能收听。",
+    "Set how often cars and places choose Custom Radio.": "设置车辆和场所选择网易云电台的频率。",
+    "Does not change fixed stations or radios already playing.": "不影响固定电台或正在播放的电台。",
+    "Removes stock songs from the copied station in own-player mode.": "自播放模式下屏蔽复制电台的原有歌曲。",
+    "Gives Custom its own name and song text on the radio wheel.": "让电台在轮盘显示自己的名称和歌曲信息。",
+    "Chooses the built-in logo to use if a custom image is not loaded.": "未加载自定义图片时使用的内置图标。",
+    "Image in the radio folder. Leave blank to use the built-in icon.": "电台目录中的图片，留空用内置图标。",
+    "Loaded at startup. Without a personal logo.png, the default uses the bundled CUSTOM artwork.": "启动时加载；无 logo.png 时默认用内置图。",
+    "Quiets the car's built-in radio while the mod's own player is active.": "插件播放时压低车内原电台音量。",
+    "Show the song title and artist below the station name.": "在电台名下方显示歌名和歌手。",
+    "Reopen the radio wheel to see the change.": "重开电台轮盘查看变化。",
+    "Allows song information in the main label via the wheel text template.": "允许通过轮盘模板在主标签显示歌曲信息。",
+    "Formats the main wheel label with station name, song or artist.": "用台名、歌名或歌手格式化轮盘主标签。",
+    "Limits wheel track text length. Zero removes the limit.": "限制轮盘歌曲文字长度，0 为不限。",
+    "Turn Custom Radio on or off in a vehicle.": "在车内开关网易云电台。",
+    "Pause or resume playback while tuned to Custom Radio.": "收听网易云电台时暂停或继续。",
+    "Skip to the next song while tuned to Custom Radio.": "收听网易云电台时切到下一首。",
+    "Go back to the previous song while tuned to Custom Radio.": "收听网易云电台时切到上一首。",
+    "Raise the volume of Custom Radio by 5 points.": "将网易云电台音量调高 5。",
+    "Built-in stations are not affected.": "不影响内置电台。",
+    "Lower the volume of Custom Radio by 5 points.": "将网易云电台音量调低 5。",
+    "Turn shuffle on or off without changing your saved setting.": "临时开关随机播放，不改保存的设置。",
+    "Also works with Spotify if the player supports shuffle.": "Spotify 播放器支持时同样有效。",
+    "Set how far a full trigger press skips through a song.": "设置一次满行程按键的快进幅度。",
+    "Not available for live streams.": "直播流不可用。",
+    "Hold to skip forward one second at a time.": "按住以每秒快进。",
+    "Open the radio wheel or speaker screen while Custom Radio is playing. Not available for live streams.": "播放时打开轮盘或扬声器界面；直播流不可用。",
+    "Hold to rewind one second at a time.": "按住以每秒后退。",
+    "Show song progress on the radio wheel and speaker screens.": "在轮盘和扬声器界面显示歌曲进度。",
+    "Only appears when the song length is known.": "仅在已知歌曲长度时显示。",
+    "Choose when to show the song title and artist.": "选择何时显示歌名和歌手。",
+    "Every song: Also when a new song starts on Custom Radio.": "每首歌：新歌开始时也显示。",
+    "Set how long Now Playing stays on screen before fading.": "设置正在播放提示的停留时间。",
+    "Only applies when Now Playing is on.": "仅在开启正在播放提示时生效。",
+    "Position of the card's left edge as a fraction of the screen width.": "播放卡左边缘位置（屏幕宽度比例）。",
+    "Preferred bottom edge as a fraction of screen height.": "首选底边位置（屏幕高度比例）。",
+    "Moves up to clear the controls or a detected HUD panel.": "自动上移避开控件或 HUD。",
+    "Horizontal start of the wheel progress bar, relative to screen width.": "轮盘进度条水平起点（屏幕宽度比例）。",
+    "Vertical position of the wheel progress bar, relative to screen height.": "轮盘进度条垂直位置（屏幕高度比例）。",
+    "Width of the wheel progress bar as a fraction of screen width.": "轮盘进度条宽度（屏幕宽度比例）。",
+    "Thickness of the wheel progress bar as a fraction of screen height.": "轮盘进度条粗细（屏幕高度比例）。",
+    "Size of the progress bar's time labels, relative to screen height.": "进度条时间文字大小（屏幕高度比例）。",
+    "Progress fill color: RRGGBB, or RRGGBBAA to include opacity.": "进度条填充色：RRGGBB 或 RRGGBBAA。",
+    "Adjust the volume on the radio wheel or a speaker screen.": "在电台轮盘或扬声器界面调节音量。",
+    "Custom Radio and built-in stations keep separate volume levels.": "网易云电台与内置电台音量相互独立。",
+    "Show shortcuts on the radio wheel and speaker screens.": "在轮盘和扬声器界面显示快捷键。",
+    "Only assigned controls are shown.": "仅显示已绑定的控件。",
+    "Choose which controller icons to show.": "选择显示哪些手柄图标。",
+    "Automatic follows the controller in use. Changing the icons does not change your controls.": "自动跟随当前手柄；换图标不影响操作。",
+    "Raise the volume of the current station.": "调高当前电台音量。",
+    "Works on the radio wheel and speaker screens. Hold to repeat.": "在轮盘和扬声器界面可用，按住连发。",
+    "Lower the volume of the current station.": "调低当前电台音量。",
+    "Set how much each press changes the volume on the radio wheel.": "设置轮盘上每次调节的音量幅度。",
+    "Also applies to speakers. Other volume shortcuts always change the volume by 5 points.": "扬声器同样适用；其他音量快捷键固定 ±5。",
+    "Height of the wheel volume indicator relative to screen height.": "轮盘音量条高度（屏幕高度比例）。",
+    "Seconds the bar stays on the open wheel before a half-second fade.": "音量条停留秒数（随后淡出）。",
+    "Keeps Custom audible after you exit the car in own-player mode.": "自播放模式下下车后继续播放。",
+    "Controls how far Custom carries from your car in own-player mode.": "设置自播放模式下车的传播距离。",
+    "Sets the level just outside your car in own-player mode.": "设置车外紧邻处的音量。",
+    "Controls how muffled your car radio sounds outside in own-player mode.": "设置车外听到的电台闷音程度。",
+    "Plays from nearby speakers tuned to Custom in own-player mode.": "自播放模式下由附近同台扬声器播放。",
+    "Controls how far Custom carries from speakers in own-player mode.": "设置自播放模式下扬声器的传播距离。",
+    "Sets the level next to a world speaker in own-player mode.": "设置世界扬声器旁的音量。",
+    "Simulates direction and extra muffling in own-player mode.": "自播放模式下模拟方向与额外闷音。",
+    "Downloads missing helper tools for YouTube playback.": "下载 YouTube 播放所需的辅助工具。",
+    "Checks for a newer YouTube downloader when the game starts.": "游戏启动时检查新版 YouTube 下载器。",
+    "Set how much disk space YouTube can use to save music.": "设置 YouTube 音乐占用的磁盘上限。",
+    "Set to 0 to stop saving new downloads. Existing files are kept and playback continues.": "设为 0 停止保存新下载，已有文件保留。",
+    "Skip to the next song on the Custom Radio wheel or speaker screen.": "在网易云电台轮盘或扬声器界面切到下一首。",
+    "Play the previous song on the Custom Radio wheel or speaker screen.": "在网易云电台轮盘或扬声器界面切到上一首。",
+    "Switch to the next music source on the wheel or speaker screen.": "在轮盘或扬声器界面切到下一音源。",
+    "Requires at least two sources on Custom Radio.": "需要至少两个音源。",
+    "Switch to the next music source on Custom Radio.": "在网易云电台切到下一音源。",
+    "Requires at least two music sources.": "需要至少两个音源。",
+    "Switch to the previous music source on Custom Radio.": "在网易云电台切到上一音源。",
+    "Add Spotify to your music sources.": "将 Spotify 添加到音源。",
+    "If Spotify is selected, turning it off switches to another source.": "选中 Spotify 时关闭会切到其他音源。",
+    "Automatic tries the desktop app first, then an open web player.": "自动模式先试桌面端，再试网页端。",
+    "Applies next time you select Spotify.": "下次选择 Spotify 时生效。",
+    "Open the desktop app if it is closed when you select Spotify.": "选择 Spotify 时若桌面端未开则启动。",
+    "This never opens a browser.": "不会打开浏览器。",
+    "Adjust Spotify volume after automatic leveling.": "在自动均衡后调整 Spotify 音量。",
+    "Only affects the desktop app when its audio plays through the game.": "仅在桌面端声音经游戏输出时生效。",
+    "Adds Apple Music if the mod was built with experimental support.": "若插件为实验版则添加 Apple Music。",
+    "Chooses which Apple Music app or web session to control.": "选择要控制的 Apple Music 应用或网页会话。",
+    "Opens Apple Music when its source is selected and no player is open.": "选择该音源且无播放器时打开 Apple Music。",
+    "Horizontal position of the progress bar on speaker screens.": "扬声器界面进度条的水平位置。",
+    "Vertical position of the progress bar on speaker screens.": "扬声器界面进度条的垂直位置。",
+    "Internal mixer channel for the Media slider. Minus one disables the hook.": "Media 滑块的内部混音通道，-1 禁用。",
+    # ---- 反馈 / 错误提示 ----
+    "Saved. Takes effect after restart.": "已保存，重启后生效。",
+    "Could not load your settings. Close and reopen this menu.": "无法加载设置，请关闭菜单后重开。",
+    "Enter a single line of up to 1024 bytes.": "输入一行，最多 1024 字节。",
+    "Shortcut recorded. Select Save to keep it.": "已记录快捷键，选“保存”保留。",
+    "Unsupported shortcut. Choose Record again.": "不支持的快捷键，请重新录制。",
+    "Enter a number from ": "输入数字，范围 ",
+    "Use six or eight hex digits, for example FD8AB4.": "使用 6 或 8 位十六进制，如 FD8AB4。",
+    "Enter a filename only, without a folder path.": "只输入文件名，不要带目录路径。",
+    "Enter a station name.": "输入电台名称。",
+    "Invalid value. Check the format and try again.": "数值无效，请检查格式后重试。",
+    "No changes.": "无更改。",
+    "Browse your songs, open the music folder or remove a song from your library.": "浏览歌曲、打开音乐目录或移除歌曲。",
+    "Applies the next time a station is chosen.": "下次选择电台时生效。",
+    "Custom station text is off. The wheel will keep its original text.": "自定义电台文字已关闭，轮盘将保留原文字。",
+    "Assign the button only, not the one that opens the wheel.": "只绑定该键，不要绑打开轮盘的键。",
+    "Works without opening the wheel.": "无需打开轮盘即可生效。",
+    'Turn on "Wheel volume controls" first.': "请先开启“轮盘音量控制”。",
+    'Turn on "Even out song volume" in Playback.': "请在播放页开启“均衡歌曲音量”。",
+    "Turn on Spotify in Sources.": "请在音源页开启 Spotify。",
+    "Set Player to Automatic or Desktop app.": "将播放器设为自动或桌面端。",
+    "Custom Radio already plays when the car radio is off.": "车内电台关闭时网易云电台已可播放。",
+    "Game audio is starting. Reopen Settings in a moment.": "游戏音频启动中，请稍后重开设置。",
+    "Only available when music plays through the game.": "仅当音乐经游戏播放时可用。",
+    "Set the genre filter to Any taste first.": "请先将风格过滤设为不限。",
+    "The game could not get audio from the Spotify app.": "游戏无法获取 Spotify 的音频。",
+    "Select for presets or an exact size.": "选择预设或精确大小。",
+    "Select to enter a time in seconds.": "选择以输入秒数。",
+    "Select to enter an exact value.": "选择以输入精确数值。",
+    "The closest allowed value is shown. Your original setting has not changed.": "已显示最接近的允许值，原设置未变。",
+    "Restart the game for this change to take effect.": "重启游戏后生效。",
+    "Settings unavailable.": "设置不可用。",
+    "Could not restore defaults. ": "无法恢复默认值。",
+    "Default restored.": "已恢复默认值。",
+    "Defaults restored for this tab.": "此页已恢复默认值。",
+    "Add songs to this folder, then refresh the list.": "把歌放入目录后刷新列表。",
+    "Open music folder": "打开音乐目录",
+    "Check for new or removed links.": "检查新增或移除的链接。",
+    "Check for new or removed songs.": "检查新增或移除的歌曲。",
+    "Open the music folder to add songs, then refresh the list.": "打开音乐目录添加歌曲后刷新列表。",
+    "Go back to the previous part of the list.": "返回列表上一部分。",
+    "No links yet": "暂无链接",
+    "No music found": "未找到歌曲",
+    "Previous links": "上一页链接",
+    "Previous songs": "上一页歌曲",
+    "Select to check the link or remove it.": "选择以检查或移除链接。",
+    "Select to manage this song.": "选择以管理此歌曲。",
+    "Show the next part of the list.": "显示列表下一部分。",
+    "More links": "更多链接",
+    "More songs": "更多歌曲",
+    "Source limit reached. Remove an unused source and restart the game.": "音源已达上限，移除不用的音源并重启游戏。",
+    "Ready to play.": "可播放。",
+    "Checking link...": "正在检查链接...",
+    "Remove this link? Music already saved on disk will stay there.": "移除此链接？已保存的音乐会保留。",
+    "Move this song to removed-music? To restore it, move it back to the music folder.": "移入 removed-music？移回 music 即可恢复。",
+    "Confirm removal": "确认移除",
+    "Move song": "移动歌曲",
+    "Return to list": "返回列表",
+    "Remove link...": "移除链接...",
+    "Remove song...": "移除歌曲...",
+    "List refreshed.": "列表已刷新。",
+    "This song is no longer available. Refresh the list.": "歌曲已不可用，请刷新列表。",
+    "Moved to removed-music.": "已移到 removed-music。",
+    "Release all buttons, then press and release the new button or combination.": "松开所有按键，再按新按键或组合。",
+    "Release all keys, then press the new key.": "松开所有按键，再按新键。",
+    "Press your buttons": "请按手柄按键",
+    "Press a key": "请按键",
+    "Remove this shortcut?": "移除此快捷键？",
+    "Remove shortcut": "移除快捷键",
+    "Try again": "重试",
+    "Choose a button or press several buttons together.": "选择一个按键或同时按多键。",
+    "Choose a new key for this action.": "为此操作选择新按键。",
+    "Change button": "更改按键",
+    "Change key": "更改按键",
+    "Enter a name": "输入名称",
+    "Paste name": "粘贴名称",
+    "Esc: Cancel": "Esc: 取消",
+    "Not set": "未设置",
+    "Enter a number": "输入数字",
+    "Fine adjustment": "精细调整",
+    "Insert character": "插入字符",
+    "Restore default": "恢复默认",
+    "Copy one line of text first.": "请先复制一行文字。",
+    "That shortcut is not supported. Try another.": "不支持该快捷键，请换一个。",
+    "Unsupported text encoding. File was not changed.": "不支持的文本编码，文件未修改。",
+    "File changed or is unreadable. Reopen the menu and try again.": "文件已变或无法读取，请重开菜单再试。",
+    "Could not create a temporary file.": "无法创建临时文件。",
+    "Save failed. Check file access or reopen after an external edit.": "保存失败，请检查文件权限或重开。",
+    "Changed outside the menu. Close and reopen.": "文件被外部修改，请关闭并重开。",
+    "No free slot": "无空位",
+    "That YouTube link didn't work (private, removed, or not a video / playlist)": "该 YouTube 链接不可用（私密、已删或非视频/歌单）。",
+    "Saved in youtube.txt. Restart after removing unused sources to free a slot.": "已存入 youtube.txt；删掉不用的音源并重启可腾空位。",
+    "Reading the new link in youtube.txt...": "正在读取 youtube.txt 的新链接...",
+    "No room for Spotify. Remove an unused source and restart the game.": "无空位给 Spotify，移除不用的音源并重启。",
+    "Add another music source before turning off Spotify.": "关闭 Spotify 前请先添加其他音源。",
+    "Could not load your radio settings.": "无法加载电台设置。",
+    "This setting is managed in radio.ini.": "此设置由 radio.ini 管理。",
+    "Invalid setting.": "无效设置。",
+    "Copy a YouTube or YouTube Music video or playlist link first.": "请先复制 YouTube 视频或歌单链接。",
+    "Could not load your YouTube links.": "无法加载 YouTube 链接。",
+    "That YouTube link is already saved.": "该 YouTube 链接已保存。",
+    "Remove an unused source, restart the game and add the link again.": "移除不用的音源并重启后再添加。",
+    "Link added. Checking it now.": "链接已添加，正在检查。",
+    "Could not open the removed-music folder.": "无法打开 removed-music 目录。",
+    "Could not prepare the move.": "无法准备移动。",
+    "Could not move the song into removed-music. The file was left in place.": "无法移入 removed-music，文件保持原位。",
+    "Song moved, is missing, or is in use. Select it again when ready.": "歌曲已移动、丢失或被占用，请重试。",
+    "This song changed after selection. Nothing was moved.": "歌曲在选择后改变，未移动。",
+    "Music folder not found.": "未找到音乐目录。",
+    "Opened your music folder.": "已打开音乐目录。",
+    "Could not open the music folder.": "无法打开音乐目录。",
+    "This entry can be edited directly in youtube.txt.": "此项可在 youtube.txt 中直接编辑。",
+    "This link has changed or was removed. Refresh the list.": "链接已变或已移除，请刷新列表。",
+    "Link removed. Downloaded music was kept.": "链接已移除，已下载音乐保留。",
+    "Local Music added to Custom": "本地音乐已加入电台",
+    "MISSING, hook turned off": "缺失，Hook 已关闭",
+    "Custom plays from a radio near you": "由附近电台播放",
+    "Custom Radio idle: incomplete Frontier script host. Repair the runner before using the radio.": "网易云电台待机：脚本宿主不完整，请修复 runner。",
+    "Custom Radio idle: integrated host requires its plugins folder and built-in radio off.": "网易云电台待机：集成宿主需要 plugins 目录并关闭内置电台。",
+    "Pick Custom on the radio wheel in a vehicle.": "在车内电台轮盘选择网易云电台。",
+    "Set the radio wheel to OFF in a vehicle to hear Custom.": "车内将电台轮盘设为 OFF 可听网易云电台。",
+    "In a vehicle use your assigned toggle.": "在车内使用已绑定的开关。",
+    "Hotkey mode: assign Toggle Custom Radio in Settings first.": "热键模式：请先在设置绑定“开关网易云电台”。",
+    "This link is no longer in your list.": "该链接已不在列表中。",
+    "Only failed links need to be retried.": "只需重试失败的链接。",
+    "Remove an unused source and restart the game.": "移除不用的音源并重启游戏。",
+    "Checking the link again.": "正在重新检查链接。",
+    "No songs yet: put music in the music folder": "暂无歌曲：把音乐放进 music 目录",
+    "ALBUM ARTIST": "专辑歌手",
+    "Updated yt-dlp": "yt-dlp 已更新",
+    "Mini Player": "迷你播放器",
+}
+
+
+# 第二轮：空间不足条目改短译文 + 多段落长串（整串映射）
+MAPPING.update({
+    "NOW PLAYING": "播放中  ",  # HUD 按原字节长度(11)读，补 2 空格占满，避免尾部 NUL 显示成方块
+    "Now Playing": "播放中  ",  # 同 11 字节槽位，补空格防止定长读时尾部 NUL 变方块
+    "Toggle Custom Radio": "开关网易电台",
+    "Mute game radio": "静音原电台",
+    "Car muffle": "闷音",
+    "New: ": "新值",
+    "Save: ": "保存",
+    "Play a song in ": "播放歌曲: ",
+    "Only applies when Now Playing is on.": "仅当播放提示开启时有效。",
+    'Turn on "Even out song volume" in Playback.': "请在播放页开启“均衡音量”。",
+    "Turn on Spotify in Sources.": "请在音源页开启Spotify。",
+    "Check for new or removed links.": "检查新增/移除的链接。",
+    "Check for new or removed songs.": "检查新增/移除的歌曲。",
+    "More songs": "更多歌",
+    "Move song": "移动",
+    "List refreshed.": "列表已刷新",
+    "Moved to removed-music.": "已移到 removed-music",
+    "Not set": "未设",
+    "Reading the new link in youtube.txt...": "正在读取 youtube.txt 新链接...",
+    "Link added. Checking it now.": "已加链接，正在检查。",
+    "Music folder not found.": "未找到音乐目录",
+    "Set the radio wheel to OFF in a vehicle to hear Custom.": "车内把电台轮盘设为 OFF可听网易云电台。",
+    "Hotkey mode: assign Toggle Custom Radio in Settings first.": "热键模式：请先在设置绑定“开关网易电台”。",
+    "Updated yt-dlp": "yt-dlp已更新",
+    # 多段落长串 + 带前导换行的前缀串（整串匹配）
+    "\nVolume down: ": "\n音量减: ",
+    "\nStep: ": "\n步进",
+    "\nWheel shortcut: ": "\n轮盘热键: ",
+    "\nNo boost: ": "\n无增益",
+    "\nNew value: ": "\n新值: ",
+    "\nSelect to enter a time in seconds.": "\n选择以输入秒数。",
+    "\nSelect to enter an exact value.": "\n选择以输入精确数值。",
+    "\n\nSelect to check the link or remove it.": "\n\n选择以检查或移除链接。",
+    "\n\nSelect to manage this song.": "\n\n选择以管理此歌曲。",
+    "\n\nSource limit reached. Remove an unused source and restart the game.": "\n\n音源已达上限，移除不用的音源并重启游戏。",
+    "\n\nReady to play.": "\n\n可播放。",
+    "\n\nChecking link...": "\n\n检查链接...",
+    "\n\nRemove this link? Music already saved on disk will stay there.": "\n\n移除链接？已保存的音乐会保留。",
+    "\n\nMove this song to removed-music? To restore it, move it back to the music folder.": "\n\n移入 removed-music？移回 music 可恢复。",
+    "Type a number or use the controls below.\n\nRange: ": "输入数字或用下方控件。\n\n范围: ",
+    "Type a new name or choose Paste name.\n\nEnter: Save\nEsc: Cancel\nBackspace: Delete a character\n\nNew name: ": "输入新名称或选“粘贴名称”。\n\nEnter: 保存\nEsc: 取消\nBackspace: 删除字符\n\n新名称: ",
+    "The clock runs even with the radio off. Pausing stops it.\n\nDoes not affect Spotify or live streams.": "电台关闭时时钟仍会走，暂停则停止。\n\n不影响 Spotify 或直播流。",
+    "Per track: Adjust each song separately.\nPer album: Keep the volume differences on an album. If album data is missing, use Per track.\n\nStarts with the next track.": "每首：分别调整每首歌。\n按专辑：保留专辑内音量差异，缺专辑信息时按每首处理。\n\n从下一首开始生效。",
+    "Any taste: Set the chance below.\nGenre: Only matching cars and places can tune in.\nOff: Only you can tune in.": "不限：下方设几率。\n风格：仅匹配的车辆场所可听。\n关闭：仅你能听。",
+    "At 10%, about 1 in 10 station choices will be Custom Radio.\n\nDoes not change fixed stations or radios already playing.": "10% 时约每 10 个电台选择中有 1 个网易云电台。\n\n不影响固定电台或正在播放的电台。",
+    "On the radio wheel or speaker screen, release both triggers first. A light press skips one second. Hold to repeat.\n\nNot available for live streams.": "在轮盘或扬声器界面，先松开两个扳机。轻按跳 1 秒，按住连发。\n\n直播流不可用。",
+    "On radio changes: When you turn on the radio, switch stations or sources, or skip a song.\nEvery song: Also when a new song starts on Custom Radio.": "换台时：打开电台、换台/换音源或切歌时显示。\n每首歌：新歌开始时也显示。",
+    "Lower the limit to clear unused files.\n\nSet to 0 to stop saving new downloads. Existing files are kept and playback continues.": "调低上限以清理未用文件。\n\n设为 0 停止保存新下载，已有文件保留。",
+    "Desktop app: Supports directional sound and muffling.\nWeb player: Plays directly through your browser, without game effects.\n\nApplies next time you select Spotify.": "桌面端：支持方向音效与闷音。\n网页端：经浏览器直接播放，无游戏音效。\n\n下次选 Spotify 时生效。",
+    "Source limit reached.\n\nRemove an unused source, restart the game and add the link again.": "音源已达上限。\n\n移除不用的音源并重启游戏后再加链接。",
+    "Now playing duration (seconds)": "正在播放时长(秒)",
+})
+MAPPING.pop("Show song details ", None)
+MAPPING.pop("Now Playing duration (seconds)", None)
+MAPPING.pop("Show song details  ", None)
+
+
+def sha256(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def apply_patch(data):
+    """返回 (新数据, 替换次数, 失败列表, 未命中列表)。"""
+    out = bytearray(data)
+    replaced = 0
+    fails, missing = [], []
+    for old, new in MAPPING.items():
+        ob = old.encode("ascii")
+        nb = new.encode("utf-8")
+        pat = ob + b"\x00"
+        found_any = False
+        pos = 0
+        while True:
+            i = data.find(pat, pos)
+            if i < 0:
+                break
+            pos = i + 1
+            # 只匹配独立字符串（前一字节必须是 0）
+            if i > 0 and data[i - 1] != 0:
+                continue
+            found_any = True
+            j = i + len(pat)
+            while j < len(data) and data[j] == 0:
+                j += 1
+            avail = j - i
+            if len(nb) + 1 <= avail:
+                out[i:i + avail] = nb + b"\x00" * (avail - len(nb))
+                replaced += 1
+            else:
+                fails.append((old, new, len(ob), len(nb), avail))
+        if not found_any:
+            missing.append(old)
+    return bytes(out), replaced, fails, missing
+
+
+def apply_all(data):
+    """在原版 asi 数据上依次应用 MAPPING 汉化 + 全部二进制补丁。返回 (new_data, fail数, missing列表)。"""
+    new, n, fails, missing = apply_patch(data)
+    print("  替换 %d 处 | 汉化失败(空间不足) %d | 原串未找到 %d" % (n, len(fails), len(missing)))
+    # 修复按住 D-pad 左时 HUD 闪烁：WheelSession::update 的 car 查询超时 120ms 太短
+    # （本游戏轮盘文本查询间隔约 60~140ms，超过 120ms 就误判关闭→淡出→再淡入）。
+    # VA 0x74311: mov eax, 0x78 (car ? 120 : 400) → 改成 400（与 speaker 相同）。
+    # 文件偏移 0x73711（.text VA 0x1000 / raw 0x400）。字节不匹配则跳过。
+    TIME_OFF = 0x73711
+    new = bytearray(new)
+    timeout_fixed = False
+    if new[TIME_OFF:TIME_OFF + 5] == b"\xb8\x78\x00\x00\x00":
+        new[TIME_OFF + 1:TIME_OFF + 5] = (400).to_bytes(4, "little")
+        timeout_fixed = True
+    # 轮盘输入门限：wheel_input_open() 里 `now-seen < 120ms` 太短（查询间隔 60~140ms）会吞按键，
+    # 但直接 NOP 掉 jae 会导致关掉轮盘后 X/B 依然切歌。正确做法：门限 120ms -> 400ms。
+    # cmp rax,0x78 是 imm8 形式（上限 127），放不下 400，改用 cave：
+    # 把两处 jae rel32 的目标改到 int3 空洞，洞里重做 cmp rax,0x190；>=400 走原拒绝路径，否则回原接受路径。
+    #   处1 VA 0x64f14 jae 0x64fad（file 0x64314）；洞1 VA 0x147bcc（20B）
+    #   处2 VA 0x65101 jae 0x651c5（file 0x64501）；洞2 VA 0x154a3c（20B）
+    #   .text VA/raw 偏移差 0xC00。洞内：cmp rax,0x190(7B) + jae 原拒绝地址(6B) + jmp 原接受地址(5B) = 18B
+    input_fixed = 0
+    CAVE1_VA, CAVE2_VA = 0x147bcc, 0x154a3c
+    SITES = (
+        (0x64314, CAVE1_VA, 0x64fad, 0x64f1a),   # (jae 文件偏移, 洞 VA, 原拒绝 VA, 原接受 VA)
+        (0x64501, CAVE2_VA, 0x651c5, 0x65107),
+    )
+    for off, cave_va, rej_va, acc_va in SITES:
+        if new[off:off + 2] != b"\x0f\x83":
+            continue
+        c_off = cave_va - 0xC00
+        if bytes(new[c_off:c_off + 18]) != b"\xcc" * 18:
+            continue
+        # 1) 主路径 jae -> 洞
+        rel = cave_va - (off + 0xC00 + 6)
+        new[off + 2:off + 6] = rel.to_bytes(4, "little", signed=True)
+        # 2) 洞内：cmp rax, 0x190；jae 原拒绝；jmp 原接受
+        body = bytearray()
+        body += b"\x48\x81\xf8\x90\x01\x00\x00"
+        body += b"\x0f\x83" + ((rej_va - (cave_va + 13)).to_bytes(4, "little", signed=True))
+        body += b"\xe9" + ((acc_va - (cave_va + 18)).to_bytes(4, "little", signed=True))
+        new[c_off:c_off + 18] = bytes(body)
+        input_fixed += 1
+    # WheelSession::update 的稳定期 fresh 门限（偶现吞键的真正根因）：
+    # 源码 `const bool fresh = age < input_ms(80)`，编译为 VA 0x74472 `cmp rbp,0x50` + `setb r12b`。
+    # menu_open = fresh，查询间隔 60~140ms 超过 80ms 的帧 fresh=false → menu_open=false → X/B 被吞。
+    # 0x74472 是 3 条跳转的汇合点（语义=计算 fresh），洞化语义等价：
+    #   主区 0x74472~0x74479 (8B): E9 rel32 jmp 洞F + NOP×3
+    #   洞F VA 0x154a5b (21B): cmp rbp,0x190(7B) + setb r12b(4B) + jmp 0x7447a(5B) = 16B
+    # 车内场景有"松开左键/hud隐藏立即 close"的门在前面，不会引入关轮盘后的输入残余。
+    FRESH_OFF = 0x74472 - 0xC00      # VA 0x74472
+    FRESH_CAVE = 0x154a5b
+    fresh_fixed = False
+    if (bytes(new[FRESH_OFF:FRESH_OFF + 8]) == b"\x48\x83\xfd\x50\x41\x0f\x92\xc4"
+            and bytes(new[FRESH_CAVE - 0xC00:FRESH_CAVE - 0xC00 + 16]) == b"\xcc" * 16):
+        main_va, cave_va = 0x74472, FRESH_CAVE
+        off = FRESH_OFF
+        new[off:off + 5] = b"\xe9" + ((cave_va - (main_va + 5)).to_bytes(4, "little", signed=True))
+        new[off + 5:off + 8] = b"\x90" * 3
+        co = cave_va - 0xC00
+        body = (b"\x48\x81\xfd\x90\x01\x00\x00"                       # cmp rbp, 0x190
+                b"\x41\x0f\x92\xc4"                                   # setb r12b
+                b"\xe9" + ((main_va + 8) - (cave_va + 16)).to_bytes(4, "little", signed=True))
+        new[co:co + 16] = body
+        fresh_fixed = True
+    # 撤掉暂停菜单里的「网易云电台设置」入口（方案 B）：
+    # fm::pause_row::install()（VA 0x7aad0 -> file 0x79ed0，唯一调用点 VA 0x78410）
+    # 是插件接管原生设置页 + 向 VISE 暂停菜单注册行的入口。入口直接 ret 后，
+    # 插件不再碰游戏设置 UI，「设置」恢复原样；电台参数改用 radio.ini 调整。
+    # 原首字节为 48（mov [rsp+0x20],rbx 的 REX.W），写 C3 (ret)。
+    PAUSE_OFF = 0x79ed0
+    pause_disabled = False
+    if new[PAUSE_OFF] == 0x48 and new[PAUSE_OFF + 1:PAUSE_OFF + 4] == b"\x89\x5c\x24":
+        new[PAUSE_OFF] = 0xC3
+        pause_disabled = True
+    new = bytes(new)
+    print("  HUD 超时补丁: %s" % ("120ms -> 400ms" if timeout_fixed else "未应用（字节不匹配/插件版本可能已变）"))
+    print("  轮盘输入门限补丁: %d/2 处 (120ms -> 400ms, cave)" % input_fixed)
+    print("  稳定期 fresh 门限补丁: %s" % ("80ms -> 400ms（偶现吞键修复）" if fresh_fixed else "未应用（字节不匹配）"))
+    print("  暂停菜单入口补丁: %s" % ("已禁用 pause_row::install（设置串页修复）" if pause_disabled else "未应用（字节不匹配/插件版本可能已变）"))
+    if fails:
+        print("  [空间不足，未替换] %d 条:" % len(fails))
+        for old, newtxt, lo, ln, av in fails:
+            print("    old(%d) avail(%d) new(%d): %s -> %s" % (lo, av, ln, old, newtxt))
+    if missing:
+        print("  [原串未找到] %d 条:" % len(missing))
+        for m in missing:
+            print("    -", m)
+    return new, fails, missing
+
+
+def _report_stats(new):
+    return "sha256=%s size=%d" % (sha256(new)[:12], len(new))
+
+
+def do_build(verbose=True):
+    """由仓库里的 .orig 原版重新生成仓库里的 .asi。返回 0 成功 / 1 失败。"""
+    if not os.path.exists(REPO_ORIG):
+        print("[错误] 找不到原版 asi: %s" % REPO_ORIG)
+        print("       请把官方 Custom Radio 1.7.3 的 plugins\\gta6-custom-radio.asi 原版放到这个位置。")
+        return 1
+    data = open(REPO_ORIG, "rb").read()
+    print("源文件: %s (%s)" % (os.path.relpath(REPO_ORIG, PKG_ROOT), _report_stats(data)))
+    new, fails, missing = apply_all(data)
+    if len(new) != len(data):
+        print("[错误] 补丁后长度改变，放弃生成")
+        return 1
+    if fails:
+        print("[错误] 有 %d 处汉化因空间不足失败，放弃生成" % len(fails))
+        return 1
+    old_sha = sha256(open(REPO_ASI, "rb").read()) if os.path.exists(REPO_ASI) else "(无)"
+    with open(REPO_ASI, "wb") as f:
+        f.write(new)
+    print("已生成: %s (%s)" % (os.path.relpath(REPO_ASI, PKG_ROOT), _report_stats(new)))
+    print("旧文件 sha256 前12位: %s  ->  新文件: %s %s" % (
+        old_sha[:12], sha256(new)[:12], "（内容未变）" if old_sha[:12] == sha256(new)[:12] else "（内容已变化，记得一并提交）"))
+    return 0
+
+
+def resolve_targets(args):
+    """返回本机 runner 的 plugins\\gta6-custom-radio.asi 路径列表。"""
+    if args.target:
+        from nr import discover
+        out = []
+        for t in args.target:
+            t = discover.norm(t)
+            if not t:
+                continue
+            p = t if os.path.basename(t).lower() == "gta6-custom-radio.asi" else os.path.join(t, ASI_REL)
+            if not os.path.exists(p):
+                print("[跳过] 不存在: %s" % p)
+                continue
+            if p not in out:
+                out.append(p)
+        return out
+    from nr import discover
+    runners = discover.find_runners(extra=args.search)
+    return [os.path.join(r, ASI_REL) for r in runners if os.path.exists(os.path.join(r, ASI_REL))]
+
+
+def patch_runner(path, args):
+    bak = path + ".orig"
+    print("=" * 60)
+    print(path)
+    if args.reset:
+        if not os.path.exists(bak):
+            print("  [跳过] 没有备份", bak)
+            return 0
+        shutil.copy2(bak, path)
+        print("  已从备份还原")
+        return 0
+    if not os.path.exists(bak):
+        shutil.copy2(path, bak)
+        print("  已备份原文件 ->", os.path.basename(bak))
+    data = open(bak, "rb").read()
+    new, fails, missing = apply_all(data)
+    if args.dry_run:
+        print("  [dry-run] 未写入")
+        return 0
+    if len(new) != len(data):
+        print("  [错误] 长度改变，放弃写入")
+        return 1
+    with open(path, "wb") as f:
+        f.write(new)
+    print("  已写入（sha256 前: %s 后: %s）" % (sha256(data)[:12], sha256(new)[:12]))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="GTA6 Custom Radio 补丁工具（汉化 + 稳定性补丁，可还原/可重建）")
+    ap.add_argument("--build", action="store_true", help="由仓库 mod/plugins/gta6-custom-radio.asi.orig 生成 .asi（改完补丁逻辑必跑）")
+    ap.add_argument("--dry-run", action="store_true", help="只报告，不写入 runner")
+    ap.add_argument("--reset", action="store_true", help="用 runner 里的 .asi.orig 还原")
+    ap.add_argument("--target", action="append", default=[], help="手动指定 runner 目录（可多次）")
+    ap.add_argument("--search", action="append", default=[], help="额外扫描根目录找 runner（可多次）")
+    args = ap.parse_args()
+
+    if args.build:
+        return do_build()
+
+    targets = resolve_targets(args)
+    if not targets:
+        print("找不到目标 gta6-custom-radio.asi（no runner detected）。")
+        print("把 VODKA runner 所在目录告诉我，或手动指定：")
+        print('  python tools\\localize_custom_radio.py --target "D:\\你的VODKA目录"')
+        return 1
+
+    rc = 0
+    for t in targets:
+        rc |= patch_runner(t, args)
+    return 1 if rc else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
