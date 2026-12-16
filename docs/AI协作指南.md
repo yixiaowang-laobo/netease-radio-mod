@@ -1,0 +1,101 @@
+# 给协作者 AI 的上手说明（AI Onboarding）
+
+> 用法：把本仓库 clone 到本机后，对 AI 说：
+> **「读一下仓库里的 `docs/AI协作指南.md` 和 `docs/工作流.md`，按里面的规则接手这个项目」**
+> 本文件是自包含的，照着做即可，不需要额外背景。
+
+---
+
+## 0. 你接手的项目是什么
+
+GTA6（Xbox 1.0.2.1 经 **VODKA** 兼容层在 Windows 运行）里的**网易云电台 Mod**：
+用 **VISE 0.5.2** + **GTA6 Custom Radio 1.7.3**（已汉化 + 二进制补丁），把游戏电台轮盘里一个电台变成「网易云电台」，播放使用者自己网易云账号「我喜欢的音乐」。
+
+- 技术栈：Python 3.8+（`requests` / `mutagen` / `cryptography`）、Windows bat、VISE Luau 脚本、asi 补丁
+- 仓库：`yixiaowang-laobo/netease-radio-mod`（Private，分支 `main`）
+- 工作目录记为 `<repo>`（例：`K:\gta6\NetEaseRadio`）；runner 目录是含 `vodka.exe` 的目录（例：`D:\VODKA`）
+- 当前内部版本：**v1.4**（2026-12-16）
+
+## 1. 上手前必读（按顺序）
+
+1. `docs/工作流.md` —— 完整工作流（安装、双机同步、协作者约定、asi 补丁、发版、踩坑）
+2. `README_必读.txt` —— 给使用者的最短说明
+3. `AI安装指令.md` —— 部署/排障步骤
+4. `tools/` 下脚本本体（`install_mod.py`、`sync_radio.py`、`localize_custom_radio.py`、`nr/*`）
+5. `SHA256SUMS.txt` —— 所有入库文件校验和（除自身）
+
+## 2. 第一步：在本机把环境跑起来
+
+```bat
+cd /d <repo>
+python --version                                   :: 需 3.8+
+python -m pip install requests mutagen cryptography -i https://mirrors.cloud.tencent.com/pypi/simple/
+
+python tools\install_mod.py --find                 :: 看探测到的 runner（判定标志：目录里有 vodka.exe）
+python tools\install_mod.py --yes                  :: 部署 mod/ 到 runner（幂等；探测不到用 --target "<runner目录>"）
+python tools\sync_radio.py --list                  :: 看歌池（首次为空属正常）
+python tools\sync_radio.py                         :: 同步歌池（前提：本机网易云 PC 客户端已登录；--pool 100 可指定数量）
+```
+
+- 进游戏验证：VODKA 启动器 → 上车 → 电台轮盘 → 「网易云电台」；按键 X/B=下一首、Y=音量加、方向下=音量减
+- 日志：`<runner>\vise.log`（搜 `[radio-pad]`）、`<runner>\plugins\gta6-custom-radio\radio.log`、`<repo>\tools\sync_radio.log`
+
+## 3. 硬性规则（违反会出事故）
+
+1. **绝不提交**：`tools/config.json`（含本机网易云 cookie）、`tools/sync_state.json`、`tools/runner_paths.json`、`tools/*.log`、`__pycache__/`、`music/` 歌池、`*.part`（`.gitignore` 已排除；不要用 `git add -f`）
+2. **不直接改 `<runner>` 里的部署产物**：`<runner>\plugins\...`、`<runner>\scripts\...` 都是 `install_mod.py` 部署出来的；要改就改 `<repo>\mod\...` 的源，然后重新部署
+3. **改 `.asi` 必须走生成流程**：改 `tools/localize_custom_radio.py` → `python tools\localize_custom_radio.py --build`（从 `mod/plugins/gta6-custom-radio.asi.orig` 重建 `gta6-custom-radio.asi`，打印新旧 sha）→ 提交脚本 + 生成的 `.asi`。不要用十六进制编辑器直接改 `.asi`
+4. **不要用 UI 自动化/网页抓取碰 GitHub 登录态**：Edge 的 cookie 是 App-Bound `v20` 加密，离线解不开；用仓库里配好的 SSH/GCM（见 §5）
+5. **测试同步别指向真实 runner 的歌池**：新 clone 的 `sync_state.json` 是空的，`sync_radio.py` 认不出已有歌曲会重新下载（同名加 `(1781)` 后缀）。要测就在隔离临时目录造假 runner
+6. **改 bat 注意编码**：`一键安装.bat` 含 `goto` 标签，**必须 GBK（chcp 936）**；`01~04-*.bat` 是 UTF-8 + `chcp 65001` 且不含标签。参见 `docs/工作流.md` §8.4
+7. **不要改换行**：`.gitattributes` 为 `* -text`（保留原始字节）；否则 `SHA256SUMS.txt` 全部对不上。若误触发过换行归一化：`git add --renormalize .` 再提交
+
+## 4. Git 协作流程（每个改动）
+
+```bat
+git pull                                  :: 开工先拉 // 若在旧分支先切回 main 再拉
+git checkout -b feat/<简短描述>
+:: 改代码并本机验证
+python -m py_compile tools\*.py tools\nr\*.py
+python tools\install_mod.py --yes
+:: 如果是改 asi 补丁：python tools\localize_custom_radio.py --build 并提交生成物
+git add -A && git status                  :: 确认没有 config.json / state / log / music 被暂存
+git commit -m "说明改了什么、为什么"
+git push -u origin feat/<简短描述>
+:: 在 GitHub 上提 PR，等对方 review 后由对方（或你）合并；合并后本地切回 main 并 pull
+```
+
+- 修改范围约定：尽量一次 PR 只做一件事；二进制（`.asi/.dll/.lsix`）改动必须在 PR 说明里写清并先拉最新
+- `SHA256SUMS.txt` 用脚本重算：对 `git ls-files` 全部文件（除自身）逐行写 `<sha256>  <路径>`（UTF-8、LF、路径用正斜杠、按路径排序）；改完仓库内容后必须重算并随提交更新
+
+## 5. 网络与认证（国内环境常见）
+
+- `github.com` DNS 偶发被污染 → 实测可用 IP：`140.82.112.4`（备用 `20.205.243.166`）；bash 里可用 `curl --resolve github.com:443:140.82.112.4 ...` 验证
+- 本机 `~/.ssh/config` 已配 `Host github.com → HostName ssh.github.com / Port 443`（直连 `github.com:443` 常超时）
+- 用仓库部署密钥（Deploy Key）或自己的 GitHub SSH Key 都能 push；HTTPS 方式用自己的 GitHub 账号（GCM）
+- 不要为了读浏览器 cookie 去复制 Edge profile / 建 junction / 开 `--remote-debugging-port`（会把 cookie 库清空；已踩过，见 `docs/工作流.md` §8.7）
+
+## 6. 改代码前先看这些"为什么"
+
+- `tools/nr/api.py`：元数据查询必须走批量 `POST /api/v3/song/detail`（body `c=[{"id":..}]`，60 首/批）；逐首 `GET /api/song/detail` 会被风控 `405 操作频繁`。`_json()` 已内置 405/429 退避重试。限流/网络错误不能当"歌曲已下架"写进 `seen`
+- `tools/sync_radio.py`：只有「不存在/下架/无版权/不可播放/VIP/试听」才拉黑进 `seen`；下载 CDN 偶发 403 是可重试的
+- `tools/nr/client_cookie.py`：`%LOCALAPPDATA%\Netease\CloudMusic\webapp91x64\Cookies`（Chromium v10，DPAPI+AES-GCM）；客户端版本目录不同时改 `default_client_dir()`
+- `tools/nr/discover.py`：runner 判定只认目录里有 `vodka.exe`；`game_scarlett_master.exe` 所在是游戏本体目录，不是 runner
+- `mod/plugins/gta6-custom-radio/radio.ini`：`station_name=网易云电台`、`song_max_chars=24`、`bar_y=0.4000`、`pad_wheel_prev_track=X` / `next=B` / `vol_up=Y` / `vol_down=DOWN`、`pad_wheel_source=` 空
+- `localize_custom_radio.py` 补丁顺序与原因见文件头 docstring 和 `docs/工作流.md` §6；`[原串未找到] 28 条` 是已知无害输出
+- 两个 runner（`D:\VODKA`、旧机「GTA6 vodka 启动器」）在旧机是并排的；本机目前只有 `D:\VODKA` 一个
+
+## 7. 当前待办 / 未完成（接手时先对齐）
+
+- [ ] **游戏本体尚未下载完**（`<盘>:\gta6\游戏本体\` 夸克 6 个分卷）→ 下载完解压、配置 VODKA 启动器（生成 `%APPDATA%\app.skuza.vodka\launcher-config.json`）后，重跑 `install_mod.py --yes` 与 `sync_radio.py --list` 确认
+- [ ] **实机进游戏验证**：轮盘出现「网易云电台」、X/B 切歌、Y/方向下音量、暂停菜单「设置」不串页
+- [ ] 一键包 v1.4 在全新机器上的首次体验（当前只在本机验证过；本机已装过）
+- [ ] 待朋友（本文件读者）注册 GitHub 并被加为 Collaborator，接受邀请后即可 push
+
+## 8. 收工前自检
+
+- `git status` 干净，没有未跟踪的敏感文件
+- 改了 `mod/` 或 `tools/`：本机 `install_mod.py --yes` 跑过、`py_compile` 过
+- 改了 asi 补丁：`--build` 重新生成过，`.asi` 与 `.orig` 都提交了
+- `SHA256SUMS.txt` 已重算（如果仓库文件有增删改）
+- PR 描述写清：改了什么 / 为什么 / 怎么验证的
