@@ -27,7 +27,7 @@ local CUSTOM_HASH = 0xF60CF1EA
 local STORAGE_KEY = "lyrics_on"
 local STORAGE_LABEL_KEY = "lyrics_label_id"   -- 上次识别到的歌曲文字标签 id（热重载后直接命中）
 local PROBE_INTERVAL = 0.15     -- 歌曲名探测间隔（秒）
-local PAUSE_STALL = 0.15        -- 游戏时钟停走超过这么久算暂停（和 Custom Radio 插件一致）
+local PAUSE_SAME_TICKS = 3      -- MISC::GET_GAME_TIMER 连续这么多个 tick 没变 = 游戏暂停（~0.1-0.15s）
 local LABEL_BUF_SIZE = 256      -- VISE::_GET_TEXT_LABEL 输出缓冲（最大 255 字节）
 
 -- GTA6 主题色：霓虹粉 → 橙（VI 的粉橙渐变 + 白字）
@@ -81,7 +81,7 @@ local state = {
     scan_idx = 0,       -- 找标签时的线性扫描指针（0..9999）
     last_clock = nil,   -- 上一帧的 vise.time.clock（真实经过时间）
     gt = nil,           -- 上一帧 MISC::GET_GAME_TIMER
-    gt_at = nil,        -- 游戏时钟最后一次变化时的 clock
+    gt_same = 0,        -- 游戏时钟连续没变的 tick 数（判断暂停）
     paused = false,     -- 游戏暂停（暂停菜单/加载）：冻结歌词时间
     seek_logs = 0,      -- 已记录的 seek 日志条数（每次触发记一条，带 rt/lt 原始值，排查用）
     draw_fail = false,
@@ -174,6 +174,7 @@ end
 local SONG_LABEL_BASE = 9900000
 local SONG_LABEL_MOD = 10000
 local SONG_SCAN_PER_PROBE = 64
+local SONG_HEAD_SCAN = 32       -- 每次找不到时固定先扫 0..31（刚就绪时 n 很小）
 
 -- 上次的标签 id 存进 vise.storage：脚本热重载（同一局游戏）后第一次探测就能命中。
 -- ⚠ 游戏重启后插件的 n 会从 0 重新数，旧 id 失效——所以 scan_idx 固定从 0 起，
@@ -305,7 +306,8 @@ local function probe_song()
             pcall(vise.log, "[netease-lyrics] library missing: run tools/lyrics_pregen.py (05-预生成歌词.bat)")
         end
         return
-    end    local title, artist, found_id = "", "", nil
+    end
+    local title, artist, found_id = "", "", nil
     -- 1) 从上次找到的 id 往后看几个（每换一首歌 n+1）
     if state.label_id ~= nil then
         for step = 0, 6 do
@@ -322,7 +324,22 @@ local function probe_song()
             state.scan_idx = 0
         end
     end
-    -- 2) 还不知道 / 上次的已经失效：从扫描指针线性扫一小段
+    -- 2) 固定先扫 0..SONG_HEAD_SCAN-1：网易云电台刚就绪时插件把歌曲标签设成 9900000+n（n 从 0 起），
+    --    这样第一次探测就能命中。之前只有线性扫描指针——刚打开电台时标签还没写，指针空扫越过 0，
+    --    等标签创建后要绕一整圈 10000 个 id（≈23 秒）才扫回 0，表现为「刚开网易云电台按 Y 没反应、
+    --    切好几首歌后才有歌词」。
+    if found_id == nil then
+        for idx = 0, SONG_HEAD_SCAN - 1 do
+            local id = SONG_LABEL_BASE + idx
+            local t = song_label(id, "S")
+            if t ~= "" then
+                title, found_id = t, id
+                artist = song_label(id, "A")
+                break
+            end
+        end
+    end
+    -- 3) 还不知道 / 上次的已经失效：从扫描指针线性扫一小段（兜底）
     if found_id == nil then
         for _ = 1, SONG_SCAN_PER_PROBE do
             local idx = state.scan_idx
@@ -429,36 +446,51 @@ local function seek_update(now, apply)
 end
 
 vise.on_tick(function(dt)
-    local okc, now = pcall(vise.time.clock)
-    if not okc or type(now) ~= "number" then
-        now = 0.0
-    end
-    -- 真实经过时间：vise.time.clock() 是单调时钟秒。不用 on_tick 的 dt——VISE 的 tick
-    -- 低于 60Hz 时 dt 会被上限截断，按 dt 累加会让歌词进度明显慢于真实播放（实测约 1/4 速度）。
-    local real_dt = now - (state.last_clock or now)
-    state.last_clock = now
-    if real_dt < 0 then
-        real_dt = 0.0
-    elseif real_dt > 0.5 then
-        real_dt = 0.5
-    end
-
-    state.on_custom = station_hash() == CUSTOM_HASH
-
-    -- 游戏暂停检测：暂停菜单/加载时 MISC::GET_GAME_TIMER 不再前进（和 Custom Radio 插件的
-    -- g_game_paused 判断一致）；暂停期间 Custom 音频停住，歌词时间一起冻结。
+    -- 时间基准：MISC::GET_GAME_TIMER（毫秒，真实 1:1；暂停菜单/加载/过场时停走）。
+    -- ⚠ 不能用 vise.time.clock() 当墙钟：它是 Luau 的 os.clock（本进程 CPU 时间），
+    --   游戏占空比低时走得比真实时间慢 → 歌词越走越慢、LT/RT 的 250ms 重复也变慢（歌词偏慢的原因）。
+    --   VISE 的 on_tick 的 dt 也不行（tick 低于 60Hz 时被截断）。两处都只作 fallback。
     local gt = ncall("MISC::GET_GAME_TIMER", "->i32")
+    local now = 0.0
+    local dt_real = 0.0
     if type(gt) == "number" then
+        if state.gt ~= nil and gt ~= state.gt then
+            local d = gt - state.gt
+            if d < 0 then
+                d = d + 4294967296
+            end
+            dt_real = d / 1000.0
+            if dt_real > 2.0 then
+                dt_real = 2.0
+            end
+        end
         if state.gt == nil or gt ~= state.gt then
             state.gt = gt
-            state.gt_at = now
+            state.gt_same = 0
+        else
+            state.gt_same = state.gt_same + 1
         end
-        local paused = state.gt_at ~= nil and (now - state.gt_at) > PAUSE_STALL
+        now = gt / 1000.0
+        -- 暂停：游戏时钟连续几个 tick 没变（正常每个 tick 都会前进）——暂停菜单/加载/过场，
+        -- 和插件 g_game_paused 一致；期间冻结 state.t、不探测、不响应 LT/RT。
+        local paused = state.gt_same >= PAUSE_SAME_TICKS
         if paused ~= state.paused then
             state.paused = paused
             pcall(vise.log, "[netease-lyrics] game " .. (paused and "paused (lyrics frozen)" or "resumed"))
         end
+    else
+        local okc, c = pcall(vise.time.clock)
+        now = (okc and type(c) == "number") and c or 0.0
+        dt_real = now - (state.last_clock or now)
+        if dt_real < 0 then
+            dt_real = 0.0
+        elseif dt_real > 0.5 then
+            dt_real = 0.5
+        end
+        state.last_clock = now
     end
+
+    state.on_custom = station_hash() == CUSTOM_HASH
 
     -- Y 键开关歌词：只在网易云电台生效
     if state.on_custom and vise.input.pad_just_pressed("Y") then
@@ -470,7 +502,7 @@ vise.on_tick(function(dt)
     -- 只在网易云电台时探测当前歌曲；切走时保留上次的歌与计时（Custom 的引擎自己继续放）
     if state.on_custom then
         if not state.paused then
-            state.probe = state.probe + real_dt
+            state.probe = state.probe + dt_real
             if state.probe >= PROBE_INTERVAL then
                 state.probe = 0.0
                 local ok, err = pcall(probe_song)
@@ -487,7 +519,7 @@ vise.on_tick(function(dt)
         if state.paused then
             seek_update(now, false)
         else
-            state.t = state.t + real_dt
+            state.t = state.t + dt_real
             seek_update(now, true)
             if state.on_custom then
                 sync_native_time(now)
