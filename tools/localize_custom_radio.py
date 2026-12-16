@@ -24,8 +24,9 @@ r"""GTA6 Custom Radio 插件补丁工具：菜单汉化 + 稳定性补丁（原�
   8. 快进快退禁用（seek_by 入口 ret）：LT/RT 与键盘 O/U 不再快进快退
   9. 控制面板隐藏「快进 / 快退」两行（4 条 lea 指向空串 + radio.ini key_scrub_fwd= / key_scrub_back= 留空）
  10. 歌曲进度条两端的 LT/RT 提示隐藏（fm::hud::triggers 两个实例化入口 ret）
- 11. 离开 >=3 秒再切回网易云电台时从头播（恢复块 target 归零；需 radio.ini radio_clock=1）
- 12. 切回门槛 3s -> 0.25s（恢复块 comisd 的常量改指向 0.25；配合补丁 11，3 秒内切回也从头播）
+ 11. （已撤销）恢复块 target 归零 —— 切回网易云电台不再从头重播，保持插件原生的「按离开时长前移」
+ 12. 取消恢复块「离开 >= 3 秒」门槛（jb → NOP）：只要离开过就按离开时长前移，歌词「加 away 秒」精确
+ 13. 切回时绝不换下一首（target >= length → target = played）：离开期间歌会播完时原地继续
 """
 import argparse
 import hashlib
@@ -678,29 +679,36 @@ def apply_all(data):
         if bytes(new[off:off + 3]) == b"\x48\x8b\xc4":
             new[off] = 0xC3
             trig_disabled += 1
-    # 离开 >= 3 秒再切回网易云电台时「从头播」：radio_engine.cpp worker() 的恢复块
-    #   if (!was_playing && away_s >= 3.0 && clock_on_ && src && src->rate && !is_stream(src_station)) {
-    #       const double adv = away_s; away_s = 0;
-    #       const uint64_t target = played + (uint64_t)(adv * src->rate);   // ← 改成 0
-    #       ... if (src->seek(target)) { played = target; np_pos_ = played; ... } }
-    # 编译为 VA 0x180090bf5 `4D 03 F0`(add r14, r8；r14=target)。改成 `45 31 F6`(xor r14d,r14d)
-    # → target=0 → src->seek(0)、played=0 → 回到网易云电台时歌曲从头播（需 radio.ini radio_clock=1，
-    # 否则 away_s 不累计、这个块不会执行）。游戏暂停/插件暂停期间 away_s 不累计 → 不会误触发。
-    RESUME_OFF = 0x8FFF5   # VA 0x180090bf5
-    resume_restart = False
-    if bytes(new[RESUME_OFF:RESUME_OFF + 3]) == b"\x4d\x03\xf0":
-        new[RESUME_OFF:RESUME_OFF + 3] = b"\x45\x31\xf6"
-        resume_restart = True
-    # 补丁 12：把恢复块的「离开 >= 3 秒」门槛降到 0.25 秒。
-    # 否则 3 秒内切走再切回来时歌曲原地继续，而音箱场景下插件还会多播 ~1.5 秒（heard 窗口），
-    # 歌词脚本在电台 hash 变化时就冻结 → 歌词比声音慢。
-    # VA 0x180090b2b `66 0F 2F 05 disp32`(comisd xmm0,[rip+disp]；xmm0=away_s) → disp 改指向 .rdata 里
-    # 已有的 0.25 常量（VA 0x180172b40）；原来的 3.0 常量（VA 0x180172b68）被别处引用，不能改值。
-    AWAY_DISP_OFF = 0x8FF2F   # disp32 的文件偏移（指令 VA 0x180090b2b，disp 在 +4）
-    away_lowered = False
-    if bytes(new[AWAY_DISP_OFF - 4:AWAY_DISP_OFF + 4]) == b"\x66\x0f\x2f\x05\x35\x20\x0e\x00":
-        new[AWAY_DISP_OFF:AWAY_DISP_OFF + 4] = (0x180172B40 - 0x180090B33).to_bytes(4, "little", signed=True)
-        away_lowered = True
+    # 补丁 11（已撤销）：恢复块保持原样 `target = played + adv * src->rate`
+    #   → 切回网易云电台时歌曲按「你不在听的时间」往前走到它该到的位置（不重播）。
+    #
+    # 补丁 12：取消恢复块的「离开 >= 3 秒」门槛（jb → NOP），只要离开过就一定走恢复块。
+    #   radio_engine.cpp worker()：
+    #     if (!was_playing && away_s >= 3.0 && clock_on_ && src && src->rate && !is_stream(...)) {
+    #         const double adv = away_s; away_s = 0;
+    #         const uint64_t target = played + (uint64_t)(adv * src->rate);
+    #         ... if (src->seek(target)) { played = target; np_pos_ = played; ... } }
+    #   VA 0x180090b33 `0F 82 rel32`(jb 0x180090cdb：away_s < 门槛就整块跳过) → 6× NOP。
+    #   为什么必须取消门槛：插件的 away_s 从「它认为自己停止播放」那一刻起算（音箱 / 走出可听范围
+    #   时比电台 hash 变化晚 ~1.5s，heard 窗口），而歌词脚本的 away 从 hash 变化起算。
+    #   只要恢复块一定执行，target = played + away_s*rate = 歌词 t + 脚本 away（heard 窗口正好抵消），
+    #   歌词「加 away 秒」就是精确的；保留门槛的话，3 秒内切回时插件原地继续、歌词却已经往前加了。
+    AWAY_JB_OFF = 0x8FF33   # VA 0x180090b33
+    away_always = False
+    if bytes(new[AWAY_JB_OFF:AWAY_JB_OFF + 6]) == b"\x0f\x82\xa2\x01\x00\x00":
+        new[AWAY_JB_OFF:AWAY_JB_OFF + 6] = b"\x90" * 6
+        away_always = True
+    # 补丁 13：切回时绝不「换下一首」——离开期间这首歌会播完的话，改为原地继续。
+    #   原逻辑：target >= length 时走「换下一首并 seek 到溢出位置」分支（VA 0x180090c02 起）。
+    #   改成：target >= length → target = played（r8），并且永远走 seek 分支（VA 0x180090c79）。
+    #   VA 0x180090bfd `4C 3B F2`(cmp r14,rdx) 之后原为 `72 77`(jb seek)；
+    #   新字节：72 03 (jb +3) / 4D 89 C6 (mov r14,r8) / EB 72 (jmp 0x180090c79)，覆盖 VA 0x180090c00~c06。
+    #   已确认整个 .text 没有任何跳转落进 0x180090c02~0x180090c19（原「换下一首」分支），覆盖安全。
+    CLAMP_OFF = 0x90000   # VA 0x180090c00
+    clamp_in_place = False
+    if bytes(new[CLAMP_OFF:CLAMP_OFF + 7]) == b"\x72\x77\x48\x8b\xc2\x4c\x3b":
+        new[CLAMP_OFF:CLAMP_OFF + 7] = b"\x72\x03\x4d\x89\xc6\xeb\x72"
+        clamp_in_place = True
     new = bytes(new)
     print("  HUD 超时补丁: %s" % ("120ms -> 400ms" if timeout_fixed else "未应用（字节不匹配/插件版本可能已变）"))
     print("  轮盘输入门限补丁: %d/2 处 (120ms -> 400ms, cave)" % input_fixed)
@@ -711,8 +719,8 @@ def apply_all(data):
     print("  快进快退禁用补丁: %s" % ("已禁用 seek_by（LT/RT 与键盘 O/U 不再快进快退）" if seek_disabled else "未应用（字节不匹配/插件版本可能已变）"))
     print("  控制面板快进/快退行隐藏: %d/4 处" % rows_hidden)
     print("  进度条 LT/RT 提示隐藏: %d/2 处" % trig_disabled)
-    print("  切回网易云电台从头播补丁: %s" % ("已应用（恢复块 target 归零；需 radio_clock=1）" if resume_restart else "未应用（字节不匹配/插件版本可能已变）"))
-    print("  切回门槛 3s -> 0.25s 补丁: %s" % ("已应用（离开 >=0.25 秒再切回就从头播）" if away_lowered else "未应用（字节不匹配/插件版本可能已变）"))
+    print("  切回恢复块门槛取消补丁: %s" % ("已应用（离开过就按离开时长前移，不重播；需 radio_clock=1）" if away_always else "未应用（字节不匹配/插件版本可能已变）"))
+    print("  切回不换下一首补丁: %s" % ("已应用（离开期间歌会播完时原地继续，不跳下一首）" if clamp_in_place else "未应用（字节不匹配/插件版本可能已变）"))
     if fails:
         print("  [空间不足，未替换] %d 条:" % len(fails))
         for old, newtxt, lo, ln, av in fails:
