@@ -11,13 +11,14 @@
 --   （joaat("9900000+n" + "S"/"A")，n 每换一首 +1；见下方 probe_song 注释），
 --   按「歌手 - 歌名」查 scripts/lib/netease_lyrics_library.luau；
 --   歌名一变就重置计时，用 vise.time.clock()（墙钟/单调时钟，1:1 真实时间）画进度（不依赖任何后台进程）。
---   进度同步：轮盘打开时手柄 LT/RT 快退/快进由 Custom Radio 插件处理（轻按 ±1s、深按 ±5s、
---   按住每 250ms 一次），本脚本读同一组扳机输入把 state.t 按相同规则步进；
+--   进度同步：快进/快退已整体禁用（asi 补丁 seek_by 入口 ret + radio.ini key_scrub_fwd/back 留空），
+--   歌曲不会再被拖动，本脚本也不再读 LT/RT；
+--   从别的电台切回网易云电台时插件从头重播（asi 补丁禁用了「电台时钟」续播）→ 歌词时间归零；
 --   游戏暂停（暂停菜单/加载/过场：MISC::GET_GAME_TIMER 在墙钟上停走超过 0.5s）时冻结计时。
 --   不在网易云电台（切到别的电台 / 关收音机）时也冻结：radio.ini 里 radio_clock=0，插件的音乐原地等待、
 --   回来从原位置继续，歌词时间必须一起停（否则回来就超前）。
 --   ⚠ 已知限制：步行离开车/音箱超出可听范围（车 35m、音箱 15m）时插件同样会暂停播放，但脚本感知不到，
---   歌词会继续走；回到范围内若发现歌词超前，用 LT 快退校准。
+--   歌词会继续走；回到范围内若发现歌词超前：切到别的电台再切回网易云电台（歌曲会从头播、歌词自动归零）。
 --   ⚠ 计时不要用 MISC::GET_GAME_TIMER：按住十字键左打开电台轮盘时游戏会减速（时间膨胀），
 --   游戏时钟变慢 → 歌词跟着变慢/停住，而歌是正常播的。GET_GAME_TIMER 只用于判断暂停。
 --   ⚠ 不要定时调用 AUDIO::_FIND_ENTITY_RADIO_SONG_TEXT：会被 Custom Radio 当成「音箱界面
@@ -89,7 +90,6 @@ local state = {
     gt = nil,           -- 上一帧 MISC::GET_GAME_TIMER（只用来判断暂停）
     gt_at = nil,        -- 游戏时钟最后一次变化时的墙钟时间（vise.time.clock）
     paused = false,     -- 游戏暂停（暂停菜单/加载）：冻结歌词时间
-    seek_logs = 0,      -- 已记录的 seek 日志条数（每次触发记一条，带 rt/lt 原始值，排查用）
     draw_fail = false,
     hud_err = false,
     lib_missing = false,
@@ -304,67 +304,9 @@ local function probe_song()
 end
 
 -- ---------------------------------------------------------------------------
--- 进度同步：LT/RT 快退快进（不用 native，删掉了不可靠的 AUDIO::_GET_CURRENT_TRACK_TIME）
+-- 快进/快退已禁用（asi 补丁：seek_by 入口 ret；radio.ini key_scrub_fwd/back 留空），
+-- 歌曲不会再被 LT/RT 或键盘 O/U 拖动，所以这里不再同步扳机输入。
 -- ---------------------------------------------------------------------------
--- Custom Radio 在轮盘/音箱界面打开时响应 LT/RT（plugin.cpp 的 WheelSeek::poll）：
---   扳机 > 30/255 算按下；轻按 ±1 秒、> 200/255 深按 ±scrub_step_seconds 秒；
---   同方向按住每 250ms 重复一次；轮盘打开前就按着的扳机要先松开才生效（blocked）。
--- 歌词计时是本脚本自己加的，读不到插件内部进度，所以这里按同样的规则把 state.t 一起步进。
-local SEEK_REPEAT = 0.25
-local SEEK_STEP_SECONDS = 5      -- 与 mod/plugins/gta6-custom-radio/radio.ini 的 scrub_step_seconds 一致
-local SEEK_ON = 30 / 255
-local SEEK_FULL = 200 / 255
-
-local seek = { blocked_lt = false, blocked_rt = false, dir = 0, repeat_at = 0.0 }
-
-local function seek_update(now, apply)
-    local ok_l, lt = pcall(vise.input.pad_axis, "LT")
-    local ok_r, rt = pcall(vise.input.pad_axis, "RT")
-    if not ok_l or type(lt) ~= "number" then
-        lt = 0.0
-    end
-    if not ok_r or type(rt) ~= "number" then
-        rt = 0.0
-    end
-    local lt_down = lt > SEEK_ON
-    local rt_down = rt > SEEK_ON
-    local ok_w, wheel = pcall(vise.input.pad_is_down, "DPAD_LEFT")
-    if not ok_w then
-        wheel = false
-    end
-    if not (wheel and state.on_custom and apply) then
-        -- 轮盘没开（或不在网易云电台 / 暂停）：插件此时不响应，按着的键记为 blocked
-        seek.blocked_lt = lt_down
-        seek.blocked_rt = rt_down
-        seek.dir = 0
-        return
-    end
-    seek.blocked_lt = seek.blocked_lt and lt_down
-    seek.blocked_rt = seek.blocked_rt and rt_down
-    local p_lt = lt_down and not seek.blocked_lt
-    local p_rt = rt_down and not seek.blocked_rt
-    local dir = (p_rt and 1 or 0) - (p_lt and 1 or 0)
-    if dir == 0 then
-        seek.dir = 0
-        return
-    end
-    if dir == seek.dir and now < seek.repeat_at then
-        return
-    end
-    seek.dir = dir
-    seek.repeat_at = now + SEEK_REPEAT
-    local full = (p_rt and dir > 0 and rt > SEEK_FULL) or (p_lt and dir < 0 and lt > SEEK_FULL)
-    local sec = full and SEEK_STEP_SECONDS or 1
-    state.t = state.t + dir * sec
-    if state.t < 0 then
-        state.t = 0.0
-    end
-    if state.seek_logs < 80 then
-        state.seek_logs = state.seek_logs + 1
-        pcall(vise.log, string.format("[netease-lyrics] seek %s %ds (rt=%.3f lt=%.3f) t=%.1f",
-            dir > 0 and "forward" or "back", sec, rt, lt, state.t))
-    end
-end
 
 vise.on_tick(function(dt)
     -- 时间基准：vise.time.clock()（墙钟/单调时钟，1:1 真实时间，含等待时间；Windows 下 Luau 的
@@ -388,7 +330,14 @@ vise.on_tick(function(dt)
         dt_real = 0.5
     end
 
-    state.on_custom = station_hash() == CUSTOM_HASH
+    -- 电台切换检测：从别的电台切回网易云电台时，插件会从头重播当前这首歌（asi 补丁禁用了
+    -- 「电台时钟」续播），歌词时间必须归零；切走时保留（radio_clock=0，插件在原地等）。
+    local on_custom_now = station_hash() == CUSTOM_HASH
+    if on_custom_now and not state.on_custom then
+        state.t = 0.0
+        pcall(vise.log, "[netease-lyrics] back on Custom: song restarts -> t=0")
+    end
+    state.on_custom = on_custom_now
 
     -- 暂停检测：暂停菜单/加载/过场时游戏时钟不再前进；按墙钟算它多久没变过。
     -- 轮盘打开期间游戏可能减速甚至停走（时间膨胀），此时把参考时间刷成现在，不算暂停。
@@ -432,14 +381,12 @@ vise.on_tick(function(dt)
         state.probe = PROBE_INTERVAL
     end
 
-    -- radio_clock=0（见 radio.ini）：不在网易云电台（切到别的电台 / 关收音机）时插件的音乐原地等待，
-    -- 回来时从原位置继续 → 歌词时间必须一起冻结，否则回来就超前了。
+    -- 不在网易云电台（切到别的电台 / 关收音机）时冻结：radio_clock=0，插件的音乐原地等待。
+    -- 从别的电台切回网易云电台时插件会从头重播（asi 补丁禁用了电台时钟续播）→ 歌词时间归零，
+    -- 见上面 on_custom false→true 的处理。
     if state.key ~= nil then
-        if state.paused or not state.on_custom then
-            seek_update(now, false)
-        else
+        if not state.paused and state.on_custom then
             state.t = state.t + dt_real
-            seek_update(now, true)
         end
     end
 end)
