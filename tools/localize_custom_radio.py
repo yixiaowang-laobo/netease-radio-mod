@@ -79,11 +79,11 @@ MAPPING = {
     "Next source": "换音源",
     "Previous source": "上一音源",
     "Toggle Custom": "开关电台",
-    # 这两个串只被 controls_list() 引用（已反汇编确认），控制面板上就显示成歌词字号两行：
-    # 「放大歌词 RT」「缩小歌词 LT」——LT/RT 已不再快进快退（补丁 8 seek_by 入口 ret），
-    # 改由 mod/scripts/netease_lyrics.luau 在轮盘打开时读扳机调歌词字号。
-    "Seek forward": "放大歌词",
-    "Seek back": "缩小歌词",
+    # 这两个串只被 controls_list() 引用（已反汇编确认），控制面板上就显示成歌词速度两行：
+    # 「加快歌词 RT」「减慢歌词 LT」——LT/RT 已不再快进快退（补丁 8 seek_by 入口 ret），
+    # 改由 mod/scripts/netease_lyrics.luau 在轮盘打开时读扳机调歌词速度偏移。
+    "Seek forward": "加快歌词",
+    "Seek back": "减慢歌词",
     "Wheel volume up": "轮盘音量+",
     "Wheel volume down": "轮盘音量-",
     "Next source (wheel)": "换音源(轮盘)",
