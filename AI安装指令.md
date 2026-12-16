@@ -159,7 +159,7 @@ python tools\sync_radio.py
 音量调节在车内生效（音量属于车载电台），每次 ±0.1，跨会话记住。首次按键会写 `<runner>\vise.log`
 （搜 `[radio-pad]`），可用于排错。
 
-**歌词**（`mod\scripts\netease_lyrics.luau` + 后台 `tools\lyrics_daemon.py`）：当前电台是「网易云电台」时按手柄 **Y** 打开/关闭歌词（**仅限网易云电台**；别的电台按 Y 无效），打开后当前这一句显示在**游戏原生的任务提示行**（`VISE::_SHOW_OBJECTIVE`，UTF-8 原生中文，常驻、换句自动更新；间奏/切到别的电台自动清除；游戏自己的任务目标占用该行时暂不显示、闲下来自动恢复）；开关状态跨会话记住（默认开）；按 Y 时任务提示行会短暂提示「歌词：已开启/已关闭」。歌词服务监听 `radio.log` 的 `[Local Music]` 换歌行，查网易云歌词并重写 `<runner>\scripts\lib\netease_lyrics_data.luau`（VISE 自动热重载，`tools\lyrics_cache.json` 缓存，开头「作词/作曲…」制作信息已过滤）；服务没运行就没有歌词数据（不影响电台播放）。排错：`tools\lyrics_daemon.log`、`<runner>\vise.log`（搜 `[netease-lyrics]`）。
+**歌词**（`mod\scripts\netease_lyrics.luau` + 后台 `tools\lyrics_daemon.py`）：当前电台是「网易云电台」时按手柄 **Y** 打开/关闭歌词（**仅限网易云电台**；别的电台按 Y 无效），开关状态跨会话记住（默认开）。显示在**屏幕右下角**（VISE overlay 自绘）：当前句大字，已唱过的部分按本句时长从左到右染成 GTA6 霓虹粉（卡拉OK 进度），未唱部分是暗白色；下面一行是下一句（小一号半透明）；左边一条粉→橙渐变强调条，背后一块半透明深色圆角底；间奏空行时只暗色预告下一句。歌词服务监听 `radio.log` 的 `[Local Music]` 换歌行，查网易云歌词后用 PIL 预渲染成透明长条 PNG（`<runner>\scripts\lyrics\<id>_pN.png`，白字黑描边），并重写 `<runner>\scripts\lib\netease_lyrics_data.luau`（行时间表+每行宽度+分页；VISE 自动热重载；`--prewarm` 已预生成歌池全部 PNG；`tools\lyrics_cache.json` 缓存，开头「作词/作曲…」制作信息已过滤）；服务没运行就没有歌词数据（不影响电台播放），测前先双击一次 `05-启动歌词服务.bat`。排错：`tools\lyrics_daemon.log`、`<runner>\vise.log`（搜 `[netease-lyrics]`）。
 
 若电台没出现或没声音，看这两个日志定位：
 
