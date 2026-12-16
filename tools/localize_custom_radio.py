@@ -19,6 +19,7 @@ r"""GTA6 Custom Radio 插件补丁工具：菜单汉化 + 稳定性补丁（原�
   3. 轮盘输入门限 120ms -> 400ms（两处 cave；修 X/B 按键不灵。勿改回 NOP jae）
   4. 稳定期 fresh 门限 80ms -> 400ms（cave；修偶现吞键）
   5. pause_row::install 入口 ret（撤暂停菜单「网络电台设置」入口，修设置串页）
+  6. shuffle 键响应禁用（je→jmp）：控制面板「显示歌词 Y」行借用 shuffle 绑定（radio.ini pad_shuffle=Y）
 """
 import argparse
 import hashlib
@@ -88,7 +89,10 @@ MAPPING = {
     "Every song": "每首歌",
     "Any taste": "不限",
     "Volume step (%)": "音量步进(%)",
-    "Toggle shuffle": "切换随机",
+    # 控制面板「显示歌词」行：借用默认空着的 shuffle 绑定行（"Toggle shuffle" → 「显示歌词」，
+    # radio.ini 里 pad_shuffle=Y 让它显示成「显示歌词  Y」），同时禁用插件的 shuffle 键响应，
+    # 把 Y 留给 VISE 歌词脚本（见 apply_all 的 SHUF_OFF 补丁）。
+    "Toggle shuffle": "显示歌词",
     "Toggle Custom Radio": "开关网易云电台",
     "Music boost": "音乐增益",
     "Loudness mode": "响度模式",
@@ -241,7 +245,7 @@ MAPPING = {
     "Raise the volume of Custom Radio by 5 points.": "将网易云电台音量调高 5。",
     "Built-in stations are not affected.": "不影响内置电台。",
     "Lower the volume of Custom Radio by 5 points.": "将网易云电台音量调低 5。",
-    "Turn shuffle on or off without changing your saved setting.": "临时开关随机播放，不改保存的设置。",
+    "Turn shuffle on or off without changing your saved setting.": "显示或关闭屏幕歌词，不改保存的设置。",
     "Also works with Spotify if the player supports shuffle.": "Spotify 播放器支持时同样有效。",
     "Set how far a full trigger press skips through a song.": "设置一次满行程按键的快进幅度。",
     "Not available for live streams.": "直播流不可用。",
@@ -615,11 +619,22 @@ def apply_all(data):
     if new[PAUSE_OFF] == 0x48 and new[PAUSE_OFF + 1:PAUSE_OFF + 4] == b"\x89\x5c\x24":
         new[PAUSE_OFF] = 0xC3
         pause_disabled = True
+    # 禁用 shuffle 键响应（控制面板「显示歌词 Y」行借用 shuffle 绑定）：
+    # radio.ini 设 pad_shuffle=Y 后 controls_list 生成一行 "Toggle shuffle [Y]"（文案已改成「显示歌词」）。
+    # 源码 `const bool k_shuffle = (...) && input; if (k_shuffle) { g_cfg.shuffle = !...; ... }`
+    # 编译为 VA 0x180063cee `84 db`(test bl,bl) + 0x180063cf0 `74 3a`(je +0x3a)；
+    # 把 je 改成 jmp（EB 3A）永远跳过该块，按 Y 不会再切 shuffle（Y 交给 VISE 歌词脚本）。
+    SHUF_OFF = 0x630f0   # VA 0x180063cf0；.text VA 0x1000 / raw 0x400 → 文件偏移 = VA - 0xC00
+    shuffle_disabled = False
+    if bytes(new[SHUF_OFF - 2:SHUF_OFF + 4]) == b"\x84\xdb\x74\x3a\x80\x3d" and new[SHUF_OFF] == 0x74:
+        new[SHUF_OFF] = 0xEB
+        shuffle_disabled = True
     new = bytes(new)
     print("  HUD 超时补丁: %s" % ("120ms -> 400ms" if timeout_fixed else "未应用（字节不匹配/插件版本可能已变）"))
     print("  轮盘输入门限补丁: %d/2 处 (120ms -> 400ms, cave)" % input_fixed)
     print("  稳定期 fresh 门限补丁: %s" % ("80ms -> 400ms（偶现吞键修复）" if fresh_fixed else "未应用（字节不匹配）"))
     print("  暂停菜单入口补丁: %s" % ("已禁用 pause_row::install（设置串页修复）" if pause_disabled else "未应用（字节不匹配/插件版本可能已变）"))
+    print("  shuffle 键禁用补丁: %s" % ("已禁用（控制面板「显示歌词 Y」行借用 shuffle 绑定）" if shuffle_disabled else "未应用（字节不匹配/插件版本可能已变）"))
     if fails:
         print("  [空间不足，未替换] %d 条:" % len(fails))
         for old, newtxt, lo, ln, av in fails:
