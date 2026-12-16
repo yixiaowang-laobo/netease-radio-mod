@@ -69,7 +69,7 @@ python tools\sync_radio.py            # 读取本机网易云客户端登录态�
 ## 2. 包里有什么
 
 ```
-网易云电台Mod_v1.3/
+网易云电台Mod_v1.4/
 ├─ AI安装指令.md          ← 本文件，先读它
 ├─ README_必读.txt         ← 人类速览版
 ├─ mod/                    ← VISE + Custom Radio 的完整干净文件（music\ 为空）
