@@ -98,6 +98,15 @@ def cut_text(s, n):
     return s
 
 
+# 歌词里混进来的 BOM / 零宽字符（网易云个别歌词行首带 \ufeff，PIL 会画成豆腐块）
+_ZW_CHARS = dict.fromkeys(map(ord, "\ufeff\u200b\u200c\u200d\u2060\u00ad"), None)
+
+
+def clean_lyric_text(s):
+    """去掉 BOM / 零宽字符并去掉首尾空白。"""
+    return (s or "").translate(_ZW_CHARS).strip()
+
+
 def parse_lrc(text):
     """LRC -> [[t_seconds, text], ...]（按时间排序；保留空行作为间奏/静音标记）。"""
     rows = []
@@ -122,7 +131,7 @@ def parse_lrc(text):
                 break
             tags.append(mm)
             pos += mm.end()
-        body = raw[pos:].strip()
+        body = clean_lyric_text(raw[pos:])
         if not tags:
             continue
         if body and CREDIT_RE.match(body):
@@ -146,6 +155,30 @@ class LyricsCache:
                 self.data = d
         except Exception:
             pass
+        self.normalize()
+
+    def normalize(self):
+        """把缓存里的歌词文本统一清洗（去掉旧缓存里混入的 BOM/零宽字符），有变化就写回。"""
+        changed = False
+        for k, rows in list(self.data.items()):
+            if not isinstance(rows, list):
+                continue
+            out = []
+            for r in rows:
+                try:
+                    t, txt = float(r[0]), clean_lyric_text(str(r[1]))
+                except Exception:
+                    changed = True
+                    continue
+                if txt != r[1] or len(r) != 2:
+                    changed = True
+                out.append([r[0], txt])
+            if out != rows:
+                changed = True
+            self.data[k] = out
+        if changed:
+            self.save()
+        return changed
 
     def save(self):
         try:
