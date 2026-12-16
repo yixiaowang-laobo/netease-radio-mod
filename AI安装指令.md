@@ -4,6 +4,22 @@
 > 然后说一句「按这个文件帮我把网易云电台装好」。AI 会自行完成安装、路径探测、账号衔接、同步歌曲和验证。
 > 如果 AI 只收到了这段文字、没收到压缩包，它会检查文件是否存在并明确告诉你缺什么。
 
+## 从 Git 仓库安装（推荐，和压缩包等价）
+
+仓库：`https://github.com/yixiaowang-laobo/netease-radio-mod`（**私有**，需先被加为 Collaborator 才能 clone）
+
+```bash
+git clone https://github.com/yixiaowang-laobo/netease-radio-mod.git
+cd netease-radio-mod
+python tools\install_mod.py --yes     # 自动探测本机 VODKA runner；探测不到再 --target "<含 vodka.exe 的目录>"
+python tools\sync_radio.py            # 读取本机网易云客户端登录态，同步「我喜欢的音乐」歌曲池（默认 30 首）
+```
+
+- 仓库里**不含任何账号 cookie / 缓存 / 歌曲**：`tools\config.json` 由安装器从 `config.example.json` 生成，运行时读你本机网易云客户端的登录态
+- 歌曲池数量在 `tools\config.json` 的 `game_radio.pool_tracks`（默认 30，可改 100 或更多）
+- 依赖同下方第 1 步：`requests` `mutagen` `cryptography`
+- 进游戏验证：电台轮盘 → 「网易云电台」（按键 X/B=下一首、Y=音量加、方向下=音量减）
+
 ---
 
 ## 0. 一句话目标
