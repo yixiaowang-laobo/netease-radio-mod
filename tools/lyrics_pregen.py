@@ -312,6 +312,22 @@ def read_song_tags(path):
     return title, artist
 
 
+def read_song_duration(path):
+    """读音频时长（秒）；读不到返回 0.0。歌词脚本靠它判断「离开期间这首歌会不会播完」。"""
+    if MutagenFile is None:
+        return 0.0
+    try:
+        m = MutagenFile(path)
+    except Exception:
+        return 0.0
+    info = getattr(m, "info", None) if m is not None else None
+    try:
+        v = float(getattr(info, "length", 0.0) or 0.0)
+    except Exception:
+        return 0.0
+    return v if v > 0 else 0.0
+
+
 def read_song_meta(path, fname):
     """返回 (tag_title, tag_artist, file_title, file_artist)。
     文件名规则（sync_radio.track_filename）：`歌名 - 歌手.ext`。"""
@@ -461,8 +477,11 @@ def write_library(path, entries, index, meta=None):
         "  entries = {",
     ]
     for ent in entries:
-        buf.append("    { nol = %s, pages = { %s }, lines = {" % (
+        dur = float(ent.get("dur") or 0.0)
+        dur_txt = (" dur = %.2f," % dur) if dur > 0 else ""
+        buf.append("    { nol = %s,%s pages = { %s }, lines = {" % (
             "true" if ent["nol"] else "false",
+            dur_txt,
             ", ".join(_lua_str(p) for p in ent["pages"])))
         for ln in ent["lines"]:
             buf.append("      { %.2f, %d, %.1f }," % (ln["t"], ln["r"], ln["w"]))
@@ -502,8 +521,9 @@ def runner_from_music_dir(d):
 def scan_pool(root, quiet=False):
     """读 runner 音乐目录，返回歌曲列表（去重后的 dict 列表）。
 
-    每项: {title, artist（查歌词用，标签优先、没标签用文件名）, tt, ta, ft, fa}
-    tt/ta = 音频标签里的歌名/歌手（游戏轮盘原生读到的就是它们）；ft/fa = 文件名拆出来的。
+    每项: {title, artist（查歌词用，标签优先、没标签用文件名）, tt, ta, ft, fa, dur}
+    tt/ta = 音频标签里的歌名/歌手（游戏轮盘原生读到的就是它们）；ft/fa = 文件名拆出来的；
+    dur = 音频时长（秒），给歌词脚本判断「离开期间歌会不会播完」用。
     """
     music_dir = os.path.join(root, "plugins", "gta6-custom-radio", "music")
     if not os.path.isdir(music_dir):
@@ -522,7 +542,8 @@ def scan_pool(root, quiet=False):
             continue
         key = (title, artist)
         if key not in songs:
-            songs[key] = {"title": title, "artist": artist, "tt": tt, "ta": ta, "ft": ft, "fa": fa}
+            songs[key] = {"title": title, "artist": artist, "tt": tt, "ta": ta, "ft": ft, "fa": fa,
+                          "dur": read_song_duration(path)}
     return [songs[k] for k in sorted(songs.keys())]
 
 
@@ -576,6 +597,7 @@ def pregen(runner_roots, quiet=False):
             if not rows and not known:
                 continue  # 歌词获取失败（网络等）：这次先不放，下次预生成再试
             info = build_strip(script_dir, artist, title, rows or [], stats=stats)
+            info["dur"] = float(s.get("dur") or 0.0)
             entries.append(info)
             idx = len(entries)  # Lua 数组从 1 开始
             for p in info["pages"]:
