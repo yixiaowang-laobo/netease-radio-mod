@@ -25,6 +25,7 @@ r"""GTA6 Custom Radio 插件补丁工具：菜单汉化 + 稳定性补丁（原�
   9. 控制面板隐藏「快进 / 快退」两行（4 条 lea 指向空串 + radio.ini key_scrub_fwd= / key_scrub_back= 留空）
  10. 歌曲进度条两端的 LT/RT 提示隐藏（fm::hud::triggers 两个实例化入口 ret）
  11. 离开 >=3 秒再切回网易云电台时从头播（恢复块 target 归零；需 radio.ini radio_clock=1）
+ 12. 切回门槛 3s -> 0.25s（恢复块 comisd 的常量改指向 0.25；配合补丁 11，3 秒内切回也从头播）
 """
 import argparse
 import hashlib
@@ -690,6 +691,16 @@ def apply_all(data):
     if bytes(new[RESUME_OFF:RESUME_OFF + 3]) == b"\x4d\x03\xf0":
         new[RESUME_OFF:RESUME_OFF + 3] = b"\x45\x31\xf6"
         resume_restart = True
+    # 补丁 12：把恢复块的「离开 >= 3 秒」门槛降到 0.25 秒。
+    # 否则 3 秒内切走再切回来时歌曲原地继续，而音箱场景下插件还会多播 ~1.5 秒（heard 窗口），
+    # 歌词脚本在电台 hash 变化时就冻结 → 歌词比声音慢。
+    # VA 0x180090b2b `66 0F 2F 05 disp32`(comisd xmm0,[rip+disp]；xmm0=away_s) → disp 改指向 .rdata 里
+    # 已有的 0.25 常量（VA 0x180172b40）；原来的 3.0 常量（VA 0x180172b68）被别处引用，不能改值。
+    AWAY_DISP_OFF = 0x8FF2F   # disp32 的文件偏移（指令 VA 0x180090b2b，disp 在 +4）
+    away_lowered = False
+    if bytes(new[AWAY_DISP_OFF - 4:AWAY_DISP_OFF + 4]) == b"\x66\x0f\x2f\x05\x35\x20\x0e\x00":
+        new[AWAY_DISP_OFF:AWAY_DISP_OFF + 4] = (0x180172B40 - 0x180090B33).to_bytes(4, "little", signed=True)
+        away_lowered = True
     new = bytes(new)
     print("  HUD 超时补丁: %s" % ("120ms -> 400ms" if timeout_fixed else "未应用（字节不匹配/插件版本可能已变）"))
     print("  轮盘输入门限补丁: %d/2 处 (120ms -> 400ms, cave)" % input_fixed)
@@ -701,6 +712,7 @@ def apply_all(data):
     print("  控制面板快进/快退行隐藏: %d/4 处" % rows_hidden)
     print("  进度条 LT/RT 提示隐藏: %d/2 处" % trig_disabled)
     print("  切回网易云电台从头播补丁: %s" % ("已应用（恢复块 target 归零；需 radio_clock=1）" if resume_restart else "未应用（字节不匹配/插件版本可能已变）"))
+    print("  切回门槛 3s -> 0.25s 补丁: %s" % ("已应用（离开 >=0.25 秒再切回就从头播）" if away_lowered else "未应用（字节不匹配/插件版本可能已变）"))
     if fails:
         print("  [空间不足，未替换] %d 条:" % len(fails))
         for old, newtxt, lo, ln, av in fails:
