@@ -27,13 +27,26 @@ from nr import discover  # noqa: E402
 MOD_DIR = os.path.join(os.path.dirname(HERE), "mod")
 VERSION = "1.4"
 
+# 这些是「运行时由 tools\lyrics_pregen.py 预生成」的文件：仓库里只放占位（给校验器/打包用），
+# 安装时不能拿占位覆盖 runner 里已经生成好的真数据。
+GENERATED_REL = {os.path.normcase(os.path.join("scripts", "lib", "netease_lyrics_library.luau"))}
+
+
+def _skip_generated(dirpath, names):
+    rel = os.path.relpath(dirpath, MOD_DIR)
+    skipped = set()
+    for n in names:
+        if os.path.normcase(os.path.join(rel, n)) in GENERATED_REL:
+            skipped.add(n)
+    return skipped
+
 
 def install_to(d):
     for name in os.listdir(MOD_DIR):
         src = os.path.join(MOD_DIR, name)
         dst = os.path.join(d, name)
         if os.path.isdir(src):
-            shutil.copytree(src, dst, dirs_exist_ok=True)
+            shutil.copytree(src, dst, dirs_exist_ok=True, ignore=_skip_generated)
         else:
             shutil.copy2(src, dst)
     os.makedirs(os.path.join(d, "plugins", "gta6-custom-radio", "music"), exist_ok=True)
