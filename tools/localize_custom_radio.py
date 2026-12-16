@@ -25,7 +25,7 @@ r"""GTA6 Custom Radio 插件补丁工具：菜单汉化 + 稳定性补丁（原�
   9. （已撤销）控制面板隐藏「快进 / 快退」两行 —— 现在复用成「放大歌词 RT / 缩小歌词 LT」两行
  10. 歌曲进度条两端的 LT/RT 提示隐藏（fm::hud::triggers 两个实例化入口 ret）
  11. 切到网易云电台（含切走再切回）时歌曲从头播：恢复块 target 归零（需 radio.ini radio_clock=1）
- 12. 取消恢复块「离开 >= 3 秒」门槛（jb → NOP）：只要离开过就一定走恢复块 → 从头播
+ 12. （已撤销）取消恢复块「离开 >= 3 秒」门槛 —— 会导致换歌分支每轮循环重复进入、歌曲不停切换
  13. 切到网易云电台时换一首新歌从头播：永远走「换下一首」分支（jb → NOP）+ 溢出量清零（shuffle=1 → 随机新歌）
 """
 import argparse
@@ -683,14 +683,13 @@ def apply_all(data):
     if bytes(new[RESUME_OFF:RESUME_OFF + 3]) == b"\x4d\x03\xf0":
         new[RESUME_OFF:RESUME_OFF + 3] = b"\x45\x31\xf6"
         resume_restart = True
-    # 补丁 12：取消恢复块的「离开 >= 3 秒」门槛（jb → NOP），只要离开过就一定走恢复块（从头播）。
-    #   VA 0x180090b33 `0F 82 rel32`(jb 0x180090cdb：away_s < 门槛就整块跳过) → 6× NOP。
-    #   保留门槛的话，3 秒内切走再切回来时插件原地继续，歌曲不会从头播。
-    AWAY_JB_OFF = 0x8FF33   # VA 0x180090b33
-    away_always = False
-    if bytes(new[AWAY_JB_OFF:AWAY_JB_OFF + 6]) == b"\x0f\x82\xa2\x01\x00\x00":
-        new[AWAY_JB_OFF:AWAY_JB_OFF + 6] = b"\x90" * 6
-        away_always = True
+    # 补丁 12（已撤销）：**必须保留插件原本的「离开 >= 3 秒」门槛**（VA 0x180090b33 的 jb）。
+    #   踩过的坑：把这条 jb 改成 NOP 之后，换歌分支（补丁 13）每轮 worker 循环都会被重新进入
+    #   —— 换歌路径不会把 was_playing 置 1，只会把 away_s 清零；门槛没了就等于「只要没在播就再换一首」，
+    #   实测切到网易云电台后歌曲不停切换（vise.log 刷 custom-radio: next track）。
+    #   恢复门槛后：换完歌 away_s=0 < 3.0 → 走 0x180090cdb（away_s 清零、was_playing=1）→ 不会重复进入。
+    #   代价：切走不足 3 秒再切回来时插件不换歌（歌曲原地继续），符合插件原生行为。
+    #
     # 补丁 13：切到网易云电台时**换一首新歌从头播**（而不是把当前这首歌从头重播）。
     #   恢复块原本：target < length → seek(target)；target >= length（离开期间歌会播完）→ 走「换下一首」
     #   并按溢出秒数 seek 进新歌。补丁 11 把 target 归零后永远走 seek(0)（同一首从头播）。
@@ -723,7 +722,6 @@ def apply_all(data):
     print("  快进快退禁用补丁: %s" % ("已禁用 seek_by（LT/RT 与键盘 O/U 不再快进快退；LT/RT 改归歌词字号）" if seek_disabled else "未应用（字节不匹配/插件版本可能已变）"))
     print("  进度条 LT/RT 提示隐藏: %d/2 处" % trig_disabled)
     print("  切到网易云电台从头播补丁: %s" % ("已应用（恢复块 target 归零；需 radio_clock=1）" if resume_restart else "未应用（字节不匹配/插件版本可能已变）"))
-    print("  切回门槛取消补丁: %s" % ("已应用（离开过就一定走恢复块 → 从头播）" if away_always else "未应用（字节不匹配/插件版本可能已变）"))
     print("  切到网易云换新歌从头播补丁: %s" % ("已应用（永远走换下一首分支 + 溢出量清零；shuffle=1 → 随机新歌）" if next_on_resume else "未应用（字节不匹配/插件版本可能已变）"))
     if fails:
         print("  [空间不足，未替换] %d 条:" % len(fails))
