@@ -13,12 +13,14 @@
 --   歌名一变就重置计时，用 vise.time.clock()（墙钟/单调时钟，1:1 真实时间）画进度（不依赖任何后台进程）。
 --   进度同步：快进/快退已整体禁用（asi 补丁 seek_by 入口 ret + radio.ini key_scrub_fwd/back 留空），
 --   歌曲不会再被拖动，本脚本也不再读 LT/RT；
---   从别的电台切回网易云电台时插件从头重播（asi 补丁禁用了「电台时钟」续播）→ 歌词时间归零；
+--   切走再切回网易云电台：不重播、也不跳下一首，歌词去追歌的进度。
+--     插件侧（radio.ini radio_clock=1 + asi 补丁 12/13）：你不在听的时候歌曲继续「走」，切回时按
+--     离开时长往前 seek 到它该到的位置；离开期间这首歌会播完的话改为原地继续（不换下一首）。
+--     脚本侧：离开时冻结并累计 away 秒（游戏运行、未暂停才算），切回时 t += away；
+--     若 t + away >= 歌曲时长（entry.dur）说明插件走的是「原地继续」，t 保持不变。
+--     这样歌词和插件的 target = played + away_s*rate 完全一致（插件的 away_s 从它停止播放那一刻
+--     起算，比电台 hash 变化晚一个 heard 窗口；两边一加一减正好抵消，所以是精确的）。
 --   游戏暂停（暂停菜单/加载/过场：MISC::GET_GAME_TIMER 在墙钟上停走超过 0.5s）时冻结计时。
---   不在网易云电台（切到别的电台 / 关收音机）时也冻结：radio.ini 里 radio_clock=0，插件的音乐原地等待、
---   回来从原位置继续，歌词时间必须一起停（否则回来就超前）。
---   ⚠ 已知限制：步行离开车/音箱超出可听范围（车 35m、音箱 15m）时插件同样会暂停播放，但脚本感知不到，
---   歌词会继续走；回到范围内若发现歌词超前：切到别的电台再切回网易云电台（歌曲会从头播、歌词自动归零）。
 --   ⚠ 计时不要用 MISC::GET_GAME_TIMER：按住十字键左打开电台轮盘时游戏会减速（时间膨胀），
 --   游戏时钟变慢 → 歌词跟着变慢/停住，而歌是正常播的。GET_GAME_TIMER 只用于判断暂停。
 --   ⚠ 不要定时调用 AUDIO::_FIND_ENTITY_RADIO_SONG_TEXT：会被 Custom Radio 当成「音箱界面
@@ -26,7 +28,8 @@
 --   ⚠ 不要用 AUDIO::_GET_CURRENT_TRACK_TIME 校准进度：实测它返回的秒数不跟着 Custom 电台
 --   的歌走（会停在别的值上把歌词锁死）。
 -- 数据：scripts/lib/netease_lyrics_library.luau 由 tools/lyrics_pregen.py 预生成（全部歌曲的时间轴 +
---   每行宽度 + 分页 + 查表索引），换歌/换歌单后重新运行预生成（05-预生成歌词.bat / 同步歌单时自动跑）。
+--   每行宽度 + 分页 + 歌曲时长 dur + 查表索引），换歌/换歌单后重新运行预生成（05-预生成歌词.bat / 同步歌单时自动跑）。
+--   ⚠ 库里没有 dur（旧版本预生成）时，切回只能按「不换歌」处理，歌词可能比歌快一点 → 重新跑一次预生成。
 -- 开关：当前电台是「网易云电台」（hash 0xF60CF1EA）时按手柄 Y 打开/关闭，仅限网易云电台；
 --       状态存 vise.storage 的 lyrics_on（默认开，跨会话记住）。
 
@@ -35,7 +38,6 @@ local STORAGE_KEY = "lyrics_on"
 local STORAGE_LABEL_KEY = "lyrics_label_id"   -- 上次识别到的歌曲文字标签 id（热重载后直接命中）
 local PROBE_INTERVAL = 0.15     -- 歌曲名探测间隔（秒）
 local PAUSE_STALL = 0.5         -- MISC::GET_GAME_TIMER 在墙钟上停走超过这么久 = 游戏暂停（暂停菜单/加载）
-local RESTART_AWAY = 0.3        -- 离开网易云电台这么久（秒，游戏运行且未暂停）再切回来：插件会从头重播，歌词归零（插件门槛已降到 0.25s）
 local LABEL_BUF_SIZE = 256      -- VISE::_GET_TEXT_LABEL 输出缓冲（最大 255 字节）
 
 -- GTA6 主题色：霓虹粉 → 橙（VI 的粉橙渐变 + 白字）
@@ -332,18 +334,31 @@ vise.on_tick(function(dt)
         dt_real = 0.5
     end
 
-    -- 电台切换检测：插件的「电台时钟」（radio.ini radio_clock=1）会累计你不在听的时间
-    -- （游戏运行、未暂停时才算），离开 >= 3 秒再切回网易云电台时插件会从头重播当前这首歌
-    -- （asi 补丁 11 把恢复位置 target 改成 0）→ 歌词时间跟着归零；
-    -- 离开不足 3 秒时插件是原地继续，歌词保持冻结后的时间（不能归零，否则歌词会比声音慢）。
+    -- 电台切换检测：切走再切回网易云电台时「歌词去追歌的进度」（不重播、不跳下一首）。
+    -- 插件侧（radio.ini radio_clock=1 + asi 补丁 12/13）：你不在听的时候歌曲继续「走」，
+    -- 切回时按离开时长往前 seek；离开期间这首歌会播完的话改为原地继续（不换下一首）。
+    -- 脚本侧：离开时冻结并累计 away 秒（游戏运行、未暂停才算），切回时 t += away；
+    -- 若 t + away >= 歌曲时长（entry.dur）说明插件走的是「原地继续」，t 保持不变。
     local on_custom_now = station_hash() == CUSTOM_HASH
     if on_custom_now and not state.on_custom then
         local away = state.away_s or 0.0
-        if away >= RESTART_AWAY then
-            state.t = 0.0
-            pcall(vise.log, string.format("[netease-lyrics] back on Custom after %.1fs away: song restarts -> t=0", away))
+        local dur = 0.0
+        if state.entry ~= nil then
+            dur = tonumber(state.entry.dur) or 0.0
+        end
+        if dur <= 0.0 then
+            log_once("nodur", "[netease-lyrics] 歌词库没有歌曲时长 dur：重新跑一次 05-预生成歌词.bat（切回时按「不换歌」处理）")
+        end
+        local new_t = state.t + away
+        if dur > 0.0 and new_t >= dur then
+            -- 离开期间这首歌会播完：插件（补丁 13）原地继续，歌词也原地继续
+            pcall(vise.log, string.format(
+                "[netease-lyrics] back on Custom after %.1fs away: song would have ended -> resume in place (t=%.1f)",
+                away, state.t))
         else
-            pcall(vise.log, string.format("[netease-lyrics] back on Custom after %.1fs away: resume in place", away))
+            state.t = new_t
+            pcall(vise.log, string.format(
+                "[netease-lyrics] back on Custom after %.1fs away: lyrics catch up -> t=%.1f", away, state.t))
         end
         state.away_s = 0.0
     end
@@ -378,7 +393,7 @@ vise.on_tick(function(dt)
         pcall(vise.log, "[netease-lyrics] toggle -> " .. (show and "on" or "off"))
     end
 
-    -- 只在网易云电台时探测当前歌曲；切走时保留上次的歌与计时（radio_clock=0：插件在原地等，回来接着放）
+    -- 只在网易云电台时探测当前歌曲；切走时保留上次的歌与计时（回来时按上面的规则追进度）
     if state.on_custom then
         if not state.paused then
             state.probe = state.probe + dt_real
@@ -394,9 +409,8 @@ vise.on_tick(function(dt)
         state.probe = PROBE_INTERVAL
     end
 
-    -- 不在网易云电台（切到别的电台 / 关收音机）时冻结：radio_clock=0，插件的音乐原地等待。
-    -- 从别的电台切回网易云电台时插件会从头重播（asi 补丁禁用了电台时钟续播）→ 歌词时间归零，
-    -- 见上面 on_custom false→true 的处理。
+    -- 不在网易云电台（切到别的电台 / 关收音机）时冻结计时，离开的秒数累计进 state.away_s；
+    -- 切回时一次性加到 t 上（见上面 on_custom false→true 的处理），所以这里不能加。
     if state.key ~= nil then
         if not state.paused and state.on_custom then
             state.t = state.t + dt_real
