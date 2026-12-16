@@ -23,13 +23,13 @@ echo [环境] 使用 Python：
 
 rem ---------- 1. 依赖 ----------
 echo.
-echo [1/3] 安装 Python 依赖（requests / mutagen / cryptography）...
-%PY% -m pip install --disable-pip-version-check -q requests mutagen cryptography -i https://mirrors.cloud.tencent.com/pypi/simple/
+echo [1/3] 安装 Python 依赖（requests / mutagen / cryptography / pillow）...
+%PY% -m pip install --disable-pip-version-check -q requests mutagen cryptography pillow -i https://mirrors.cloud.tencent.com/pypi/simple/
 if errorlevel 1 (
   echo    腾讯云镜像失败，换清华源重试...
-  %PY% -m pip install --disable-pip-version-check -q requests mutagen cryptography -i https://pypi.tuna.tsinghua.edu.cn/simple/
+  %PY% -m pip install --disable-pip-version-check -q requests mutagen cryptography pillow -i https://pypi.tuna.tsinghua.edu.cn/simple/
 )
-%PY% -c "import requests, mutagen, cryptography" >nul 2>&1
+%PY% -c "import requests, mutagen, cryptography, PIL" >nul 2>&1
 if errorlevel 1 goto DEPFAIL
 echo    依赖就绪。
 
@@ -55,7 +55,7 @@ echo  全部完成！
 echo   - 进游戏：双击 03-启动游戏+同步.bat，或自己打开 VODKA 启动器
 echo   - 游戏里：上车 - 电台轮盘 - 选「网易云电台」
 echo   - 手柄：X/B=下一首   十字键上=音量加   十字键下=音量减   Y=歌词开关（仅网易云电台）
-echo   - 歌词：先双击 05-启动歌词服务.bat（后台常驻），游戏里按 Y 打开/关闭右下角歌词（粉字进度+下一句预览）
+echo   - 歌词：同步歌单时已自动预生成；游戏里按 Y 打开/关闭右下角歌词（粉字进度+下一句预览）；换歌后可双击 05-预生成歌词.bat 重新生成
 echo   - 以后补歌/换歌：双击 02-同步歌单.bat
 echo ============================================================
 pause
@@ -73,9 +73,9 @@ exit /b 1
 
 :DEPFAIL
 echo.
-echo [错误] Python 依赖安装失败（requests / mutagen / cryptography）。
+echo [错误] Python 依赖安装失败（requests / mutagen / cryptography / pillow）。
 echo  检查网络后重试，或手动运行：
-echo  python -m pip install requests mutagen cryptography -i https://mirrors.cloud.tencent.com/pypi/simple/
+echo  python -m pip install requests mutagen cryptography pillow -i https://mirrors.cloud.tencent.com/pypi/simple/
 pause
 exit /b 1
 
