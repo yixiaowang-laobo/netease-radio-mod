@@ -1,0 +1,133 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vise.dev/schemas/vise.ini.schema.json",
+  "title": "VISE Configuration (vise.ini)",
+  "description": "Schema for VISE runtime and Luau scripting configuration ([vise] and [luau] sections in vise.ini).",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "vise": {
+      "type": "object",
+      "description": "Primary VISE core and Luau runtime settings.",
+      "additionalProperties": false,
+      "properties": {
+        "tick_hz": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 240,
+          "default": 60,
+          "description": "Target script tick frequency in Hz (1..240)."
+        },
+        "poll_interval_ms": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 1000,
+          "default": 25,
+          "description": "Interval in milliseconds between scans for a matching game image (5..1000)."
+        },
+        "log_level": {
+          "type": "string",
+          "enum": [
+            "trace",
+            "debug",
+            "info",
+            "warn",
+            "error"
+          ],
+          "default": "info",
+          "description": "Minimum log severity written to vise.log."
+        },
+        "enable_luau_watch": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable live hot-reload watching of .luau scripts in scripts_dir."
+        },
+        "enable_plugin_watch": {
+          "type": "boolean",
+          "default": false,
+          "description": "Watch and shadow-copy eligible native plugins for hot reload."
+        },
+        "enable_overlay": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the core D3D11/DX12 overlay hook."
+        },
+        "stop_game_watchdog": {
+          "type": "boolean",
+          "default": false,
+          "description": "For debugging plugins only: stops the game's own watchdog, which otherwise ends the game after 30 s without progress. A real hang then lasts until the game is closed."
+        },
+        "profiles_dir": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?![/\\\\])(?!.*(?:^|[/\\\\])\\.\\.(?:$|[/\\\\]))[^:\\u0000-\\u001f]+$",
+          "default": "profiles",
+          "description": "Safe relative subdirectory containing game build profiles and native maps."
+        },
+        "plugins_dir": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?![/\\\\])(?!.*(?:^|[/\\\\])\\.\\.(?:$|[/\\\\]))[^:\\u0000-\\u001f]+$",
+          "default": "plugins",
+          "description": "Safe relative subdirectory containing native .asi / .so plugins."
+        },
+        "scripts_dir": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?![/\\\\])(?!.*(?:^|[/\\\\])\\.\\.(?:$|[/\\\\]))[^:\\u0000-\\u001f]+$",
+          "default": "scripts",
+          "description": "Safe relative subdirectory containing watched .luau scripts and scripts/lib/ modules."
+        },
+        "max_scripts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64,
+          "default": 32,
+          "description": "Maximum number of watched .luau scripts loaded concurrently (clamped to 1..64)."
+        },
+        "max_source_bytes": {
+          "type": "integer",
+          "minimum": 4096,
+          "maximum": 1048576,
+          "default": 262144,
+          "description": "Maximum UTF-8 source size in bytes per .luau script or require() module (clamped to 4 KiB..1 MiB)."
+        },
+        "max_storage_bytes": {
+          "type": "integer",
+          "minimum": 4096,
+          "maximum": 1048576,
+          "default": 65536,
+          "description": "Maximum JSON size in bytes per script's vise.storage KV store (clamped to 4 KiB..1 MiB)."
+        }
+      }
+    },
+    "luau": {
+      "type": "object",
+      "description": "Optional [luau] section overrides for script limits (values are clamped to safe bounds).",
+      "additionalProperties": false,
+      "properties": {
+        "max_scripts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64,
+          "default": 32,
+          "description": "Maximum number of watched .luau scripts loaded concurrently (clamped to 1..64)."
+        },
+        "max_source_bytes": {
+          "type": "integer",
+          "minimum": 4096,
+          "maximum": 1048576,
+          "default": 65536,
+          "description": "Maximum UTF-8 source size in bytes per .luau script or require() module (clamped to 4 KiB..1 MiB)."
+        },
+        "max_storage_bytes": {
+          "type": "integer",
+          "minimum": 4096,
+          "maximum": 1048576,
+          "default": 65536,
+          "description": "Maximum JSON size in bytes per script's vise.storage KV store (clamped to 4 KiB..1 MiB)."
+        }
+      }
+    }
+  }
+}

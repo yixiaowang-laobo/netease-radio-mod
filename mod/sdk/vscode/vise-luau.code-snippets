@@ -1,0 +1,587 @@
+{
+  "VISE Luau Mod Boilerplate": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-mod",
+      "vise-luau-mod"
+    ],
+    "description": "Complete offline-safe VISE GTA VI 1.0.2.1 Luau mod with storage, events, hotkey, menu, and HUD",
+    "body": [
+      "-- ${1:My VISE Mod} - GTA VI 1.0.2.1 Hot-Reloadable Luau Mod",
+      "-- Threading rule: call vise.native.* ONLY inside vise.on_tick (never inside vise.ui.*).",
+      "",
+      "local saved_hud = vise.storage.get(\"show_hud\")",
+      "local show_hud: boolean = if type(saved_hud) == \"boolean\" then saved_hud else true",
+      "local pending_action = false",
+      "local clock_text = \"OFFLINE\"",
+      "local pos_x, pos_y, pos_z = 0.0, 0.0, 0.0",
+      "",
+      "vise.events.on(\"${2:my_mod}.toggle_hud\", function(payload)",
+      "\tif type(payload) == \"boolean\" then",
+      "\t\tshow_hud = payload",
+      "\telse",
+      "\t\tshow_hud = not show_hud",
+      "\tend",
+      "\tvise.storage.set(\"show_hud\", show_hud)",
+      "end)",
+      "",
+      "vise.log(\"${1:My VISE Mod}: loaded (natives=\" .. tostring(vise.native.available()) .. \")\")",
+      "",
+      "vise.on_tick(function(dt: number)",
+      "\tif vise.input.just_pressed(\"${3:F4}\") then",
+      "\t\tshow_hud = not show_hud",
+      "\t\tvise.storage.set(\"show_hud\", show_hud)",
+      "\t\tvise.events.emit(\"${2:my_mod}.hud_changed\", { visible = show_hud })",
+      "\tend",
+      "",
+      "\tif not vise.native.available() then",
+      "\t\treturn",
+      "\tend",
+      "",
+      "\tlocal ok_h, hours = pcall(vise.native.call, \"CLOCK::GET_CLOCK_HOURS\", \"->i32\")",
+      "\tlocal ok_m, minutes = pcall(vise.native.call, \"CLOCK::GET_CLOCK_MINUTES\", \"->i32\")",
+      "\tif ok_h and ok_m then",
+      "\t\tclock_text = string.format(\"%02d:%02d\", hours, minutes)",
+      "\tend",
+      "",
+      "\tlocal ok_ped, ped = pcall(vise.native.call, \"PLAYER::PLAYER_PED_ID\", \"->h\")",
+      "\tif ok_ped and vise.native.handle_valid(ped) then",
+      "\t\tlocal ok_pos, x, y, z = pcall(vise.native.call, \"ENTITY::GET_ENTITY_COORDS\", \"h,b->v3\", ped, true)",
+      "\t\tif ok_pos then",
+      "\t\t\tpos_x, pos_y, pos_z = x, y, z",
+      "\t\tend",
+      "\tend",
+      "",
+      "\tif pending_action then",
+      "\t\tpending_action = false",
+      "\t\t$0",
+      "\tend",
+      "end)",
+      "",
+      "vise.ui.on_menu(function()",
+      "\tvise.ui.window(\"${1:My VISE Mod}\", function()",
+      "\t\tvise.ui.text(\"Clock: \" .. clock_text)",
+      "\t\tvise.ui.text(string.format(\"Pos: %.1f, %.1f, %.1f\", pos_x, pos_y, pos_z))",
+      "\t\tlocal next_hud, changed = vise.ui.checkbox(\"Show HUD (${3:F4})\", show_hud)",
+      "\t\tif changed then",
+      "\t\t\tshow_hud = next_hud",
+      "\t\t\tvise.storage.set(\"show_hud\", show_hud)",
+      "\t\tend",
+      "\t\tif vise.ui.button(\"Run Action\") then",
+      "\t\t\tpending_action = true",
+      "\t\tend",
+      "\tend, { x = 48, y = 48, w = 280, h = 160 })",
+      "end)",
+      "",
+      "vise.ui.on_hud(function()",
+      "\tif not show_hud then",
+      "\t\treturn",
+      "\tend",
+      "\tvise.ui.draw_rect(24, 24, 240, 56, 0.08, 0.06, 0.14, 0.85, 8.0)",
+      "\tvise.ui.draw_text(36, 32, \"${1:My VISE Mod}  \" .. clock_text, 0.96, 0.72, 0.90, 1.0)",
+      "\tvise.ui.draw_text(36, 52, string.format(\"X %.1f  Y %.1f  Z %.1f\", pos_x, pos_y, pos_z), 0.92, 0.96, 1.0, 1.0)",
+      "end)"
+    ]
+  },
+  "VISE Events Pub/Sub": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-events",
+      "vise-event-on"
+    ],
+    "description": "Subscribe to and broadcast cross-script VISE events via vise.events",
+    "body": [
+      "local ${1:sub_token} = vise.events.on(\"${2:mod.event_name}\", function(payload)",
+      "\tif type(payload) ~= \"table\" then",
+      "\t\treturn",
+      "\tend",
+      "\t$0",
+      "end)",
+      "",
+      "-- Broadcast to all loaded Luau scripts (JSON-serializable payload):",
+      "-- vise.events.emit(\"${2:mod.event_name}\", { key = \"value\" })",
+      "-- Unsubscribe manually if needed (auto-cleaned on hot reload):",
+      "-- vise.events.off(${1:sub_token})"
+    ]
+  },
+  "VISE Persistent Storage": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-storage",
+      "vise-store"
+    ],
+    "description": "Load and persist typed settings in the sandboxed per-script JSON KV store",
+    "body": [
+      "local ${1:setting_value}: ${2:boolean} = ${3:true}",
+      "do",
+      "\tlocal saved = vise.storage.get(\"${4:setting_key}\")",
+      "\tif type(saved) == \"${2:boolean}\" then",
+      "\t\t${1:setting_value} = saved",
+      "\tend",
+      "end",
+      "",
+      "local function save_${1:setting_value}(value: ${2:boolean})",
+      "\t${1:setting_value} = value",
+      "\tvise.storage.set(\"${4:setting_key}\", value)",
+      "end",
+      "$0"
+    ]
+  },
+  "VISE Timer (after / every)": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-timer",
+      "vise-timer-after",
+      "vise-timer-every"
+    ],
+    "description": "Schedule one-shot or recurring script-tick callbacks via vise.timer (auto-cleaned on reload)",
+    "body": [
+      "local ${1:timer_id}: number? = nil",
+      "",
+      "-- One-shot callback after delay_ms (0..86400000 ms):",
+      "local ${2:once_id} = vise.timer.after(${3:1500}, function()",
+      "\tvise.log(\"${4:One-shot timer fired}\")",
+      "end)",
+      "",
+      "-- Recurring callback every interval_ms (clamped min 1 ms):",
+      "${1:timer_id} = vise.timer.every(${5:5000}, function()",
+      "\t$0",
+      "end)",
+      "",
+      "-- Cancel a specific timer or clear all timers owned by this script:",
+      "-- if ${1:timer_id} ~= nil then vise.timer.cancel(${1:timer_id}) end",
+      "-- vise.timer.clear()"
+    ]
+  },
+  "VISE Hash Helpers (joaat / joaat_lit / mm3_64)": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-hash",
+      "vise-joaat",
+      "vise-mm3"
+    ],
+    "description": "Compute GTA VI 1.0.2.1 32-bit JOAAT, literal JOAAT, and 64-bit MurmurHash3 model hashes",
+    "body": [
+      "-- Case-insensitive ASCII JOAAT32 (weather, weapon, stat, and RAGE keys):",
+      "local ${1:weather_hash}: number = vise.joaat(\"${2:RAIN}\")",
+      "-- Case-sensitive raw-byte JOAAT32 (parEnumData / literal keys):",
+      "local ${3:enum_hash}: number = vise.joaat_lit(\"${4:PlateType_Default}\")",
+      "-- Case-insensitive MurmurHash3-x64-128 low 64-bit hex string ('0x%016X' for u64 native args):",
+      "local ${5:model_hash64}: string = vise.mm3_64(\"${6:banshee}\")",
+      "$0"
+    ]
+  },
+  "VISE Runtime Diagnostics (version / platform / stats)": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-stats",
+      "vise-version",
+      "vise-diag"
+    ],
+    "description": "Inspect VISE runtime version, ABI, platform, and live tick/timer/storage telemetry",
+    "body": [
+      "local info = vise.version()",
+      "local plat = vise.platform()",
+      "local st = vise.stats()",
+      "vise.log(string.format(",
+      "\t\"VISE %s (ABI %d.%d, %s/%s) ticks=%d last=%.1fus max=%.1fus timers=%d keys=%d\",",
+      "\tinfo.version,",
+      "\tinfo.abi_major,",
+      "\tinfo.abi_minor,",
+      "\tinfo.engine,",
+      "\tplat,",
+      "\tst.ticks,",
+      "\tst.last_tick_us,",
+      "\tst.max_tick_us,",
+      "\tst.active_timers,",
+      "\tst.storage_keys",
+      "))",
+      "$0"
+    ]
+  },
+  "VISE Input Hotkey": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-input",
+      "vise-hotkey",
+      "vise-key"
+    ],
+    "description": "Rising-edge and held-key checks using vise.input.just_pressed / is_down",
+    "body": [
+      "if vise.input.just_pressed(\"${1:F4}\") then",
+      "\tlocal shift_held = vise.input.is_down(\"SHIFT\")",
+      "\t$0",
+      "end"
+    ]
+  },
+  "VISE Native Invoke (ABI 1.1)": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-native-invoke",
+      "vise-native-call",
+      "vise-native"
+    ],
+    "description": "Invoke a GTA VI 1.0.2.1 native safely via pcall(vise.native.call, ...) inside vise.on_tick",
+    "body": [
+      "-- ABI 1.1 slot tokens: i32, u32, b, f32, i64, u64 (\"0x%016X\" hex string), h (16B handle), v3, buf (non-empty Luau buffer ptr)",
+      "local ok, ${1:result} = pcall(vise.native.call, \"${2:PLAYER::PLAYER_PED_ID}\", \"${3:->h}\"${4})",
+      "if ok then",
+      "\t$0",
+      "end"
+    ]
+  },
+  "VISE Safe Teleport": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-teleport",
+      "vise-tp"
+    ],
+    "description": "Collision-safe teleport helper for player ped or current vehicle (heading in radians)",
+    "body": [
+      "local function safe_teleport(x: number, y: number, z: number, heading_rad: number?): boolean",
+      "\tif not vise.native.available() then",
+      "\t\treturn false",
+      "\tend",
+      "\tlocal ok_ped, ped = pcall(vise.native.call, \"PLAYER::PLAYER_PED_ID\", \"->h\")",
+      "\tif not ok_ped or not vise.native.handle_valid(ped) then",
+      "\t\treturn false",
+      "\tend",
+      "\tlocal target = ped",
+      "\tlocal ok_veh, veh = pcall(vise.native.call, \"PED::GET_VEHICLE_PED_IS_USING\", \"h,b->h\", ped, false)",
+      "\tif ok_veh and vise.native.handle_valid(veh) then",
+      "\t\tlocal ok_ex, exists = pcall(vise.native.call, \"ENTITY::DOES_ENTITY_EXIST\", \"h->b\", veh)",
+      "\t\tif ok_ex and exists then",
+      "\t\t\ttarget = veh",
+      "\t\tend",
+      "\tend",
+      "\tpcall(vise.native.call, \"STREAMING::REQUEST_COLLISION_AT_COORD\", \"v3->\", x, y, z)",
+      "\tlocal ok_tp = pcall(",
+      "\t\tvise.native.call,",
+      "\t\t\"ENTITY::SET_ENTITY_COORDS_NO_OFFSET\",",
+      "\t\t\"h,v3,b,b,b,f32->\",",
+      "\t\ttarget,",
+      "\t\tx,",
+      "\t\ty,",
+      "\t\tz,",
+      "\t\tfalse,",
+      "\t\tfalse,",
+      "\t\tfalse,",
+      "\t\t0.0",
+      "\t)",
+      "\tif ok_tp and heading_rad ~= nil then",
+      "\t\tpcall(vise.native.call, \"ENTITY::SET_ENTITY_HEADING\", \"h,f32->\", target, heading_rad)",
+      "\tend",
+      "\treturn ok_tp",
+      "end",
+      "$0"
+    ]
+  },
+  "VISE Vehicle Check": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-vehicle",
+      "vise-veh-check"
+    ],
+    "description": "Query and validate the local player's current 16-byte vehicle handle (GTA VI 1.0.2.1)",
+    "body": [
+      "local function get_player_vehicle(): string?",
+      "\tif not vise.native.available() then",
+      "\t\treturn nil",
+      "\tend",
+      "\tlocal ok_ped, ped = pcall(vise.native.call, \"PLAYER::PLAYER_PED_ID\", \"->h\")",
+      "\tif not ok_ped or not vise.native.handle_valid(ped) then",
+      "\t\treturn nil",
+      "\tend",
+      "\tlocal ok_veh, veh = pcall(vise.native.call, \"PED::GET_VEHICLE_PED_IS_USING\", \"h,b->h\", ped, false)",
+      "\tif not ok_veh or not vise.native.handle_valid(veh) then",
+      "\t\treturn nil",
+      "\tend",
+      "\tlocal ok_ex, exists = pcall(vise.native.call, \"ENTITY::DOES_ENTITY_EXIST\", \"h->b\", veh)",
+      "\tif not ok_ex or not exists then",
+      "\t\treturn nil",
+      "\tend",
+      "\treturn veh",
+      "end",
+      "",
+      "local veh = get_player_vehicle()",
+      "if veh then",
+      "\t$0",
+      "end"
+    ]
+  },
+  "VISE HUD Tick Pattern": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-hud-tick",
+      "vise-hud"
+    ],
+    "description": "Thread-safe pattern: sample natives in vise.on_tick and draw cached state in vise.ui.on_hud",
+    "body": [
+      "local hud_visible = true",
+      "local hud_line = \"Ready\"",
+      "",
+      "vise.on_tick(function(_dt: number)",
+      "\tif not vise.native.available() then",
+      "\t\thud_line = \"OFFLINE\"",
+      "\t\treturn",
+      "\tend",
+      "\tlocal ok_ped, ped = pcall(vise.native.call, \"PLAYER::PLAYER_PED_ID\", \"->h\")",
+      "\tif ok_ped and vise.native.handle_valid(ped) then",
+      "\t\tlocal ok_spd, speed_mps = pcall(vise.native.call, \"ENTITY::GET_ENTITY_SPEED\", \"h->f32\", ped)",
+      "\t\tif ok_spd then",
+      "\t\t\thud_line = string.format(\"%.1f km/h\", speed_mps * 3.6)",
+      "\t\tend",
+      "\tend",
+      "end)",
+      "",
+      "vise.ui.on_hud(function()",
+      "\tif not hud_visible then",
+      "\t\treturn",
+      "\tend",
+      "\tlocal x, y, w, h = ${1:24}, ${2:24}, ${3:220}, ${4:46}",
+      "\tvise.ui.draw_rect(x, y, w, h, 0.06, 0.08, 0.14, 0.84, 8.0)",
+      "\tvise.ui.draw_rect(x, y, 4, h, 0.95, 0.30, 0.68, 0.95, 2.0)",
+      "\tvise.ui.draw_text(x + 14, y + 14, hud_line, 0.95, 0.97, 1.0, 1.0)",
+      "end)",
+      "$0"
+    ]
+  },
+  "VISE Gameplay Camera Forward (Radians)": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-cam-forward",
+      "vise-cam-rot"
+    ],
+    "description": "Compute forward vector from CAMERA::GET_GAMEPLAY_CAM_ROT (returns RADIANS in GTA VI 1.0.2.1)",
+    "body": [
+      "-- GTA VI 1.0.2.1 CAMERA::GET_GAMEPLAY_CAM_ROT returns Euler angles in RADIANS (do not call math.rad).",
+      "local ok_r, rx, _ry, rz = pcall(vise.native.call, \"CAMERA::GET_GAMEPLAY_CAM_ROT\", \"i32->v3\", 2)",
+      "if ok_r then",
+      "\tlocal cos_x = math.cos(rx)",
+      "\tlocal fx = -math.sin(rz) * cos_x",
+      "\tlocal fy = math.cos(rz) * cos_x",
+      "\tlocal fz = math.sin(rx)",
+      "\t$0",
+      "end"
+    ]
+  },
+  "VISE 64-bit Model Streaming Loop": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-stream-model",
+      "vise-request-model"
+    ],
+    "description": "Stream a 64-bit MurmurHash3 model key (via vise.mm3_64) with coroutine WAIT(0) and cleanup",
+    "body": [
+      "local function stream_model64(model_hash64: string, max_frames: number?): boolean",
+      "\tlocal budget = max_frames or 120",
+      "\tpcall(vise.native.call, \"STREAMING::REQUEST_MODEL\", \"u64->\", model_hash64)",
+      "\tfor _ = 1, budget do",
+      "\t\tlocal ok, loaded = pcall(vise.native.call, \"STREAMING::HAS_MODEL_LOADED\", \"u64->b\", model_hash64)",
+      "\t\tif ok and loaded then",
+      "\t\t\treturn true",
+      "\t\tend",
+      "\t\tWAIT(0)",
+      "\tend",
+      "\treturn false",
+      "end",
+      "",
+      "local ${1:model_key} = vise.mm3_64(\"${2:banshee}\")",
+      "-- if stream_model64(${1:model_key}) then ... end",
+      "-- Remember to release after spawning:",
+      "-- pcall(vise.native.call, \"STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED\", \"u64->\", ${1:model_key})",
+      "$0"
+    ]
+  },
+  "VISE Math Helpers Module (require)": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-math-helpers",
+      "vise-require-math",
+      "vise-math"
+    ],
+    "description": "Import scripts/lib/math_helpers.luau via require('math_helpers') for clamp, lerp, remap, smoothstep, and Vec3 helpers",
+    "body": [
+      "local Math = require(\"math_helpers\")",
+      "",
+      "local ${1:clamped} = Math.clamp(${2:value}, ${3:0}, ${4:1})",
+      "local ${5:blended} = Math.lerp(${6:0}, ${7:100}, ${1:clamped})",
+      "local ${8:dist} = Math.vec3_dist(${9:ax}, ${10:ay}, ${11:az}, ${12:bx}, ${13:by}, ${14:bz})",
+      "local ${15:rad} = Math.deg_to_rad(${16:90})",
+      "$0"
+    ]
+  },
+  "VISE Custom Menu Bridge (require menu_bridge)": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-menu-bridge",
+      "vise-require-menu",
+      "vise-custom-menu"
+    ],
+    "description": "Register a custom vise-menu Extensions submenu via require('menu_bridge') (uses vise.menu.sync / vise.menu.poll_cmd)",
+    "body": [
+      "local MenuBridge = require(\"menu_bridge\")",
+      "",
+      "local ${1:feature_enabled}: boolean = false",
+      "local bridge = MenuBridge.new()",
+      "local page = bridge:add_menu(\"${2:my_mod}\", \"${3:My Mod}\", \"${4:Custom controls registered in vise-menu}\")",
+      "",
+      "page:add_toggle(\"${5:enabled}\", \"${6:Enable Feature}\", \"${7:Toggle mod feature}\", ${1:feature_enabled}, function(on: boolean)",
+      "\t${1:feature_enabled} = on",
+      "\tvise.storage.set(\"${5:enabled}\", on)",
+      "\tvise.log(\"${3:My Mod}: ${5:enabled}=\" .. tostring(on))",
+      "end)",
+      "",
+      "page:add_action(\"${8:run_action}\", \"${9:Run Action}\", \"${10:Trigger one-shot action}\", function()",
+      "\t$0",
+      "end)",
+      "",
+      "-- Syncs menu schema via vise.menu.sync() and polls commands via vise.menu.poll_cmd():",
+      "bridge:sync(true)",
+      "",
+      "vise.on_tick(function(_dt: number)",
+      "\tbridge:poll()",
+      "\tif bridge:is_dirty() then",
+      "\t\tbridge:sync()",
+      "\tend",
+      "end)"
+    ]
+  },
+  "VISE Storage Config Store (vise.storage)": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-storage-config",
+      "vise-storage-table",
+      "vise-persist"
+    ],
+    "description": "Load, update, enumerate, and reset persisted mod settings via vise.storage (get/set/remove/clear/keys)",
+    "body": [
+      "local CONFIG_KEY = \"${1:config}\"",
+      "local DEFAULTS = {",
+      "\tenabled = ${2:true},",
+      "\tscale = ${3:1.0},",
+      "}",
+      "",
+      "local function load_config()",
+      "\tlocal saved = vise.storage.get(CONFIG_KEY)",
+      "\tif type(saved) == \"table\" then",
+      "\t\treturn {",
+      "\t\t\tenabled = if type(saved.enabled) == \"boolean\" then saved.enabled else DEFAULTS.enabled,",
+      "\t\t\tscale = if type(saved.scale) == \"number\" then saved.scale else DEFAULTS.scale,",
+      "\t\t}",
+      "\tend",
+      "\treturn { enabled = DEFAULTS.enabled, scale = DEFAULTS.scale }",
+      "end",
+      "",
+      "local cfg = load_config()",
+      "",
+      "local function save_config()",
+      "\tvise.storage.set(CONFIG_KEY, cfg)",
+      "end",
+      "",
+      "local function reset_config()",
+      "\tvise.storage.remove(CONFIG_KEY)",
+      "\tcfg = { enabled = DEFAULTS.enabled, scale = DEFAULTS.scale }",
+      "end",
+      "",
+      "-- Inspect or wipe all stored keys: vise.storage.keys() / vise.storage.clear()",
+      "$0"
+    ]
+  },
+  "VISE Native Buffer Pointer (buf)": {
+    "scope": "luau,lua",
+    "prefix": [
+      "vise-native-buf",
+      "vise-buf",
+      "vise-buffer"
+    ],
+    "description": "Pass a non-empty Luau buffer as a native pointer argument (buf/buffer token, e.g. 16-byte weapon Guid*)",
+    "body": [
+      "-- Script tick only: allocate a non-empty Luau buffer for pointer/out-param natives.",
+      "local ${1:guid} = buffer.create(${2:16})",
+      "local ok_guid, got = pcall(",
+      "\tvise.native.call,",
+      "\t\"WEAPON::_GET_CURRENT_PED_WEAPON_GUID\",",
+      "\t\"h,buf->b\",",
+      "\t${3:ped},",
+      "\t${1:guid}",
+      ")",
+      "if ok_guid and got then",
+      "\tpcall(vise.native.call, \"WEAPON::SET_AMMO_IN_CLIP\", \"h,buf,i32->b\", ${3:ped}, ${1:guid}, ${4:30})",
+      "\t$0",
+      "end"
+    ]
+  },
+  "VISE Native GameUI Notice & Prompt (vise.gameui)": {
+    "scope": "luau",
+    "prefix": [
+      "vise-gameui-notice",
+      "vise-gameui"
+    ],
+    "description": "Post a native GTA VI GameUI notice and prompt using vise.gameui (v0.3.2+)",
+    "body": [
+      "--!strict",
+      "local notice_id: number? = nil",
+      "local prompt_id: number? = nil",
+      "",
+      "vise.on_tick(function(_dt: number)",
+      "    if notice_id == nil and vise.gameui.available() then",
+      "        local id, err = vise.gameui.notice(\"${1|tip,toast,banner,big,card,choice|}\", \"${2:VISE}\", \"${3:Hello from Luau}\", nil, ${4:5})",
+      "        if type(id) == \"number\" then",
+      "            notice_id = id",
+      "        else",
+      "            vise.log(\"notice refused: \" .. tostring(err))",
+      "        end",
+      "        local pid = vise.gameui.prompt(\"${5:PRESS TO CONTINUE}\")",
+      "        if type(pid) == \"number\" then",
+      "            prompt_id = pid",
+      "        end",
+      "    elseif prompt_id ~= nil then",
+      "        local pressed = vise.gameui.prompt_pressed(prompt_id)",
+      "        if pressed then",
+      "            vise.gameui.prompt_hide(prompt_id)",
+      "            prompt_id = nil",
+      "        end",
+      "    end",
+      "end)",
+      "",
+      "vise.on_unload(function(reason: string)",
+      "    if reason ~= \"shutdown\" then",
+      "        if prompt_id ~= nil then pcall(vise.gameui.prompt_hide, prompt_id) end",
+      "        if notice_id ~= nil then pcall(vise.gameui.cancel, notice_id) end",
+      "    end",
+      "end)",
+      "$0"
+    ]
+  },
+  "VISE Phone Text Message (VISE::_ADD_TEXT_MESSAGE)": {
+    "scope": "luau",
+    "prefix": [
+      "vise-text-message",
+      "vise-sms"
+    ],
+    "description": "Set custom text and append a phone text message via VISE::_ADD_TEXT_MESSAGE",
+    "body": [
+      "--!strict",
+      "local MESSAGE_HASH = ${1:0xF26D2F0F}",
+      "local MESSAGE_TEXT = \"${2:Meet me at the pier.}\"",
+      "local labelled = false",
+      "",
+      "local function send_text_message()",
+      "    local ok_lbl, set_lbl = pcall(vise.native.call, \"VISE::_SET_TEXT_LABEL\", \"u32,str->b\", MESSAGE_HASH, MESSAGE_TEXT)",
+      "    if ok_lbl and set_lbl then labelled = true end",
+      "    local ok, added = pcall(vise.native.call, \"VISE::_ADD_TEXT_MESSAGE\", \"u32->b\", MESSAGE_HASH)",
+      "    if not ok or not added then",
+      "        vise.log(\"text message failed: \" .. tostring(added))",
+      "    end",
+      "end",
+      "",
+      "vise.on_unload(function(reason: string)",
+      "    if reason ~= \"shutdown\" and labelled then",
+      "        pcall(vise.native.call, \"VISE::_CLEAR_TEXT_LABEL\", \"u32->b\", MESSAGE_HASH)",
+      "    end",
+      "end)",
+      "$0"
+    ]
+  }
+}

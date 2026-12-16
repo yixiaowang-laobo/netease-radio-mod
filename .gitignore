@@ -1,0 +1,30 @@
+# ---- 机器专属 / 隐私（绝对不要入库）----
+tools/config.json
+tools/runner_paths.json
+tools/sync_state.json
+tools/sync_radio.log
+tools/radio_state.json
+tools/launcher_path.txt
+
+# ---- 运行产物 / 缓存 ----
+tools/__pycache__/
+tools/nr/__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+*.log
+*.part
+*.tmp
+cache/
+
+# ---- 部署到 runner 后才有、由 install_mod.py / sync_radio.py 生成 ----
+# 歌曲池（1GB+，可重跑 sync_radio.py 补齐，不入库）
+music/
+mod/plugins/gta6-custom-radio/music/
+mod/plugins/gta6-custom-radio/removed-music/
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

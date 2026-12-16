@@ -1,0 +1,67 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "VISE: Validate Luau Scripts",
+      "type": "shell",
+      "command": "python3",
+      "windows": {
+        "command": "python"
+      },
+      "args": [
+        "${workspaceFolder}/scripts/vise-manage.py",
+        "validate",
+        "${workspaceFolder}/scripts",
+        "--strict"
+      ],
+      "group": {
+        "kind": "test",
+        "isDefault": true
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared",
+        "clear": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "VISE: Run Offline Luau Demo",
+      "type": "shell",
+      "command": "${workspaceFolder}/build/hosts/offline-demo/Release/vise-offline-demo.exe",
+      "linux": {
+        "command": "${workspaceFolder}/build/hosts/offline-demo/vise-offline-demo"
+      },
+      "args": [
+        "--watch",
+        "${workspaceFolder}/scripts"
+      ],
+      "group": "build",
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "VISE: Doctor Check",
+      "type": "shell",
+      "command": "python3",
+      "windows": {
+        "command": "python"
+      },
+      "args": [
+        "${workspaceFolder}/scripts/vise-manage.py",
+        "doctor",
+        "--target",
+        "${workspaceFolder}"
+      ],
+      "group": "test",
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      },
+      "problemMatcher": []
+    }
+  ]
+}

@@ -1,0 +1,182 @@
+# 网易云电台 Mod v1.3 —— 交给 AI 的部署指令
+
+> **给朋友的用法**：把整个压缩包解压，把 **本文件** 连同压缩包一起发给你的 AI（WorkBuddy），
+> 然后说一句「按这个文件帮我把网易云电台装好」。AI 会自行完成安装、路径探测、账号衔接、同步歌曲和验证。
+> 如果 AI 只收到了这段文字、没收到压缩包，它会检查文件是否存在并明确告诉你缺什么。
+
+---
+
+## 0. 一句话目标
+
+在 **GTA6（VODKA 兼容层 / Xbox Series 1.0.2.1）** 里，把电台轮盘中的一个电台换成 **「网易云电台」**，播放使用者**自己网易云账号**里的歌（随机、30 首一轮、游戏原生音频：车内喇叭、距离衰减、闷音都正常）。
+
+技术方案：**VISE 0.5.2（脚本扩展加载器）+ GTA6 Custom Radio 1.7.3（自定义电台插件，菜单已汉化）+ Python 同步脚本**（把账号歌单里的歌下载到电台的 `music\` 目录并写好歌名/歌手标签）。
+
+---
+
+## 1. 路径不假设、每台机器都不一样（重要）
+
+每台电脑的游戏目录、VODKA 目录都可能不同（盘符、文件夹名、层数都不同），**不要按任何固定路径去找**。本包的所有脚本都做了自动探测，不写死任何路径。
+
+**AI 可以这样确认环境（只读）：**
+
+1. 读 `%APPDATA%\app.skuza.vodka\launcher-config.json`：
+   - `paths.larpExe` → 实际运行游戏的 runner 目录（`vodka.exe` 所在目录），这是最重要的线索
+   - `paths.gameDir` → 游戏本体目录
+2. 直接运行 `python tools\install_mod.py --find`，看它探测到的 runner 列表和 launcher。
+
+**探测逻辑（脚本内置，按优先级）：**
+
+1. `tools\runner_paths.json`（上次安装记录）
+2. 上述 `launcher-config.json` 里所有存在的 `.exe` 路径所在目录
+3. 分发包自身附近（同目录/父级/兄弟目录）
+4. 已找到 runner 的同级目录（两个 runner 并排的情况）
+5. 兜底：本机固定磁盘 2~3 层浅扫（跳过 Windows / Program Files / Users 等系统目录）
+
+> 参考：作者机器上的 runner 是 `D:\gta6\VODKA\` 和 `D:\gta6\GTA6 vodka 启动器(只支持N卡）\`，**你的机器完全可能不同**（比如 `E:\Games\VODKA\`），脚本会自己找，不需要你手动改路径。
+
+**如果自动探测找不到 runner**：问使用者「VODKA / 游戏装在哪个目录」，然后手动指定（见第 2 步的 `--target`）。
+
+---
+
+## 2. 包里有什么
+
+```
+网易云电台Mod_v1.3/
+├─ AI安装指令.md          ← 本文件，先读它
+├─ README_必读.txt         ← 人类速览版
+├─ mod/                    ← VISE + Custom Radio 的完整干净文件（music\ 为空）
+├─ tools/
+│   ├─ install_mod.py      ← 安装器（自动探测路径，你直接运行它）
+│   ├─ sync_radio.py       ← 歌曲同步器（自动跟随探测到的 runner）
+│   ├─ start_game.py       ← 后台同步 + 启动启动器
+│   ├─ config.example.json ← 脱敏配置模板（账户和路径都留空）
+│   └─ nr/                 ← api.py / client_cookie.py / config.py / discover.py / __init__.py
+├─ 01-安装Mod.bat          ← 手动兜底
+├─ 02-同步歌单.bat
+├─ 03-启动游戏+同步.bat
+└─ 04-安装Python依赖.bat
+```
+
+`mod\plugins\gta6-custom-radio\radio.ini` 已配好：电台名=网易云电台、随机播放、游戏原生音频引擎、台标 `logo.png`，**菜单文案已汉化**。不用再改电台配置。
+
+隐私说明：`config.example.json` 没有任何账号信息和绝对路径；安装后生成的 `config.json` 账号留空、路径由安装器探测后写入，运行时从**使用者本机的网易云客户端**读取登录态。制作方的账号、歌单、缓存、日志都没打进包里。
+
+---
+
+## 3. 你要执行的步骤（按顺序，逐步验证）
+
+### 第 1 步：确认 Python 环境
+
+运行 `python --version`，需要 Python 3.8+。若没有，先安装 Python（勾选 Add to PATH），再装依赖：
+
+```
+python -m pip install requests mutagen cryptography -i https://mirrors.cloud.tencent.com/pypi/simple/
+```
+
+只要这三个包：`requests`（网易云接口）、`mutagen`（写歌曲标签）、`cryptography`（解密客户端 cookie）。**不需要** pygame / pystray / pycaw 等外挂播放器依赖。
+
+### 第 2 步：安装 Mod（自动探测路径）
+
+在**包根目录**运行：
+
+```
+python tools\install_mod.py --yes
+```
+
+循环：脚本会自动探测所有 runner 目录 → 逐个 `[完成]` → 写入 `tools\config.json` 的 `game_radio.music_dir / extra_music_dirs` → 写 `tools\runner_paths.json` 记录 → 打印 `安装完成`。幂等，可重复运行，只覆盖 Mod 文件、不删已有歌曲。
+
+- 只看探测结果：`python tools\install_mod.py --find`
+- 探测不到时，让 AI 向使用者确认路径后手动指定（**目录需含 `vodka.exe`**；注意 `game_scarlett_master.exe` 所在的是游戏本体目录，不是 runner，不要指定错）：
+
+```
+python tools\install_mod.py --target "E:\你的VODKA目录"
+python tools\install_mod.py --target "E:\另一个runner目录"     # 可多次
+python tools\install_mod.py --search "E:\Games"               # 或让脚本扫一个根目录
+```
+
+### 第 3 步：让使用者的网易云账号生效
+
+**前提**：使用者本机 **网易云音乐 PC 客户端已登录自己的账号**。脚本复用客户端登录态（读 cookie），不需要扫码——扫码接口目前被风控拦截（返回 `code=8821`）。
+
+```
+python tools\sync_radio.py
+```
+
+脚本会自动解析要同步的 `music\` 目录（来自 `tools\config.json` + 安装记录 + 启动器配置自动探测），不需要手改路径。期望日志：
+
+```
+账号: <使用者昵称> | 来源: 我喜欢的音乐（N 首可选）| 歌曲池: 30 首 | 本次要加: 30 首 | 同步目录: N 个
+  + 歌名 - 歌手.mp3  (mp3, 320 kbps)
+  ...
+完成：新增 30 首 ... 当前歌曲池 30/30 首，占 XXX MB
+```
+
+跑完用 `python tools\sync_radio.py --list` 确认 `<runner>\plugins\gta6-custom-radio\music\` 里已是 30 首。
+
+> **常见卡点**：若提示「未登录/登录失效」，说明没能从客户端读到 cookie。默认读取
+> `%LOCALAPPDATA%\Netease\CloudMusic\webapp91x64\Cookies`。若客户端版本目录名不同
+>（如 `webapp102x64`），让 AI 打开 `tools\nr\client_cookie.py`，把 `default_client_dir()` 的
+> `webapp91x64` 改成实际存在的目录（用 `dir "%LOCALAPPDATA%\Netease\CloudMusic"` 查），再重跑同步。
+
+> **音质/版权**：黑胶 VIP 账号能下 320k/FLAC；非 VIP 大多只能拿到试听片段，脚本会跳过。个别歌无版权属正常。
+
+### 第 4 步：进游戏验证
+
+用使用者机器上的 VODKA 启动器进入游戏（若 `03-启动游戏+同步.bat` 找不到启动器，就让使用者手动开，或把启动器所在目录写进 `tools\launcher_path.txt`）。进游戏后上车打开**电台轮盘**，找到 **「网易云电台」**（红底白云 `logo.png`），选中播放。暂停菜单里是中文的「网易云电台设置」。
+
+**全电台按键增强**（`mod\scripts\radio_pad_all.luau`，VISE 自动加载）：按住十字键左打开电台轮盘时，
+**X / B = 下一首**、**Y = 音量加**、**十字键下 = 音量减**——对轮盘里的**所有电台**生效（原版电台也一样）；
+「网易云电台」由插件自己处理同样的按键。说明：原版电台没有“上一首”功能（游戏只提供下一首）；
+音量调节在车内生效（音量属于车载电台），每次 ±0.1，跨会话记住。首次按键会写 `<runner>\vise.log`
+（搜 `[radio-pad]`），可用于排错。
+
+若电台没出现或没声音，看这两个日志定位：
+
+- `<runner>\vise.log` —— VISE 加载错误（ABI 不匹配时把 VISE 降到 0.5.x）
+- `<runner>\plugins\gta6-custom-radio\radio.log` —— 电台/音频索引错误
+
+### 第 5 步：日常使用
+
+- 换一批歌：删掉 `<runner>\plugins\gta6-custom-radio\music\` 里不想要的歌，重跑 `python tools\sync_radio.py`（自动补满）。
+- 改歌单来源：编辑 `tools\config.json` 的 `game_radio.playlists`（`fav` / `daily` / `all_mine` / 歌单数字 id）。
+- 改数量/音质：`game_radio.pool_tracks`、`game_radio.quality`。
+- 一键启动：`03-启动游戏+同步.bat`（后台同步 + 自动找启动器；找不到时可用 `tools\launcher_path.txt` 指定）。
+- 如果以后换了游戏/启动器目录：重新跑一次 `python tools\install_mod.py --yes` 即可重新探测并更新配置。
+
+---
+
+## 4. 卸载
+
+删掉 runner 目录里这些文件/目录即可（其它数据不动）：
+
+```
+xinput1_4.dll, vise_core.dll, ViceHook.dll, ViceHook.ini, vise.ini, vise-bundle.json
+plugins\gta6-custom-radio.asi
+plugins\gta6-custom-radio\
+plugins\vise-luau.asi, plugins\vise-vfs.asi
+profiles\, scripts\, tools\, mods\, licenses\
+```
+
+`music\` 里的歌可保留，也可一并删除。
+
+---
+
+## 5. 注意事项
+
+- **账号安全**：`tools\config.json` 含使用者自己的 cookie，不要发给别人或上传；分享时只发原始压缩包。
+- **只在本机运行**：客户端 cookie 解密依赖 Windows DPAPI，只能在使用者自己的 Windows 用户会话下成功。
+- **兼容性**：VISE 0.5.2 + Custom Radio 1.7.3（插件官方只测试过 VISE 0.4/0.5；0.6 会让暂停菜单“设置”误跳电台设置，所以包内是 0.5.2；菜单已打中文补丁）。
+- **Mod 性质**：第三方注入型 Mod，仅用于单机游玩。
+
+---
+
+## 6. 给 AI 的执行清单
+
+- [ ] 确认 Python 与三个依赖可用
+- [ ] `python tools\install_mod.py --find` 看探测结果（路径因机器而异）
+- [ ] `python tools\install_mod.py --yes` 安装；若探测不到，问使用者路径后 `--target`
+- [ ] 确认使用者网易云客户端已登录（必要时改 `client_cookie.py` 的版本目录）
+- [ ] `python tools\sync_radio.py` 同步，`--list` 验证 music 目录有歌
+- [ ] 提示使用者进游戏在电台轮盘选「网易云电台」验证
+- [ ] 提醒：不要外传生成的 `config.json`

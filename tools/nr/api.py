@@ -1,0 +1,199 @@
+# -*- coding: utf-8 -*-
+"""网易云音乐接口封装：扫码登录、歌单、歌曲信息、取播放地址。"""
+import json
+import time
+
+import requests
+
+BASE = "https://music.163.com"
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+QUALITY_CHAIN = ["exhigh", "higher", "standard"]
+
+
+class ApiError(Exception):
+    pass
+
+
+class RateLimitError(ApiError):
+    """接口限流（code 405/429 操作频繁）：可重试，不是歌曲本身的问题。"""
+    pass
+
+
+class NetEase:
+    def __init__(self, cookie=""):
+        self.http = requests.Session()
+        self.http.headers.update({"User-Agent": UA, "Referer": BASE + "/", "Accept": "*/*"})
+        self._meta_cache = {}
+        if cookie:
+            self.set_cookie(cookie)
+
+    # ---------------- 基础 ----------------
+    def set_cookie(self, cookie):
+        self.http.headers["Cookie"] = cookie or ""
+
+    @property
+    def cookie(self):
+        return self.http.headers.get("Cookie", "")
+
+    def _json(self, path, params=None, data=None, timeout=12):
+        """GET(params) 或 POST(data)；遇到限流（code 405/429/操作频繁）或网络抖动自动退避重试。"""
+        last = None
+        for attempt in range(5):
+            try:
+                if data is None:
+                    r = self.http.get(BASE + path, params=params, timeout=timeout)
+                else:
+                    r = self.http.post(BASE + path, params=params, data=data, timeout=timeout)
+                d = r.json()
+            except Exception as e:
+                last = e
+                time.sleep(0.6 * (attempt + 1))
+                continue
+            code = d.get("code")
+            msg = str(d.get("message") or d.get("msg") or "")
+            if code in (405, 429) or "操作频繁" in msg:
+                last = RateLimitError("接口限流 %s: code=%s %s" % (path, code, msg))
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            return d
+        if isinstance(last, ApiError):
+            raise last
+        raise ApiError("网络请求失败 %s: %s" % (path, last))
+
+    # ---------------- 登录 ----------------
+    def qr_unikey(self):
+        d = self._json("/api/login/qrcode/unikey", {"type": 1, "timestamp": int(time.time() * 1000)})
+        if d.get("code") != 200 or not d.get("unikey"):
+            raise ApiError("获取登录二维码失败: %s" % (d.get("message") or d.get("code")))
+        return d["unikey"]
+
+    def qr_poll(self, key):
+        return self._json("/api/login/qrcode/client/login",
+                          {"key": key, "type": 1, "timestamp": int(time.time() * 1000)})
+
+    def fetch_account(self):
+        d = self._json("/api/nuser/account/get", {"timestamp": int(time.time() * 1000)})
+        prof = d.get("profile") or {}
+        if not prof:
+            return None
+        vt = prof.get("vipType") or 0
+        label = "黑胶VIP" if vt else ""
+        return {"uid": prof.get("userId"), "nickname": prof.get("nickname", ""),
+                "vip": vt != 0, "vip_label": label}
+
+    # ---------------- 数据 ----------------
+    def user_playlists(self, uid):
+        d = self._json("/api/user/playlist",
+                       {"uid": uid, "limit": 200, "offset": 0, "timestamp": int(time.time() * 1000)})
+        out = []
+        for p in d.get("playlist") or []:
+            out.append({
+                "id": str(p["id"]),
+                "name": p.get("name", ""),
+                "count": p.get("trackCount", 0),
+                "creator_id": (p.get("creator") or {}).get("userId"),
+                "subscribed": bool(p.get("subscribed")),
+            })
+        return out
+
+    def playlist_info(self, pid):
+        d = self._json("/api/v6/playlist/detail",
+                       {"id": pid, "n": 1, "s": 0, "timestamp": int(time.time() * 1000)})
+        pl = d.get("playlist") or {}
+        ids = [str(t.get("id")) for t in (pl.get("trackIds") or []) if t.get("id")]
+        return {"id": str(pid), "name": pl.get("name", ""), "count": pl.get("trackCount", len(ids)), "ids": ids}
+
+    def recommend_ids(self):
+        d = self._json("/api/recommend/songs", {"timestamp": int(time.time() * 1000)})
+        daily = (d.get("data") or {}).get("dailySongs") or []
+        return [str(s["id"]) for s in daily if s.get("id")]
+
+    @staticmethod
+    def _parse_v3(s):
+        """解析 /api/v3/song/detail 的歌曲对象（字段为 ar / al / dt）。"""
+        artists = s.get("ar") or s.get("artists") or []
+        album = s.get("al") or s.get("album") or {}
+        return {
+            "id": str(s.get("id")),
+            "name": s.get("name", "?"),
+            "artists": " / ".join(a.get("name", "") for a in artists if a.get("name")),
+            "duration": int(s.get("dt") or s.get("duration") or 0),
+            "album": album.get("name", ""),
+            "pic": album.get("picUrl") or "",
+            "fee": s.get("fee"),
+        }
+
+    def prefetch_metas(self, ids, chunk=60):
+        """批量预取歌曲元数据（POST /api/v3/song/detail，一次多首），结果进元数据缓存。
+        旧版 GET /api/song/detail 单首查询很容易触发 405 限流，不要再逐首调它。"""
+        todo = []
+        for i in ids:
+            i = str(i)
+            if i not in self._meta_cache and i not in todo:
+                todo.append(i)
+        got = 0
+        for k in range(0, len(todo), chunk):
+            part = todo[k:k + chunk]
+            d = self._json("/api/v3/song/detail",
+                           data={"c": json.dumps([{"id": int(x)} for x in part])})
+            for s in (d.get("songs") or []):
+                m = self._parse_v3(s)
+                if m["id"] and m["id"] != "None":
+                    self._meta_cache[m["id"]] = m
+                    got += 1
+            time.sleep(0.2)
+        return got
+
+    def song_meta(self, sid):
+        sid = str(sid)
+        if sid in self._meta_cache:
+            return self._meta_cache[sid]
+        d = self._json("/api/v3/song/detail", data={"c": json.dumps([{"id": int(sid)}])})
+        songs = d.get("songs") or []
+        if not songs:
+            raise ApiError("歌曲不存在或已下架")
+        m = self._parse_v3(songs[0])
+        self._meta_cache[sid] = m
+        return m
+
+    def song_url(self, sid, quality="exhigh", play_trial=False):
+        """解析一首歌的可播放地址，返回 (meta, url)。不可播时抛 ApiError(原因)。"""
+        sid = str(sid)
+        meta = self.song_meta(sid)
+        levels = [quality] + [q for q in QUALITY_CHAIN if q != quality]
+        last_reason = "无可用音源"
+        for lv in levels:
+            d = self._json("/api/song/enhance/player/url/v1",
+                           {"ids": json.dumps([int(sid)]), "level": lv, "encodeType": "mp3",
+                            "timestamp": int(time.time() * 1000)})
+            arr = d.get("data") or []
+            if not arr:
+                continue
+            x = arr[0]
+            url = x.get("url")
+            trial = x.get("freeTrialInfo")
+            if not url:
+                if x.get("fee") == 1 or x.get("code") == -110:
+                    last_reason = "需要黑胶VIP"
+                else:
+                    last_reason = x.get("message") or "无版权/不可播放"
+                continue
+            if trial and not play_trial:
+                last_reason = "仅可试听片段（需黑胶VIP）"
+                continue
+            m = dict(meta)
+            m["br"] = x.get("br") or 0
+            typ = str(x.get("type") or "").upper()
+            ext = {"FLAC": "flac", "MP3": "mp3", "AAC": "m4a", "M4A": "m4a", "OGG": "ogg", "WAV": "wav"}.get(typ)
+            if not ext:
+                path = url.split("?")[0].lower()
+                for e in (".flac", ".mp3", ".m4a", ".aac", ".ogg", ".wav"):
+                    if path.endswith(e):
+                        ext = e[1:]
+                        break
+            m["ext"] = ext or "mp3"
+            if trial:
+                m["trial"] = True
+            return m, url
+        raise ApiError(last_reason)
