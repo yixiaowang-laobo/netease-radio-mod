@@ -5,5 +5,12 @@ return {
   artist = "",
   offset = 0.0,
   written = 0.0,
+  nol = false,
+  strip_w = 1560,
+  strip_h = 3536,
+  line_h = 68,
+  rows_per_page = 52,
+  text_right = 1548,
+  pages = {},
   lines = {},
 }

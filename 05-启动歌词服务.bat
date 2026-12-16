@@ -20,6 +20,6 @@ if not exist lyrics_daemon.py (
 )
 start "" pythonw lyrics_daemon.py
 echo 歌词服务已在后台启动（重复运行不会多开）。
-echo 游戏里电台为「网易云电台」时：按手柄 Y 键 打开/关闭 歌词（显示在游戏的任务提示行）。
+echo 游戏里电台为「网易云电台」时：按手柄 Y 键 打开/关闭 右下角歌词（已唱部分粉色高亮 + 下一句预览）。
 echo 日志：tools\lyrics_daemon.log
 timeout /t 3 >nul
