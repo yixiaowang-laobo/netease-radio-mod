@@ -41,6 +41,11 @@ def main():
                      cwd=HERE, creationflags=CREATE_NO_WINDOW)
     print("已在后台同步歌单（日志 tools\\sync_radio.log）")
 
+    lyrics = os.path.join(HERE, "lyrics_daemon.py")
+    if os.path.exists(lyrics):
+        subprocess.Popen([pyw, lyrics], cwd=HERE, creationflags=CREATE_NO_WINDOW)
+        print("已在后台启动歌词服务（日志 tools\\lyrics_daemon.log）")
+
     launcher = find_launcher()
     if launcher:
         print("启动:", launcher)

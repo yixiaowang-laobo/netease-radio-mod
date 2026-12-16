@@ -82,13 +82,14 @@ git push -u origin feat/<简短描述>
 - `tools/nr/client_cookie.py`：`%LOCALAPPDATA%\Netease\CloudMusic\webapp91x64\Cookies`（Chromium v10，DPAPI+AES-GCM）；客户端版本目录不同时改 `default_client_dir()`
 - `tools/nr/discover.py`：runner 判定只认目录里有 `vodka.exe`；`game_scarlett_master.exe` 所在是游戏本体目录，不是 runner
 - `mod/plugins/gta6-custom-radio/radio.ini`：`station_name=网易云电台`、`song_max_chars=24`、`bar_y=0.4000`、`pad_wheel_prev_track=X` / `next=B` / `vol_up=UP` / `vol_down=DOWN`、`pad_wheel_source=` 空
+- 歌词：`mod/scripts/netease_lyrics.luau` 在电台 hash==`0xF60CF1EA` 时按手柄 **Y** 开关（仅网易云电台；状态存 `vise.storage` 的 `lyrics_on`，默认开），用 VISE 原生 `VISE::_SHOW_OBJECTIVE`（sig `buf,i32->u32`，ms=0 常驻，≤255 字节 UTF-8）把当前句写到游戏原生的任务提示/字幕行（换句 `_SHOW_OBJECTIVE` 替换、间奏空行/关歌词/切台 `_CLEAR_OBJECTIVE` 清除；`on_unload` 也清；返回 0 = 游戏自己的目标占用该行 → 记一条日志后每秒重试）。**VISE 0.5.2 的 ImGui 自绘文字（vise.ui.draw_text / ui_kit）没有中文字形，中文歌词只能走原生文字行**。数据来自 `tools/lyrics_daemon.py` 写的 `scripts/lib/netease_lyrics_data.luau`（VISE 检测 require 模块变化自动重载，按 `offset` 续算时间；LRC 里「作词/作曲…」制作信息行已过滤）。daemon 单实例锁 127.0.0.1:47610，缓存 `tools/lyrics_cache.json`（已 gitignore）；`--prewarm` 预取歌池歌词（先别开着常驻跑）。`radio.log` 的 `forward to` 行当前 1.7.3 不会输出，拖动进度后歌词暂不同步
 - `localize_custom_radio.py` 补丁顺序与原因见文件头 docstring 和 `docs/工作流.md` §6；`[原串未找到] 28 条` 是已知无害输出
 - 两个 runner（`D:\VODKA`、旧机「GTA6 vodka 启动器」）在旧机是并排的；本机目前只有 `D:\VODKA` 一个
 
 ## 7. 当前待办 / 未完成（接手时先对齐）
 
 - [ ] **游戏本体尚未下载完**（`<盘>:\gta6\游戏本体\` 夸克 6 个分卷）→ 下载完解压、配置 VODKA 启动器（生成 `%APPDATA%\app.skuza.vodka\launcher-config.json`）后，重跑 `install_mod.py --yes` 与 `sync_radio.py --list` 确认
-- [ ] **实机进游戏验证**：轮盘出现「网易云电台」、X/B 切歌、十字键上/下音量、暂停菜单「设置」不串页
+- [ ] **实机进游戏验证**：轮盘出现「网易云电台」、X/B 切歌、十字键上/下音量、暂停菜单「设置」不串页、**歌词（Y 开关 / 在游戏任务提示行显示 / 换句更新 / 切原版电台自动清除 / 仅网易云电台响应 Y）**
 - [ ] 一键包 v1.4 在全新机器上的首次体验（当前只在本机验证过；本机已装过）
 - [ ] 待朋友（本文件读者）注册 GitHub 并被加为 Collaborator，接受邀请后即可 push
 

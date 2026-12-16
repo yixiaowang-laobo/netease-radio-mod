@@ -14,6 +14,7 @@
    - 自动装 Python 依赖 → 自动探测 runner 并部署 Mod → 自动同步歌单
    - 没装 Python 时会自动打开 python.org 下载页（安装时勾选 `Add python.exe to PATH`，装完重新双击）
 4. 双击 `03-启动游戏+同步.bat`（或手动开 VODKA 启动器）→ 上车 → 电台轮盘 → 「网易云电台」
+   - 想用歌词：双击一次 `05-启动歌词服务.bat`（后台常驻，重复运行不会多开）；之后在游戏里电台为「网易云电台」时按手柄 **Y** 开关歌词。用 `03-启动游戏+同步.bat` 进游戏会自动带起歌词服务。
 
 ## 从 Git 仓库安装（和压缩包等价）
 
@@ -158,6 +159,8 @@ python tools\sync_radio.py
 音量调节在车内生效（音量属于车载电台），每次 ±0.1，跨会话记住。首次按键会写 `<runner>\vise.log`
 （搜 `[radio-pad]`），可用于排错。
 
+**歌词**（`mod\scripts\netease_lyrics.luau` + 后台 `tools\lyrics_daemon.py`）：当前电台是「网易云电台」时按手柄 **Y** 打开/关闭歌词（**仅限网易云电台**；别的电台按 Y 无效），打开后当前这一句显示在**游戏原生的任务提示行**（`VISE::_SHOW_OBJECTIVE`，UTF-8 原生中文，常驻、换句自动更新；间奏/切到别的电台自动清除；游戏自己的任务目标占用该行时暂不显示、闲下来自动恢复）；开关状态跨会话记住（默认开）；按 Y 时任务提示行会短暂提示「歌词：已开启/已关闭」。歌词服务监听 `radio.log` 的 `[Local Music]` 换歌行，查网易云歌词并重写 `<runner>\scripts\lib\netease_lyrics_data.luau`（VISE 自动热重载，`tools\lyrics_cache.json` 缓存，开头「作词/作曲…」制作信息已过滤）；服务没运行就没有歌词数据（不影响电台播放）。排错：`tools\lyrics_daemon.log`、`<runner>\vise.log`（搜 `[netease-lyrics]`）。
+
 若电台没出现或没声音，看这两个日志定位：
 
 - `<runner>\vise.log` —— VISE 加载错误（ABI 不匹配时把 VISE 降到 0.5.x）
@@ -168,7 +171,8 @@ python tools\sync_radio.py
 - 换一批歌：删掉 `<runner>\plugins\gta6-custom-radio\music\` 里不想要的歌，重跑 `python tools\sync_radio.py`（自动补满）。
 - 改歌单来源：编辑 `tools\config.json` 的 `game_radio.playlists`（`fav` / `daily` / `all_mine` / 歌单数字 id）。
 - 改数量/音质：`game_radio.pool_tracks`、`game_radio.quality`。
-- 一键启动：`03-启动游戏+同步.bat`（后台同步 + 自动找启动器；找不到时可用 `tools\launcher_path.txt` 指定）。
+- 一键启动：`03-启动游戏+同步.bat`（后台同步 + 歌词服务 + 自动找启动器；找不到时可用 `tools\launcher_path.txt` 指定）。
+- 歌词服务：`05-启动歌词服务.bat`（后台 `pythonw lyrics_daemon.py`，单实例）；`python tools\lyrics_daemon.py --status` 看当前识别到的歌，`--prewarm` 预取歌池歌词进缓存。
 - 如果以后换了游戏/启动器目录：重新跑一次 `python tools\install_mod.py --yes` 即可重新探测并更新配置。
 
 ---
