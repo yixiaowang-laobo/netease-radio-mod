@@ -14,6 +14,10 @@
 --   进度同步：轮盘打开时手柄 LT/RT 快退/快进由 Custom Radio 插件处理（轻按 ±1s、深按 ±5s、
 --   按住每 250ms 一次），本脚本读同一组扳机输入把 state.t 按相同规则步进；
 --   游戏暂停（暂停菜单/加载/过场：MISC::GET_GAME_TIMER 在墙钟上停走超过 0.5s）时冻结计时。
+--   不在网易云电台（切到别的电台 / 关收音机）时也冻结：radio.ini 里 radio_clock=0，插件的音乐原地等待、
+--   回来从原位置继续，歌词时间必须一起停（否则回来就超前）。
+--   ⚠ 已知限制：步行离开车/音箱超出可听范围（车 35m、音箱 15m）时插件同样会暂停播放，但脚本感知不到，
+--   歌词会继续走；回到范围内若发现歌词超前，用 LT 快退校准。
 --   ⚠ 计时不要用 MISC::GET_GAME_TIMER：按住十字键左打开电台轮盘时游戏会减速（时间膨胀），
 --   游戏时钟变慢 → 歌词跟着变慢/停住，而歌是正常播的。GET_GAME_TIMER 只用于判断暂停。
 --   ⚠ 不要定时调用 AUDIO::_FIND_ENTITY_RADIO_SONG_TEXT：会被 Custom Radio 当成「音箱界面
@@ -412,7 +416,7 @@ vise.on_tick(function(dt)
         pcall(vise.log, "[netease-lyrics] toggle -> " .. (show and "on" or "off"))
     end
 
-    -- 只在网易云电台时探测当前歌曲；切走时保留上次的歌与计时（Custom 的引擎自己继续放）
+    -- 只在网易云电台时探测当前歌曲；切走时保留上次的歌与计时（radio_clock=0：插件在原地等，回来接着放）
     if state.on_custom then
         if not state.paused then
             state.probe = state.probe + dt_real
@@ -428,8 +432,10 @@ vise.on_tick(function(dt)
         state.probe = PROBE_INTERVAL
     end
 
+    -- radio_clock=0（见 radio.ini）：不在网易云电台（切到别的电台 / 关收音机）时插件的音乐原地等待，
+    -- 回来时从原位置继续 → 歌词时间必须一起冻结，否则回来就超前了。
     if state.key ~= nil then
-        if state.paused then
+        if state.paused or not state.on_custom then
             seek_update(now, false)
         else
             state.t = state.t + dt_real
