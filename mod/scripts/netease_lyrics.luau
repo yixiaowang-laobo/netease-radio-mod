@@ -12,11 +12,12 @@
 --   按「歌手 - 歌名」查 scripts/lib/netease_lyrics_library.luau；
 --   歌名一变就重置计时，用 vise.time.clock()（墙钟/单调时钟，1:1 真实时间）画进度（不依赖任何后台进程）。
 --   进度同步：快进/快退已整体禁用（asi 补丁 seek_by 入口 ret），歌曲不会再被拖动；
---   **切到网易云电台（含切走再切回）时歌曲从头播**（asi 补丁 11 把恢复块 target 归零 +
---   补丁 12 取消「离开 >= 3 秒」门槛）→ 歌词在 on_custom false→true 时把 t 归零，两边一起从 0 开始。
---   这样每次切回都会把播放过程中累积的偏差清零（切回追进度时歌词和插件续播位置能差 ±1.5s，
---   根因是播放中累积的漂移，不是切回那一下：① dt 钳制会吞掉卡顿时间、② 每首新歌从识别到标签才归零、
---   ③ 插件恢复块在自己的 worker 循环里跑、比电台 hash 变化晚，seek/缓冲还要时间）。
+--   **切到网易云电台（离开 >= 3 秒）时插件会随机换一首新歌从头播**（asi 补丁 13：恢复块永远走
+--   「换下一首」分支 + 溢出量清零；radio.ini shuffle=1 时选歌前重新洗牌）。
+--   歌词不靠「切回那一刻」归零，而是靠 probe 认到的歌曲标签 id：id 变了 = 换了新歌 → t 归零；
+--   id 没变 = 切走不足 3 秒、插件没换歌 → 保持 t（⚠ 不能在切回时无条件归零，否则会与歌曲错位）。
+--   ⚠ 插件「离开 >= 3 秒」的门槛**不能去掉**：换歌分支不会把 was_playing 置 1，去掉门槛后
+--   每轮 worker 循环都会再换一首 → 歌曲不停切换（vise.log 刷 custom-radio: next track）。
 --   游戏暂停（暂停菜单/加载/过场：MISC::GET_GAME_TIMER 在墙钟上停走超过 0.5s）时冻结计时。
 --   ⚠ 计时不要用 MISC::GET_GAME_TIMER：按住十字键左打开电台轮盘时游戏会减速（时间膨胀），
 --   游戏时钟变慢 → 歌词跟着变慢/停住，而歌是正常播的。GET_GAME_TIMER 只用于判断暂停。
@@ -328,14 +329,13 @@ local function probe_song()
     if key == state.key then
         return
     end
-    -- 换歌判定用「标签 id」而不是歌名：同一个 id = 还是同一首歌（例如脚本热重载后重新识别、
-    -- 或切回网易云电台后插件把同一首歌从头重播），这时不能把 t 归零（切回时 on_tick 已经归零过了）；
-    -- 只有标签 id 变了才是真的换歌。
+    -- 换歌判定用「标签 id」（9900000+n）：id 变了 = 插件换了新歌（切到网易云电台时会换一首新歌从头播）→ t 归零；
+    -- id 没变 = 还是同一首歌（脚本热重载后重新识别、或切走不足 3 秒插件没换歌）→ 保持 t 不动。
+    -- 切回网易云电台时 on_tick 不再动 t，一切以「插件有没有真的换歌」为准。
     local same_song = (state.song_label ~= nil and found_id == state.song_label)
-    local had_key = (state.key ~= nil)
     state.key = key
     state.song_label = found_id
-    if had_key and not same_song then
+    if not same_song then
         state.t = 0.0
     end
     state.entry, state.entry_idx = lookup(key)
@@ -376,14 +376,15 @@ vise.on_tick(function(dt)
         dt_real = MAX_DT
     end
 
-    -- 电台切换检测：切到网易云电台（含切走再切回）时歌曲从头播（asi 补丁 11 恢复块 target 归零
-    -- + 补丁 12 取消「离开 >= 3 秒」门槛）→ 歌词时间一起归零，两边都从 0 开始。
+    -- 电台切换检测：切到网易云电台时插件会换一首新歌从头播（asi 补丁 13；需离开 >= 3 秒才触发，
+    -- 门槛是插件原生的，不能去掉——去掉后换歌分支每轮循环重复进入，歌曲会不停切换）。
+    -- ⚠ 这里**不要**把 t 归零：到底换没换歌以 probe 认到的歌曲标签 id 为准
+    --   （id 变了 = 新歌从头播 → probe 里归零；id 没变 = 切走不足 3 秒、歌曲原地继续 → 保持 t）。
     -- 不在网易云电台时冻结计时并累计 away 秒（只用于日志）。
     local on_custom_now = station_hash() == CUSTOM_HASH
     if on_custom_now and not state.on_custom then
         local away = state.away_s or 0.0
-        state.t = 0.0
-        pcall(vise.log, string.format("[netease-lyrics] back on Custom after %.1fs away: song restarts -> t=0", away))
+        pcall(vise.log, string.format("[netease-lyrics] back on Custom after %.1fs away: waiting for song change", away))
         state.away_s = 0.0
     end
     if not on_custom_now and not state.paused then
