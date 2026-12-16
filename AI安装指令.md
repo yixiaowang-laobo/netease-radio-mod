@@ -171,6 +171,7 @@ python tools\sync_radio.py
 ### 第 5 步：日常使用
 
 - 换一批歌：删掉 `<runner>\plugins\gta6-custom-radio\music\` 里不想要的歌，重跑 `python tools\sync_radio.py`（自动补满）。
+- 加歌 / 扩容：把 `tools\config.json` 的 `game_radio.pool_tracks` 改大（或跑 `python tools\sync_radio.py --pool 新数量`，会写回配置），再双击 `02-同步歌单.bat` 同步；同步完会自动预生成歌词。池子满时直接双击 02 不会加歌（只提示已满）。
 - 改歌单来源：编辑 `tools\config.json` 的 `game_radio.playlists`（`fav` / `daily` / `all_mine` / 歌单数字 id）。
 - 改数量/音质：`game_radio.pool_tracks`、`game_radio.quality`。
 - 一键启动：`03-启动游戏+同步.bat`（后台同步歌单 + 自动预生成歌词 + 自动找启动器；找不到时可用 `tools\launcher_path.txt` 指定）。
