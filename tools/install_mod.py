@@ -25,7 +25,7 @@ if HERE not in sys.path:
 from nr import discover  # noqa: E402
 
 MOD_DIR = os.path.join(os.path.dirname(HERE), "mod")
-VERSION = "1.3"
+VERSION = "1.4"
 
 
 def install_to(d):
