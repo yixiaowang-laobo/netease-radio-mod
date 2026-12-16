@@ -2,21 +2,26 @@
 """网易云电台歌词同步守护进程（后台运行，无窗口）。
 
 监听 <runner>\\plugins\\gta6-custom-radio\\radio.log：
-  * "custom-radio: [Local Music] <艺人> - <歌名>"  → 换歌：取歌词并重写数据模块
+  * "custom-radio: [Local Music] <艺人> - <歌名>"  → 换歌：取歌词、预渲染歌词长条 PNG、重写数据模块
   * "custom-radio: forward to m:ss"                 → 拖动进度（如有）：更新偏移并重写
-歌词来自网易云公开搜索/歌词接口（带本地缓存 lyrics_cache.json，命中不发请求），写到：
+歌词来自网易云公开搜索/歌词接口（带本地缓存 lyrics_cache.json，命中不发请求）。
+每首歌的歌词用 PIL 渲染成一张透明长条 PNG（白字黑描边，右对齐；每页 rows_per_page 行）：
+  <runner>\\scripts\\lyrics\\<id>_p<N>.png
+并写数据模块（行时间表 + 每行宽度 + 分页信息）：
   <runner>\\scripts\\lib\\netease_lyrics_data.luau
 VISE 的 Luau 脚本 scripts\\netease_lyrics.luau require 该模块；模块一变 VISE 就热重载脚本，
-按模块里的 offset（写入时歌曲已播放的秒数）继续计时。游戏里在「网易云电台」按手柄 Y 开关歌词。
+用 draw_image + 染色 + push_clip_rect 在右下角画出当前句（粉色扫过的卡拉OK进度）+ 下一句。
+游戏里在「网易云电台」按手柄 Y 开关歌词。
 
 用法：
   python tools\\lyrics_daemon.py                      # 常驻（自动探测所有 runner；单实例）
   python tools\\lyrics_daemon.py --runner "D:\\xxx"   # 只处理指定 runner（可多次）
   python tools\\lyrics_daemon.py --once               # 处理当前状态一次后退出（调试）
   python tools\\lyrics_daemon.py --status             # 打印当前识别到的歌曲并退出
-  python tools\\lyrics_daemon.py --prewarm            # 预取歌池里所有歌的歌词进缓存后退出（先别开常驻）
+  python tools\\lyrics_daemon.py --prewarm            # 预取歌池全部歌词 + 预渲染长条 PNG 后退出（先别开常驻）
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -25,6 +30,11 @@ import sys
 import time
 
 import requests
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except Exception:  # pragma: no cover - Pillow 缺了也不影响 --status；换歌时自动跳过图片
+    Image = ImageDraw = ImageFont = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -37,6 +47,21 @@ CACHE_PATH = os.path.join(HERE, "lyrics_cache.json")
 LOG_PATH = os.path.join(HERE, "lyrics_daemon.log")
 LOCK_PORT = 47610          # 127.0.0.1 单实例锁
 AUDIO_EXTS = (".mp3", ".flac", ".m4a", ".ogg", ".wav", ".wma", ".aac", ".opus")
+
+# ---- 歌词长条 PNG 的版式（改这里要同步改 scripts/netease_lyrics.luau 的显示比例）----
+STRIP_W = 1560             # 长条宽度（像素）
+LINE_H = 68                # 每行高度（像素）
+ROWS_PER_PAGE = 52         # 每张长条最多几行（52*68=3536 高，纹理 1560x3536 < 4096 且 < 16M 像素）
+TEXT_RIGHT = 1548          # 文字右边缘 x（右对齐）
+FONT_SIZE = 46             # 歌词字号（像素，粗体）
+STROKE_W = 3               # 黑色描边宽度
+FONT_CANDIDATES = ("msyhbd.ttc", "msyh.ttc", "simhei.ttf")
+MSG_NOLYRIC = "这首歌暂无歌词"
+_PIL_FONT = None
+
+
+def strip_id(artist, title):
+    return hashlib.sha1((_norm(artist) + "|" + _norm(title)).encode("utf-8")).hexdigest()[:10]
 
 
 def log(msg):
@@ -227,8 +252,91 @@ def get_lyrics(session, cache, title, artist):
     return rows
 
 
+# ---------------------------------------------------------------------- 长条 PNG
+def _pil_font():
+    global _PIL_FONT
+    if _PIL_FONT is not None:
+        return _PIL_FONT
+    if ImageFont is None:
+        return None
+    windir = os.environ.get("WINDIR", "C:/Windows")
+    for name in FONT_CANDIDATES:
+        fp = os.path.join(windir, "Fonts", name)
+        if os.path.exists(fp):
+            try:
+                _PIL_FONT = ImageFont.truetype(fp, FONT_SIZE)
+                return _PIL_FONT
+            except Exception:
+                pass
+    try:
+        _PIL_FONT = ImageFont.load_default()
+    except Exception:
+        _PIL_FONT = None
+    return _PIL_FONT
+
+
+def build_strip(script_dir, artist, title, rows):
+    """把一首歌的歌词渲染成 1..N 张长条 PNG（<script_dir>/lyrics/），返回给数据模块用的版式信息。
+
+    rows: [[t, text], ...]（已按时间排序，可能含空串行=间奏）。rows 为空 → 渲染「这首歌暂无歌词」占位行。
+    """
+    font = _pil_font()
+    nol = not rows
+    texts = [MSG_NOLYRIC] if nol else [str(s or "") for _, s in rows]
+    # 文件名带内容指纹：歌词内容不变就复用同一张图（VISE 的图片缓存按路径命中），变了就换新文件
+    sig = hashlib.sha1(json.dumps(texts, ensure_ascii=False).encode("utf-8")).hexdigest()[:8]
+    sid = "%s_%s" % (strip_id(artist, title), sig)
+    out_dir = os.path.join(script_dir, "lyrics")
+    os.makedirs(out_dir, exist_ok=True)
+    page_count = max(1, (len(texts) + ROWS_PER_PAGE - 1) // ROWS_PER_PAGE)
+    pages = []
+    widths = []
+    measure = ImageDraw.Draw(Image.new("RGBA", (8, 8), (0, 0, 0, 0))) if Image is not None else None
+    for p in range(page_count):
+        img = Image.new("RGBA", (STRIP_W, ROWS_PER_PAGE * LINE_H), (0, 0, 0, 0)) if Image is not None else None
+        dr = ImageDraw.Draw(img) if img is not None else None
+        for k in range(ROWS_PER_PAGE):
+            i = p * ROWS_PER_PAGE + k
+            if i >= len(texts):
+                break
+            text = texts[i]
+            if not text:
+                continue
+            w = measure.textlength(text, font=font) if (measure is not None and font is not None) else 0.0
+            widths.append((i, float(w)))
+            if dr is not None and font is not None:
+                dr.text((TEXT_RIGHT, k * LINE_H + LINE_H // 2), text, font=font, anchor="rm",
+                        fill=(255, 255, 255, 255), stroke_width=STROKE_W, stroke_fill=(0, 0, 0, 195))
+        rel = "lyrics/%s_p%d.png" % (sid, p)
+        pages.append(rel)
+        fp = os.path.join(script_dir, "lyrics", "%s_p%d.png" % (sid, p))
+        if img is not None:
+            tmp = fp + ".tmp"
+            img.save(tmp, "PNG", compress_level=6)
+            os.replace(tmp, fp)
+        else:
+            open(fp, "wb").close()
+    wmap = dict(widths)
+    if nol:
+        info_lines = [{"t": 0.0, "r": 0, "w": round(wmap.get(0, 0.0), 1)}]
+    else:
+        info_lines = []
+        for i, (t, _s) in enumerate(rows):
+            info_lines.append({"t": float(t), "r": i, "w": round(wmap.get(i, 0.0), 1)})
+    return {
+        "nol": nol,
+        "pages": pages,
+        "strip_w": STRIP_W,
+        "strip_h": ROWS_PER_PAGE * LINE_H,
+        "line_h": LINE_H,
+        "rows_per_page": ROWS_PER_PAGE,
+        "text_right": TEXT_RIGHT,
+        "lines": info_lines,
+    }
+
+
 # ---------------------------------------------------------------------- 数据模块
-def write_data_module(path, gen, song, artist, offset, rows):
+def write_data_module(path, gen, song, artist, offset, info):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     buf = [
         "-- generated by tools/lyrics_daemon.py; do not edit by hand",
@@ -238,10 +346,20 @@ def write_data_module(path, gen, song, artist, offset, rows):
         "  artist = %s," % _lua_str(artist),
         "  offset = %.2f," % offset,
         "  written = %.3f," % time.time(),
-        "  lines = {",
+        "  nol = %s," % ("true" if info.get("nol") else "false"),
+        "  strip_w = %d," % info["strip_w"],
+        "  strip_h = %d," % info["strip_h"],
+        "  line_h = %d," % info["line_h"],
+        "  rows_per_page = %d," % info["rows_per_page"],
+        "  text_right = %d," % info["text_right"],
+        "  pages = {",
     ]
-    for t, s in rows:
-        buf.append("    { t = %.2f, s = %s }," % (float(t), _lua_str(s)))
+    for p in info["pages"]:
+        buf.append("    %s," % _lua_str(p))
+    buf.append("  },")
+    buf.append("  lines = {")
+    for ln in info["lines"]:
+        buf.append("    { t = %.2f, r = %d, w = %.1f }," % (ln["t"], ln["r"], ln["w"]))
     buf.append("  },")
     buf.append("}")
     tmp = path + ".tmp"
@@ -255,7 +373,8 @@ class Runner:
     def __init__(self, root):
         self.root = root
         self.log_path = os.path.join(root, "plugins", "gta6-custom-radio", "radio.log")
-        self.data_path = os.path.join(root, "scripts", "lib", "netease_lyrics_data.luau")
+        self.script_dir = os.path.join(root, "scripts")
+        self.data_path = os.path.join(self.script_dir, "lib", "netease_lyrics_data.luau")
         self.music_dir = os.path.join(root, "plugins", "gta6-custom-radio", "music")
         self.pos = 0
         self.initialized = False
@@ -263,6 +382,7 @@ class Runner:
         self.song = ""
         self.artist = ""
         self.rows = []
+        self.info = None
         self.base = 0.0       # 拖动进度时设定的时间点
         self.event_ts = 0     # 最近一次换歌/拖动对应的日志时间戳（当日秒数）
         self.dirty = False
@@ -281,7 +401,14 @@ class Runner:
             self.rows = get_lyrics(session, cache, title, artist)
         except Exception:
             self.rows = []
+        try:
+            self.info = build_strip(self.script_dir, artist, title, self.rows)
+        except Exception as e:
+            log("渲染长条失败: %r" % (e,))
+            self.info = None
         log("换歌: %s - %s | 歌词 %d 行" % (artist, title, len(self.rows)))
+        if self.info is None:
+            return
         self.base = 0.0
         self.event_ts = ts
         self.dirty = True
@@ -312,16 +439,16 @@ class Runner:
             self._on_seek(body, ts, live)
 
     def flush(self):
-        if not self.dirty:
+        if not self.dirty or self.info is None:
             return
         offset = self.base + _elapsed_since(self.event_ts)
         self.gen += 1
         try:
             write_data_module(self.data_path, self.gen, self.song, self.artist,
-                              offset, self.rows)
+                              offset, self.info)
             self.dirty = False
-        except Exception:
-            pass
+        except Exception as e:
+            log("写数据模块失败: %r" % (e,))
 
     # ---- 启动时追上当前状态
     def replay(self, session, cache, max_bytes=512 * 1024):
@@ -401,6 +528,7 @@ def prewarm(runners, session, cache):
             keys.add((title.strip(), artist.strip()))
     total = len(keys)
     found = 0
+    strips = 0
     for i, (title, artist) in enumerate(sorted(keys), 1):
         key = cache_key(artist, title)
         if key in cache.data:
@@ -409,8 +537,15 @@ def prewarm(runners, session, cache):
             rows = get_lyrics(session, cache, title, artist)
         if rows:
             found += 1
+        if rows or cache_key(artist, title) in cache.data:
+            for r in runners:
+                try:
+                    build_strip(r.script_dir, artist, title, rows or [])
+                    strips += 1
+                except Exception as e:
+                    print("  渲染失败 %s - %s: %r" % (artist, title, e))
         print("[%3d/%d] %s - %s : %d 行" % (i, total, artist, title, len(rows or [])))
-    print("预取完成：%d/%d 首有歌词" % (found, total))
+    print("预取完成：%d/%d 首有歌词；已渲染长条 PNG %d 张/次" % (found, total, strips))
     return 0
 
 

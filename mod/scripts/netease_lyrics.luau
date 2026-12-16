@@ -1,21 +1,35 @@
 --!nonstrict
--- 网易云电台歌词 HUD（VISE Luau / VISE 0.5.2）
+-- 网易云电台歌词 HUD v2（VISE Luau / VISE 0.5.2）
 --
--- 开关：当前电台是「网易云电台」（电台 hash = 0xF60CF1EA）时，按手柄 Y 打开/关闭歌词；
---       仅限网易云电台——别的电台按 Y 无效。开关状态存 vise.storage 的 lyrics_on（默认开，跨会话记住）。
--- 显示：用 VISE 原生 VISE::_SHOW_OBJECTIVE 把当前句写到游戏原生的任务提示/字幕行
---       （UTF-8 原样显示中文，ms=0 常驻直到清除）；换句/间奏/关歌词/切到别的电台都会替换或清除。
---       （VISE 0.5.2 的 ImGui 自绘文字只带拉丁字形，中文歌词只能走游戏原生文字行。）
--- 数据：tools/lyrics_daemon.py 监听 radio.log，换歌时重写 scripts/lib/netease_lyrics_data.luau；
---       VISE 检测到 require 模块变化后自动重载本脚本，按模块里的 offset 重新计时。
+-- 显示：VISE overlay（ImGui）自绘，固定在屏幕右下角：
+--   当前句 = 大字（白字黑边底图，已唱过的部分用 GTA6 粉从左到右扫过，卡拉OK进度），
+--   下面一行 = 下一句（小一号、半透明）；左边一条粉→橙渐变强调条，背后一块半透明深色圆角底。
+--   歌词文字由 tools/lyrics_daemon.py 用 PIL 预渲染成透明长条 PNG（scripts/lyrics/*.png），
+--   本脚本用 draw_image + 染色 + push_clip_rect 裁剪出来（VISE 0.5.2 的 ImGui 字体没有中文字形，
+--   所以中文只能走贴图）。
+-- 开关：当前电台是「网易云电台」（hash 0xF60CF1EA）时按手柄 Y 打开/关闭，仅限网易云电台；
+--       状态存 vise.storage 的 lyrics_on（默认开，跨会话记住）。
+-- 数据：scripts/lib/netease_lyrics_data.luau 由 daemon 在换歌时重写（行时间表 + 每行宽度 + 分页）；
+--       VISE 检测到 require 模块变化后自动重载本脚本，按模块里的 offset（写入时已播放秒数）续算。
 
 local CUSTOM_HASH = 0xF60CF1EA
 local STORAGE_KEY = "lyrics_on"
-local FLASH_SECONDS = 1.6
-local RETRY_SECONDS = 1.0
-local MSG_ON = "歌词：已开启"
-local MSG_OFF = "歌词：已关闭"
-local MSG_NOLYRIC = "这首歌暂无歌词"
+
+-- GTA6 主题色：霓虹粉 → 橙（VI 的粉橙渐变 + 白字）
+local PINK = { 0.98, 0.26, 0.56 }
+local ORANGE = { 1.00, 0.62, 0.25 }
+
+-- 版式（1080p 基准，按 overlay 视口缩放；和 daemon 的 STRIP_* / LINE_H 对应）
+local STRIP_SCALE = 0.90       -- 长条像素 → 屏幕像素（× s）
+local NEXT_SCALE = 0.62        -- 下一句相对当前句的比例
+local UPCOMING_SCALE = 0.80    -- 间奏/未到第一句时预告的下一句比例
+local PLACEHOLDER_SCALE = 0.78 -- 「暂无歌词」占位比例
+local RIGHT_FRAC = 0.035       -- 右边缘留白（屏宽比例）
+local BOTTOM_FRAC = 0.962      -- 文字块底边（屏高比例）
+local DIM_ALPHA = 0.34         -- 未唱部分的白色透明度
+local NEXT_ALPHA = 0.52
+local UPCOMING_ALPHA = 0.46
+local PLACEHOLDER_ALPHA = 0.62
 
 local function load_bool(key, fallback)
     local ok, v = pcall(vise.storage.get, key)
@@ -41,20 +55,8 @@ end
 
 local elapsed = 0.0
 local on_custom = false
-local obj_id = 0          -- 当前占着任务提示行的 id；0 = 没占
-local obj_text = ""       -- 当前显示在任务提示行上的文字
-local flash_text = ""     -- 开关提示（短暂显示）
-local flash_until = 0.0
-local retry_at = 0.0
-local logged_busy = false
-local logged_toggle = false
-
-local function available()
-    local ok, v = pcall(function()
-        return vise.native.available() and vise.native.resolve("VISE::_SHOW_OBJECTIVE") ~= nil
-    end)
-    return ok and v == true
-end
+local logged_draw_fail = false
+local logged_hud_err = false
 
 local function station_hash()
     local ok, h = pcall(vise.native.call, "AUDIO::_GET_PLAYER_RADIO_STATION_HASH", "->u32")
@@ -62,114 +64,6 @@ local function station_hash()
         return h
     end
     return 0
-end
-
--- 按 UTF-8 边界截断到 <= max_bytes 字节（VISE 任务提示行上限 255 字节）
-local function utf8_truncate(s, max_bytes)
-    if #s <= max_bytes then
-        return s
-    end
-    local last_ok = 0
-    local i = 1
-    while i <= #s do
-        local b = string.byte(s, i)
-        local len = 1
-        if b >= 0xF0 then
-            len = 4
-        elseif b >= 0xE0 then
-            len = 3
-        elseif b >= 0xC0 then
-            len = 2
-        end
-        if i + len - 1 > max_bytes then
-            break
-        end
-        i = i + len
-        last_ok = i - 1
-    end
-    return string.sub(s, 1, last_ok)
-end
-
-local function clear_objective()
-    if obj_id == 0 then
-        return
-    end
-    local id = obj_id
-    obj_id = 0
-    obj_text = ""
-    pcall(vise.native.call, "VISE::_CLEAR_OBJECTIVE", "u32->b", id)
-end
-
--- 把 text 写到任务提示行；成功返回 true。返回 false 表示该行正被游戏自己的目标占用或 UI 未就绪。
-local function set_objective(text)
-    if text == "" then
-        clear_objective()
-        return true
-    end
-    if obj_id ~= 0 and obj_text == text then
-        return true
-    end
-    if not available() then
-        return false
-    end
-    local clipped = utf8_truncate(text, 255)
-    local okb, words = pcall(buffer.create, #clipped + 1)
-    if not okb or words == nil then
-        return false
-    end
-    pcall(buffer.writestring, words, 0, clipped)
-    local ok, id = pcall(vise.native.call, "VISE::_SHOW_OBJECTIVE", "buf,i32->u32", words, 0)
-    if ok and type(id) == "number" and id ~= 0 then
-        obj_id = id
-        obj_text = clipped
-        return true
-    end
-    obj_id = 0
-    obj_text = ""
-    return false
-end
-
--- 模块被替换/脚本卸载时，清掉我们占着的任务提示行
-pcall(function()
-    vise.on_unload(function(reason)
-        clear_objective()
-    end)
-end)
-
--- 取当前时间点该显示的那句歌词（空串 = 不显示：间奏空行 / 还没到第一句）
-local function current_line(t)
-    if data == nil or type(data.lines) ~= "table" then
-        return ""
-    end
-    if (tonumber(data.gen) or 0) <= 0 then
-        return ""
-    end
-    local lines = data.lines
-    if #lines == 0 then
-        if type(data.song) == "string" and data.song ~= "" then
-            return MSG_NOLYRIC
-        end
-        return ""
-    end
-    local idx = 0
-    for i = 1, #lines do
-        local e = lines[i]
-        if type(e) == "table" and type(e.t) == "number" then
-            if e.t <= t then
-                idx = i
-            else
-                break
-            end
-        end
-    end
-    if idx <= 0 then
-        return ""
-    end
-    local e = lines[idx]
-    if type(e) == "table" and type(e.s) == "string" then
-        return e.s
-    end
-    return ""
 end
 
 vise.on_tick(function(dt)
@@ -185,55 +79,274 @@ vise.on_tick(function(dt)
     if on_custom and vise.input.pad_just_pressed("Y") then
         show = not show
         save_bool(STORAGE_KEY, show)
-        flash_text = show and MSG_ON or MSG_OFF
-        flash_until = elapsed + FLASH_SECONDS
-        retry_at = 0.0
         vise.log("[netease-lyrics] toggle -> " .. (show and "on" or "off"))
     end
+end)
 
-    -- 不在网易云电台：不显示歌词（并清掉任务提示行）
-    if not on_custom then
-        flash_text = ""
-        clear_objective()
+-- ---------------------------------------------------------------------------
+-- 绘制辅助
+-- ---------------------------------------------------------------------------
+local function lerp(a, b, t)
+    return a + (b - a) * t
+end
+
+local function draw_bar(x, y, w, h)
+    local seg = 10
+    for i = 0, seg - 1 do
+        local t = (i + 0.5) / seg
+        local r = lerp(PINK[1], ORANGE[1], t)
+        local g = lerp(PINK[2], ORANGE[2], t)
+        local b = lerp(PINK[3], ORANGE[3], t)
+        local y0 = y + h * i / seg
+        local y1 = y + h * (i + 1) / seg
+        pcall(vise.ui.draw_rect, x, y0, w, (y1 - y0) + 0.6, r, g, b, 1.0, 1.5)
+    end
+end
+
+local function draw_rect(x, y, w, h, r, g, b, a, rounding)
+    pcall(vise.ui.draw_rect, x, y, w, h, r, g, b, a, rounding)
+end
+
+local function draw_img(path, x, y, w, h, r, g, b, a)
+    local ok, res = pcall(vise.ui.draw_image, path, x, y, w, h, r, g, b, a)
+    if (not ok) or res == false then
+        if not logged_draw_fail then
+            logged_draw_fail = true
+            vise.log("[netease-lyrics] draw_image failed: " .. tostring(path))
+        end
+        return false
+    end
+    return true
+end
+
+local function clip_push(x, y, w, h)
+    pcall(vise.ui.push_clip_rect, x, y, w, h)
+end
+
+local function clip_pop()
+    pcall(vise.ui.pop_clip_rect)
+end
+
+local function line_page(row)
+    local per = math.floor(tonumber(data.rows_per_page) or 52)
+    if per <= 0 then
+        return nil, 0
+    end
+    local p = math.floor(row / per) + 1
+    local pages = data.pages
+    if type(pages) ~= "table" then
+        return nil, 0
+    end
+    local path = pages[p]
+    if type(path) ~= "string" then
+        return nil, 0
+    end
+    return path, row - (p - 1) * per
+end
+
+-- ---------------------------------------------------------------------------
+-- HUD
+-- ---------------------------------------------------------------------------
+local function draw_lyrics()
+    if not show or not on_custom then
+        return
+    end
+    if data == nil or (tonumber(data.gen) or 0) <= 0 then
+        return
+    end
+    local okv, sw, sh = pcall(vise.ui.viewport_size)
+    if not okv or type(sw) ~= "number" or type(sh) ~= "number" or sw <= 0 or sh <= 0 then
+        return
+    end
+    local lines = data.lines
+    if type(lines) ~= "table" or #lines == 0 then
         return
     end
 
-    -- 开关提示短暂优先显示
-    if flash_text ~= "" and elapsed < flash_until then
-        if elapsed >= retry_at then
-            if set_objective(flash_text) then
-                retry_at = 0.0
-            else
-                retry_at = elapsed + RETRY_SECONDS
+    local s = math.min(sh / 1080.0, sw / 1920.0)
+    if s <= 0 then
+        s = 1.0
+    end
+
+    local nol = data.nol == true
+    local t = (tonumber(data.offset) or 0.0) + elapsed
+
+    local idx = 0
+    if not nol then
+        for i = 1, #lines do
+            local e = lines[i]
+            if type(e) == "table" and type(e.t) == "number" then
+                if e.t <= t then
+                    idx = i
+                else
+                    break
+                end
+            end
+        end
+    end
+
+    -- cur = 当前句（宽>0 的真实歌词行）；nxt = 下一句；没有 cur 时把 nxt 当预告画
+    local cur = nil
+    local nxt = nil
+    if nol then
+        cur = lines[1]
+    else
+        local c = nil
+        if idx >= 1 then
+            c = lines[idx]
+        end
+        if c ~= nil and (tonumber(c.w) or 0) > 0 then
+            cur = c
+            for i = idx + 1, #lines do
+                local e = lines[i]
+                if type(e) == "table" and (tonumber(e.w) or 0) > 0 then
+                    nxt = e
+                    break
+                end
+            end
+        else
+            -- 还没到第一句 / 间奏空行：找下一句有字的当预告
+            for i = math.max(1, idx), #lines do
+                local e = lines[i]
+                if type(e) == "table" and (tonumber(e.w) or 0) > 0 then
+                    if i > idx or idx == 0 then
+                        nxt = e
+                    end
+                    break
+                end
+            end
+        end
+    end
+    if cur == nil and nxt == nil then
+        return
+    end
+
+    local strip_w = tonumber(data.strip_w) or 1560
+    local strip_h = tonumber(data.strip_h) or 3536
+    local line_h = tonumber(data.line_h) or 68
+    local right = sw - sw * RIGHT_FRAC
+    local bottom = sh * BOTTOM_FRAC
+
+    -- ---- 情况 A：有当前句，可带下一句 ----
+    if cur ~= nil and not nol then
+        local ds = STRIP_SCALE * s
+        local rowH = line_h * ds
+        local stripW = strip_w * ds
+        local stripH = strip_h * ds
+        local x0 = right - stripW
+        local curW = (tonumber(cur.w) or 0) * ds
+
+        local has_nxt = nxt ~= nil
+        local ds2 = STRIP_SCALE * NEXT_SCALE * s
+        local rowH2 = line_h * ds2
+        local stripW2 = strip_w * ds2
+        local stripH2 = strip_h * ds2
+        local x02 = right - stripW2
+        local nxtW = 0
+        if has_nxt then
+            nxtW = (tonumber(nxt.w) or 0) * ds2
+        end
+
+        local gap = 4 * s
+        local next_top = 0
+        local cur_top = bottom - rowH
+        if has_nxt then
+            next_top = bottom - rowH2
+            cur_top = next_top - gap - rowH
+        end
+
+        -- 半透明深色圆角底
+        local blockW = math.max(curW, nxtW)
+        local padL = 26 * s
+        local padR = 18 * s
+        local padV = 9 * s
+        local back_x = right - blockW - padL
+        local back_w = blockW + padL + padR
+        local back_y = cur_top - padV
+        local back_h = (bottom - cur_top) + padV * 2
+        draw_rect(back_x, back_y, back_w, back_h, 0.02, 0.02, 0.04, 0.44, 12 * s)
+
+        -- 左侧粉→橙渐变强调条
+        draw_bar(back_x + 8 * s, cur_top + rowH * 0.10, math.max(3.0, 4.5 * s), rowH * 0.80)
+
+        -- 当前句：暗底 + 已唱部分染成 GTA6 粉（从左往右扫）
+        local path, row_in = line_page(cur.r)
+        if path ~= nil then
+            local y_draw = cur_top - row_in * rowH
+            clip_push(x0, cur_top - 2 * s, stripW, rowH + 4 * s)
+            draw_img(path, x0, y_draw, stripW, stripH, 1, 1, 1, DIM_ALPHA)
+
+            local t0 = tonumber(cur.t) or 0.0
+            local t1 = nil
+            if idx >= 1 and idx + 1 <= #lines then
+                local ne = lines[idx + 1]
+                if type(ne) == "table" and type(ne.t) == "number" then
+                    t1 = ne.t
+                end
+            end
+            local frac = 1.0
+            if t1 ~= nil and t1 > t0 then
+                frac = (t - t0) / (t1 - t0)
+                if frac < 0 then
+                    frac = 0.0
+                elseif frac > 1 then
+                    frac = 1.0
+                end
+            end
+            if frac > 0.002 and curW > 0 then
+                clip_push(right - curW, cur_top - 2 * s, curW * frac, rowH + 4 * s)
+                draw_img(path, x0, y_draw, stripW, stripH, PINK[1], PINK[2], PINK[3], 1.0)
+                clip_pop()
+            end
+            clip_pop()
+        end
+
+        -- 下一句：小一号、半透明白
+        if has_nxt then
+            local path2, row_in2 = line_page(nxt.r)
+            if path2 ~= nil then
+                clip_push(x02, next_top - 2 * s, stripW2, rowH2 + 4 * s)
+                draw_img(path2, x02, next_top - row_in2 * rowH2, stripW2, stripH2, 1, 1, 1, NEXT_ALPHA)
+                clip_pop()
             end
         end
         return
     end
-    flash_text = ""
 
-    if not show then
-        clear_objective()
+    -- ---- 情况 B：间奏空行 / 还没到第一句 / 暂无歌词：单行暗色 ----
+    if nxt == nil then
         return
     end
+    local scale = nol and PLACEHOLDER_SCALE or UPCOMING_SCALE
+    local alpha = nol and PLACEHOLDER_ALPHA or UPCOMING_ALPHA
+    local ds = STRIP_SCALE * scale * s
+    local rowH = line_h * ds
+    local stripW = strip_w * ds
+    local stripH = strip_h * ds
+    local x0 = right - stripW
+    local w = (tonumber(nxt.w) or 0) * ds
+    local top = bottom - rowH
 
-    local t = (tonumber(data and data.offset) or 0.0) + elapsed
-    local line = current_line(t)
+    local padL = 26 * s
+    local padR = 18 * s
+    local padV = 8 * s
+    local back_x = right - w - padL
+    draw_rect(back_x, top - padV, w + padL + padR, rowH + padV * 2, 0.02, 0.02, 0.04, 0.38, 12 * s)
 
-    if elapsed < retry_at then
-        return
+    local path, row_in = line_page(nxt.r)
+    if path ~= nil then
+        clip_push(x0, top - 2 * s, stripW, rowH + 4 * s)
+        draw_img(path, x0, top - row_in * rowH, stripW, stripH, 1, 1, 1, alpha)
+        clip_pop()
     end
-    if line == "" then
-        clear_objective()
-        logged_busy = false
-        return
-    end
-    if set_objective(line) then
-        logged_busy = false
-    else
-        if not logged_busy then
-            logged_busy = true
-            vise.log("[netease-lyrics] objective line busy or not ready; retrying")
+end
+
+pcall(function()
+    vise.ui.on_hud(function()
+        local ok, err = pcall(draw_lyrics)
+        if not ok and not logged_hud_err then
+            logged_hud_err = true
+            vise.log("[netease-lyrics] hud error: " .. tostring(err))
         end
-        retry_at = elapsed + RETRY_SECONDS
-    end
+    end)
 end)
