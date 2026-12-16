@@ -10,13 +10,14 @@
 -- 歌曲识别：每 0.15s 用 VISE::_GET_TEXT_LABEL 读 Custom Radio 写进游戏文字表的歌名/歌手标签
 --   （joaat("9900000+n" + "S"/"A")，n 每换一首 +1；见下方 probe_song 注释），
 --   按「歌手 - 歌名」查 scripts/lib/netease_lyrics_library.luau；
---   歌名一变就重置计时，按帧累加时间画进度（不依赖任何后台进程）。
+--   歌名一变就重置计时，用 vise.time.clock() 的真实时间画进度（不依赖任何后台进程）。
 --   进度同步：轮盘打开时手柄 LT/RT 快退/快进由 Custom Radio 插件处理（轻按 ±1s、深按 ±5s、
---   按住每 250ms 一次），本脚本读同一组扳机输入把 state.t 按相同规则步进；另外每帧尝试读
---   AUDIO::_GET_CURRENT_TRACK_TIME(网易云电台 hash)，若游戏返回与当前计时对得上的秒数就直接采用
---   （可自动跟随任意来源的 seek）。
+--   按住每 250ms 一次），本脚本读同一组扳机输入把 state.t 按相同规则步进；
+--   游戏暂停（暂停菜单，GET_GAME_TIMER 停走）时冻结计时，恢复后继续。
 --   ⚠ 不要定时调用 AUDIO::_FIND_ENTITY_RADIO_SONG_TEXT：会被 Custom Radio 当成「音箱界面
 --   正在查询」，让它左下角控制面板/进度条一直收不起来。
+--   ⚠ 不要用 AUDIO::_GET_CURRENT_TRACK_TIME 校准进度：实测它返回的秒数不跟着 Custom 电台
+--   的歌走（会停在别的值上把歌词锁死）。
 -- 数据：scripts/lib/netease_lyrics_library.luau 由 tools/lyrics_pregen.py 预生成（全部歌曲的时间轴 +
 --   每行宽度 + 分页 + 查表索引），换歌/换歌单后重新运行预生成（05-预生成歌词.bat / 同步歌单时自动跑）。
 -- 开关：当前电台是「网易云电台」（hash 0xF60CF1EA）时按手柄 Y 打开/关闭，仅限网易云电台；
@@ -24,7 +25,9 @@
 
 local CUSTOM_HASH = 0xF60CF1EA
 local STORAGE_KEY = "lyrics_on"
+local STORAGE_LABEL_KEY = "lyrics_label_id"   -- 上次识别到的歌曲文字标签 id（热重载后直接命中）
 local PROBE_INTERVAL = 0.15     -- 歌曲名探测间隔（秒）
+local PAUSE_STALL = 0.15        -- 游戏时钟停走超过这么久算暂停（和 Custom Radio 插件一致）
 local LABEL_BUF_SIZE = 256      -- VISE::_GET_TEXT_LABEL 输出缓冲（最大 255 字节）
 
 -- GTA6 主题色：霓虹粉 → 橙（VI 的粉橙渐变 + 白字）
@@ -71,10 +74,15 @@ local state = {
     key = nil,          -- 当前歌曲键（"歌手 - 歌名"，没有歌手就是歌名）
     entry = nil,        -- 库里对应的条目（lines / pages / nol）
     entry_idx = 0,
-    t = 0.0,            -- 当前歌曲已播放秒数（歌名一变就清零，按帧累加）
+    t = 0.0,            -- 当前歌曲已播放秒数（歌名一变就清零，按真实时间累加）
     probe = PROBE_INTERVAL,
     label_id = nil,     -- 当前歌曲文字标签 id（9900000+n）
+    label_saved = nil,  -- 上次写进 vise.storage 的标签 id
     scan_idx = 0,       -- 找标签时的线性扫描指针（0..9999）
+    last_clock = nil,   -- 上一帧的 vise.time.clock（真实经过时间）
+    gt = nil,           -- 上一帧 MISC::GET_GAME_TIMER
+    gt_at = nil,        -- 游戏时钟最后一次变化时的 clock
+    paused = false,     -- 游戏暂停（暂停菜单/加载）：冻结歌词时间
     draw_fail = false,
     hud_err = false,
     lib_missing = false,
@@ -164,7 +172,18 @@ end
 -- 先从上次的 n 往后看几个，没有就从扫描指针线性扫一小段。不进 song_hook，不影响它的 HUD 状态。
 local SONG_LABEL_BASE = 9900000
 local SONG_LABEL_MOD = 10000
-local SONG_SCAN_PER_PROBE = 16
+local SONG_SCAN_PER_PROBE = 64
+
+-- 上次的标签 id 存进 vise.storage：脚本热重载后第一次探测就能命中，不用再从 0 -linear 扫
+-- （之前每次从 0 扫 16 个/0.15s，当前歌 id 大时要几秒才出歌词）
+do
+    local ok, v = pcall(vise.storage.get, STORAGE_LABEL_KEY)
+    if ok and type(v) == "number" and v >= SONG_LABEL_BASE and v < SONG_LABEL_BASE + SONG_LABEL_MOD then
+        state.label_id = math.floor(v)
+        state.label_saved = state.label_id
+        state.scan_idx = (state.label_id - SONG_LABEL_BASE + 1) % SONG_LABEL_MOD
+    end
+end
 
 local MOD32 = 4294967296
 local bit_bxor, bit_lshift, bit_rshift = bit32.bxor, bit32.lshift, bit32.rshift
@@ -234,6 +253,10 @@ local function probe_song()
     if found_id ~= nil then
         state.label_id = found_id
         state.scan_idx = (found_id - SONG_LABEL_BASE + 1) % SONG_LABEL_MOD
+        if state.label_saved ~= found_id then
+            state.label_saved = found_id
+            pcall(vise.storage.set, STORAGE_LABEL_KEY, found_id)
+        end
     end
     local dmsg = string.format("id=%s scan=%d t=[%s] a=[%s]", tostring(found_id), state.scan_idx, title, artist)
     dbg(dmsg, dmsg)
@@ -256,12 +279,12 @@ local function probe_song()
 end
 
 -- ---------------------------------------------------------------------------
--- 进度同步：LT/RT 快退快进 + 游戏曲目时间
+-- 进度同步：LT/RT 快退快进（不用 native，删掉了不可靠的 AUDIO::_GET_CURRENT_TRACK_TIME）
 -- ---------------------------------------------------------------------------
 -- Custom Radio 在轮盘/音箱界面打开时响应 LT/RT（plugin.cpp 的 WheelSeek::poll）：
 --   扳机 > 30/255 算按下；轻按 ±1 秒、> 200/255 深按 ±scrub_step_seconds 秒；
 --   同方向按住每 250ms 重复一次；轮盘打开前就按着的扳机要先松开才生效（blocked）。
--- 歌词计时是本脚本自己按帧加的，读不到插件内部进度，所以这里按同样的规则把 state.t 一起步进。
+-- 歌词计时是本脚本自己加的，读不到插件内部进度，所以这里按同样的规则把 state.t 一起步进。
 local SEEK_REPEAT = 0.25
 local SEEK_STEP_SECONDS = 5      -- 与 mod/plugins/gta6-custom-radio/radio.ini 的 scrub_step_seconds 一致
 local SEEK_ON = 30 / 255
@@ -285,7 +308,7 @@ local function seek_update(now, apply)
         wheel = false
     end
     if not (wheel and state.on_custom and apply) then
-        -- 轮盘没开（或不在网易云电台 / 用 native 时间）：插件此时不响应，按着的键记为 blocked
+        -- 轮盘没开（或不在网易云电台 / 暂停）：插件此时不响应，按着的键记为 blocked
         seek.blocked_lt = lt_down
         seek.blocked_rt = rt_down
         seek.dir = 0
@@ -315,34 +338,37 @@ local function seek_update(now, apply)
         .. " " .. tostring(sec) .. "s -> t=" .. string.format("%.1f", state.t))
 end
 
--- AUDIO::_GET_CURRENT_TRACK_TIME(stationHash u32) -> f32 秒。游戏不一定认得网易云电台的
--- 曲目表（多半返回 0），所以只在与当前计时差 <= 3s 时才采用；调用报错就永久关掉这条路。
-local native_time_bad = false
-local function native_track_time()
-    if native_time_bad then
-        return nil
-    end
-    local ok, v = pcall(vise.native.call, "AUDIO::_GET_CURRENT_TRACK_TIME", "u32->f32", CUSTOM_HASH)
-    if not ok then
-        native_time_bad = true
-        log_once("ntime_err", "[netease-lyrics] track time native error: " .. tostring(v))
-        return nil
-    end
-    if type(v) == "number" and v > 0 and v < 36000 then
-        return v
-    end
-    return nil
-end
-
 vise.on_tick(function(dt)
-    local step
-    if type(dt) == "number" and dt > 0 and dt < 0.5 then
-        step = dt
-    else
-        step = 1.0 / 60.0
+    local okc, now = pcall(vise.time.clock)
+    if not okc or type(now) ~= "number" then
+        now = 0.0
+    end
+    -- 真实经过时间：vise.time.clock() 是单调时钟秒。不用 on_tick 的 dt——VISE 的 tick
+    -- 低于 60Hz 时 dt 会被上限截断，按 dt 累加会让歌词进度明显慢于真实播放（实测约 1/4 速度）。
+    local real_dt = now - (state.last_clock or now)
+    state.last_clock = now
+    if real_dt < 0 then
+        real_dt = 0.0
+    elseif real_dt > 0.5 then
+        real_dt = 0.5
     end
 
     state.on_custom = station_hash() == CUSTOM_HASH
+
+    -- 游戏暂停检测：暂停菜单/加载时 MISC::GET_GAME_TIMER 不再前进（和 Custom Radio 插件的
+    -- g_game_paused 判断一致）；暂停期间 Custom 音频停住，歌词时间一起冻结。
+    local gt = ncall("MISC::GET_GAME_TIMER", "->i32")
+    if type(gt) == "number" then
+        if state.gt == nil or gt ~= state.gt then
+            state.gt = gt
+            state.gt_at = now
+        end
+        local paused = state.gt_at ~= nil and (now - state.gt_at) > PAUSE_STALL
+        if paused ~= state.paused then
+            state.paused = paused
+            pcall(vise.log, "[netease-lyrics] game " .. (paused and "paused (lyrics frozen)" or "resumed"))
+        end
+    end
 
     -- Y 键开关歌词：只在网易云电台生效
     if state.on_custom and vise.input.pad_just_pressed("Y") then
@@ -353,12 +379,14 @@ vise.on_tick(function(dt)
 
     -- 只在网易云电台时探测当前歌曲；切走时保留上次的歌与计时（Custom 的引擎自己继续放）
     if state.on_custom then
-        state.probe = state.probe + step
-        if state.probe >= PROBE_INTERVAL then
-            state.probe = 0.0
-            local ok, err = pcall(probe_song)
-            if not ok then
-                log_once("probe", "[netease-lyrics] probe error: " .. tostring(err))
+        if not state.paused then
+            state.probe = state.probe + real_dt
+            if state.probe >= PROBE_INTERVAL then
+                state.probe = 0.0
+                local ok, err = pcall(probe_song)
+                if not ok then
+                    log_once("probe", "[netease-lyrics] probe error: " .. tostring(err))
+                end
             end
         end
     else
@@ -366,22 +394,11 @@ vise.on_tick(function(dt)
     end
 
     if state.key ~= nil then
-        local used_native = false
-        if state.on_custom then
-            local nt = native_track_time()
-            if nt ~= nil and math.abs(nt - state.t) <= 3.0 then
-                state.t = nt
-                used_native = true
-                log_once("ntime_ok", "[netease-lyrics] track time from AUDIO::_GET_CURRENT_TRACK_TIME")
-            end
-        end
-        local okc, now = pcall(vise.time.clock)
-        if not okc or type(now) ~= "number" then
-            now = 0.0
-        end
-        seek_update(now, not used_native)
-        if not used_native then
-            state.t = state.t + step
+        if state.paused then
+            seek_update(now, false)
+        else
+            state.t = state.t + real_dt
+            seek_update(now, true)
         end
     end
 end)
