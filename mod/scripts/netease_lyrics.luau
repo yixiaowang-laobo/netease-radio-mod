@@ -7,10 +7,16 @@
 --   歌词文字由 tools/lyrics_pregen.py 用 PIL 预渲染成透明长条 PNG（scripts/lyrics/*.png），
 --   本脚本用 draw_image + 染色 + push_clip_rect 裁剪出来（VISE 0.5.2 的 ImGui 字体没有中文字形，
 --   所以中文只能走贴图）。
--- 歌曲识别：每 0.15s 用 native 读一次当前电台车辆上 Custom Radio 写入的歌曲名/歌手
---   （AUDIO::_FIND_ENTITY_RADIO_SONG_TEXT / _ARTIST_TEXT 给文字标签 hash，
---    再用 VISE::_GET_TEXT_LABEL 把标签读成字符串），按「歌手 - 歌名」查 scripts/lib/netease_lyrics_library.luau；
+-- 歌曲识别：每 0.15s 用 VISE::_GET_TEXT_LABEL 读 Custom Radio 写进游戏文字表的歌名/歌手标签
+--   （joaat("9900000+n" + "S"/"A")，n 每换一首 +1；见下方 probe_song 注释），
+--   按「歌手 - 歌名」查 scripts/lib/netease_lyrics_library.luau；
 --   歌名一变就重置计时，按帧累加时间画进度（不依赖任何后台进程）。
+--   进度同步：轮盘打开时手柄 LT/RT 快退/快进由 Custom Radio 插件处理（轻按 ±1s、深按 ±5s、
+--   按住每 250ms 一次），本脚本读同一组扳机输入把 state.t 按相同规则步进；另外每帧尝试读
+--   AUDIO::_GET_CURRENT_TRACK_TIME(网易云电台 hash)，若游戏返回与当前计时对得上的秒数就直接采用
+--   （可自动跟随任意来源的 seek）。
+--   ⚠ 不要定时调用 AUDIO::_FIND_ENTITY_RADIO_SONG_TEXT：会被 Custom Radio 当成「音箱界面
+--   正在查询」，让它左下角控制面板/进度条一直收不起来。
 -- 数据：scripts/lib/netease_lyrics_library.luau 由 tools/lyrics_pregen.py 预生成（全部歌曲的时间轴 +
 --   每行宽度 + 分页 + 查表索引），换歌/换歌单后重新运行预生成（05-预生成歌词.bat / 同步歌单时自动跑）。
 -- 开关：当前电台是「网易云电台」（hash 0xF60CF1EA）时按手柄 Y 打开/关闭，仅限网易云电台；
@@ -67,6 +73,8 @@ local state = {
     entry_idx = 0,
     t = 0.0,            -- 当前歌曲已播放秒数（歌名一变就清零，按帧累加）
     probe = PROBE_INTERVAL,
+    label_id = nil,     -- 当前歌曲文字标签 id（9900000+n）
+    scan_idx = 0,       -- 找标签时的线性扫描指针（0..9999）
     draw_fail = false,
     hud_err = false,
     lib_missing = false,
@@ -100,37 +108,35 @@ end
 
 local label_buf = buffer.create(LABEL_BUF_SIZE)
 
--- 文字标签 hash → 字符串（VISE 用游戏自己的文字表查找；Custom Radio 的文本钩子会把
--- 歌曲/歌手的标签换成它写进去的歌名/歌手；标签不存在/加载不了时返回 ""）
+-- 诊断日志：只在探测结果变化时记一条（最多 20 条）
+local dbg_last = ""
+local dbg_count = 0
+local function dbg(key, msg)
+    if key == dbg_last then
+        return
+    end
+    dbg_last = key
+    dbg_count = dbg_count + 1
+    if dbg_count <= 20 then
+        pcall(vise.log, "[netease-lyrics] probe: " .. msg)
+    end
+end
+
+-- 文字标签 hash → (字符串, 长度)：VISE 用游戏自己的文字表查找；Custom Radio 的文本钩子会把
+-- 歌曲/歌手的标签换成它写进去的歌名/歌手；标签不存在/加载不了时返回 ("", n)
 local function read_label(label)
     if type(label) ~= "number" or label == 0 then
-        return ""
+        return "", -1
     end
     local n = ncall("VISE::_GET_TEXT_LABEL", "u32,buf,i32->i32", label, label_buf, LABEL_BUF_SIZE)
     if type(n) ~= "number" or n <= 0 then
-        return ""
+        return "", n
     end
     local ok, s = pcall(buffer.readstring, label_buf, 0, n)
     if ok and type(s) == "string" then
-        return s
+        return s, n
     end
-    return ""
-end
-
-local function current_vehicle()
-    local ped = ncall("PLAYER::PLAYER_PED_ID", "->h")
-    if type(ped) ~= "string" then
-        return nil
-    end
-    local veh = ncall("PED::GET_VEHICLE_PED_IS_USING", "h,b->h", ped, false)
-    if type(veh) ~= "string" then
-        return nil
-    end
-    local ok, valid = pcall(vise.native.handle_valid, veh)
-    if ok and valid then
-        return veh
-    end
-    return nil
+    return "", n
 end
 
 local function lookup(key)
@@ -148,6 +154,45 @@ local function lookup(key)
     return ent, idx
 end
 
+-- ---------------------------------------------------------------------------
+-- 当前歌曲识别：**不要**每帧/定时调用 AUDIO::_FIND_ENTITY_RADIO_SONG_TEXT——Custom Radio
+-- 把「非车辆实体（步行音箱屏）来问歌曲文字」当成音箱界面正在打开的证据（400ms 超时），
+-- 我们一调它那些控制面板/进度条就永远收不起来。
+-- 改成直接读 Custom Radio 写进游戏文字表的歌名/歌手标签：每换一首歌它把标签设成
+-- joaat("9900000+n" + "S") / joaat("9900000+n" + "A")（n 从 0 起每首 +1，模 10000；
+-- 见插件 text_hook.cpp 的 text_hook_set_song）。用 VISE::_GET_TEXT_LABEL 按 id 探：
+-- 先从上次的 n 往后看几个，没有就从扫描指针线性扫一小段。不进 song_hook，不影响它的 HUD 状态。
+local SONG_LABEL_BASE = 9900000
+local SONG_LABEL_MOD = 10000
+local SONG_SCAN_PER_PROBE = 16
+
+local MOD32 = 4294967296
+local bit_bxor, bit_lshift, bit_rshift = bit32.bxor, bit32.lshift, bit32.rshift
+
+-- 与游戏 / Custom Radio 相同的 joaat（ASCII 大小写不敏感；这里只用于「数字+S/A」短串）。
+-- 用 bit32（VISE 已开放的标准库，uint32 语义）避免 Luau 位运算的符号歧义。
+local function joaat(s)
+    local h = 0
+    for i = 1, #s do
+        local c = string.byte(s, i)
+        if c >= 65 and c <= 90 then
+            c = c + 32
+        end
+        h = (h + c) % MOD32
+        h = (h + bit_lshift(h, 10)) % MOD32
+        h = bit_bxor(h, bit_rshift(h, 6))
+    end
+    h = (h + bit_lshift(h, 3)) % MOD32
+    h = bit_bxor(h, bit_rshift(h, 11))
+    h = (h + bit_lshift(h, 15)) % MOD32
+    return h
+end
+
+local function song_label(id, which)
+    local s = read_label(joaat(tostring(id) .. which))
+    return s
+end
+
 local function probe_song()
     if lib == nil then
         if not state.lib_missing then
@@ -156,15 +201,45 @@ local function probe_song()
         end
         return
     end
-    local veh = current_vehicle()
-    if veh == nil then
-        return
+    local title, artist, found_id = "", "", nil
+    -- 1) 从上次找到的 id 往后看几个（每换一首歌 n+1）
+    if state.label_id ~= nil then
+        for step = 0, 6 do
+            local id = SONG_LABEL_BASE + ((state.label_id - SONG_LABEL_BASE + step) % SONG_LABEL_MOD)
+            local t = song_label(id, "S")
+            if t ~= "" then
+                title, found_id = t, id
+                artist = song_label(id, "A")
+                break
+            end
+        end
+        if found_id == nil then
+            state.label_id = nil
+        end
     end
-    local title = read_label(ncall("AUDIO::_FIND_ENTITY_RADIO_SONG_TEXT", "h->u32", veh))
+    -- 2) 还不知道 / 上次的已经失效：从扫描指针线性扫一小段
+    if found_id == nil then
+        for _ = 1, SONG_SCAN_PER_PROBE do
+            local idx = state.scan_idx
+            state.scan_idx = (idx + 1) % SONG_LABEL_MOD
+            local id = SONG_LABEL_BASE + idx
+            local t = song_label(id, "S")
+            if t ~= "" then
+                title, found_id = t, id
+                artist = song_label(id, "A")
+                break
+            end
+        end
+    end
+    if found_id ~= nil then
+        state.label_id = found_id
+        state.scan_idx = (found_id - SONG_LABEL_BASE + 1) % SONG_LABEL_MOD
+    end
+    local dmsg = string.format("id=%s scan=%d t=[%s] a=[%s]", tostring(found_id), state.scan_idx, title, artist)
+    dbg(dmsg, dmsg)
     if title == "" then
         return
     end
-    local artist = read_label(ncall("AUDIO::_FIND_ENTITY_RADIO_ARTIST_TEXT", "h->u32", veh))
     local key = (artist ~= "" and (artist .. " - " .. title)) or title
     if key == state.key then
         return
@@ -178,6 +253,85 @@ local function probe_song()
     else
         pcall(vise.log, "[netease-lyrics] song: " .. key .. " -> not in library")
     end
+end
+
+-- ---------------------------------------------------------------------------
+-- 进度同步：LT/RT 快退快进 + 游戏曲目时间
+-- ---------------------------------------------------------------------------
+-- Custom Radio 在轮盘/音箱界面打开时响应 LT/RT（plugin.cpp 的 WheelSeek::poll）：
+--   扳机 > 30/255 算按下；轻按 ±1 秒、> 200/255 深按 ±scrub_step_seconds 秒；
+--   同方向按住每 250ms 重复一次；轮盘打开前就按着的扳机要先松开才生效（blocked）。
+-- 歌词计时是本脚本自己按帧加的，读不到插件内部进度，所以这里按同样的规则把 state.t 一起步进。
+local SEEK_REPEAT = 0.25
+local SEEK_STEP_SECONDS = 5      -- 与 mod/plugins/gta6-custom-radio/radio.ini 的 scrub_step_seconds 一致
+local SEEK_ON = 30 / 255
+local SEEK_FULL = 200 / 255
+
+local seek = { blocked_lt = false, blocked_rt = false, dir = 0, repeat_at = 0.0 }
+
+local function seek_update(now, apply)
+    local ok_l, lt = pcall(vise.input.pad_axis, "LT")
+    local ok_r, rt = pcall(vise.input.pad_axis, "RT")
+    if not ok_l or type(lt) ~= "number" then
+        lt = 0.0
+    end
+    if not ok_r or type(rt) ~= "number" then
+        rt = 0.0
+    end
+    local lt_down = lt > SEEK_ON
+    local rt_down = rt > SEEK_ON
+    local ok_w, wheel = pcall(vise.input.pad_is_down, "DPAD_LEFT")
+    if not ok_w then
+        wheel = false
+    end
+    if not (wheel and state.on_custom and apply) then
+        -- 轮盘没开（或不在网易云电台 / 用 native 时间）：插件此时不响应，按着的键记为 blocked
+        seek.blocked_lt = lt_down
+        seek.blocked_rt = rt_down
+        seek.dir = 0
+        return
+    end
+    seek.blocked_lt = seek.blocked_lt and lt_down
+    seek.blocked_rt = seek.blocked_rt and rt_down
+    local p_lt = lt_down and not seek.blocked_lt
+    local p_rt = rt_down and not seek.blocked_rt
+    local dir = (p_rt and 1 or 0) - (p_lt and 1 or 0)
+    if dir == 0 then
+        seek.dir = 0
+        return
+    end
+    if dir == seek.dir and now < seek.repeat_at then
+        return
+    end
+    seek.dir = dir
+    seek.repeat_at = now + SEEK_REPEAT
+    local full = (p_rt and dir > 0 and rt > SEEK_FULL) or (p_lt and dir < 0 and lt > SEEK_FULL)
+    local sec = full and SEEK_STEP_SECONDS or 1
+    state.t = state.t + dir * sec
+    if state.t < 0 then
+        state.t = 0.0
+    end
+    log_once("seek" .. tostring(dir), "[netease-lyrics] seek " .. (dir > 0 and "forward" or "back")
+        .. " " .. tostring(sec) .. "s -> t=" .. string.format("%.1f", state.t))
+end
+
+-- AUDIO::_GET_CURRENT_TRACK_TIME(stationHash u32) -> f32 秒。游戏不一定认得网易云电台的
+-- 曲目表（多半返回 0），所以只在与当前计时差 <= 3s 时才采用；调用报错就永久关掉这条路。
+local native_time_bad = false
+local function native_track_time()
+    if native_time_bad then
+        return nil
+    end
+    local ok, v = pcall(vise.native.call, "AUDIO::_GET_CURRENT_TRACK_TIME", "u32->f32", CUSTOM_HASH)
+    if not ok then
+        native_time_bad = true
+        log_once("ntime_err", "[netease-lyrics] track time native error: " .. tostring(v))
+        return nil
+    end
+    if type(v) == "number" and v > 0 and v < 36000 then
+        return v
+    end
+    return nil
 end
 
 vise.on_tick(function(dt)
@@ -212,7 +366,23 @@ vise.on_tick(function(dt)
     end
 
     if state.key ~= nil then
-        state.t = state.t + step
+        local used_native = false
+        if state.on_custom then
+            local nt = native_track_time()
+            if nt ~= nil and math.abs(nt - state.t) <= 3.0 then
+                state.t = nt
+                used_native = true
+                log_once("ntime_ok", "[netease-lyrics] track time from AUDIO::_GET_CURRENT_TRACK_TIME")
+            end
+        end
+        local okc, now = pcall(vise.time.clock)
+        if not okc or type(now) ~= "number" then
+            now = 0.0
+        end
+        seek_update(now, not used_native)
+        if not used_native then
+            state.t = state.t + step
+        end
     end
 end)
 
@@ -360,9 +530,13 @@ local function draw_lyrics()
     local strip_w = tonumber(lib.strip_w) or 1560
     local strip_h = tonumber(lib.strip_h) or 3536
     local line_h = tonumber(lib.line_h) or 68
+    local text_right = tonumber(lib.text_right) or 1548
     local right = sw - sw * RIGHT_FRAC
     local bottom = sh * BOTTOM_FRAC
 
+    -- 文字在长条 PNG 里是右对齐到 text_right（1548），离长条右边缘还有 strip_w - text_right 的空白；
+    -- 所以屏幕上文字的右边缘 = 长条左缘 x0 + text_right * 缩放，而不是长条右缘 right。
+    -- 染色裁剪和背景底都必须以文字真实边缘为准，否则左边会空出 strip_w - text_right 那一截。
     -- ---- 情况 A：有当前句，可带下一句 ----
     if cur ~= nil and not nol then
         local ds = STRIP_SCALE * s
@@ -371,6 +545,7 @@ local function draw_lyrics()
         local stripH = strip_h * ds
         local x0 = right - stripW
         local curW = (tonumber(cur[3]) or 0) * ds
+        local cur_edge = x0 + text_right * ds
 
         local has_nxt = nxt ~= nil
         local ds2 = STRIP_SCALE * NEXT_SCALE * s
@@ -379,8 +554,10 @@ local function draw_lyrics()
         local stripH2 = strip_h * ds2
         local x02 = right - stripW2
         local nxtW = 0
+        local nxt_edge = 0
         if has_nxt then
             nxtW = (tonumber(nxt[3]) or 0) * ds2
+            nxt_edge = x02 + text_right * ds2
         end
 
         local gap = 4 * s
@@ -391,12 +568,18 @@ local function draw_lyrics()
             cur_top = next_top - gap - rowH
         end
 
-        -- 半透明深色圆角底
-        local blockW = math.max(curW, nxtW)
+        -- 半透明深色圆角底（包住两行文字的真实范围）
+        local block_left = cur_edge - curW
+        local block_right = cur_edge
+        if has_nxt then
+            block_left = math.min(block_left, nxt_edge - nxtW)
+            block_right = math.max(block_right, nxt_edge)
+        end
+        local blockW = block_right - block_left
         local padL = 26 * s
         local padR = 18 * s
         local padV = 9 * s
-        local back_x = right - blockW - padL
+        local back_x = block_left - padL
         local back_w = blockW + padL + padR
         local back_y = cur_top - padV
         local back_h = (bottom - cur_top) + padV * 2
@@ -430,7 +613,7 @@ local function draw_lyrics()
                 end
             end
             if frac > 0.002 and curW > 0 then
-                clip_push(right - curW, cur_top - 2 * s, curW * frac, rowH + 4 * s)
+                clip_push(cur_edge - curW, cur_top - 2 * s, curW * frac, rowH + 4 * s)
                 draw_img(path, x0, y_draw, stripW, stripH, PINK[1], PINK[2], PINK[3], 1.0)
                 clip_pop()
             end
@@ -461,12 +644,13 @@ local function draw_lyrics()
     local stripH = strip_h * ds
     local x0 = right - stripW
     local w = (tonumber(nxt[3]) or 0) * ds
+    local edge = x0 + text_right * ds
     local top = bottom - rowH
 
     local padL = 26 * s
     local padR = 18 * s
     local padV = 8 * s
-    local back_x = right - w - padL
+    local back_x = edge - w - padL
     draw_rect(back_x, top - padV, w + padL + padR, rowH + padV * 2, 0.02, 0.02, 0.04, 0.38, 12 * s)
 
     local path, row_in = line_page(ent, nxt[2])
