@@ -72,28 +72,33 @@ local show = load_bool(STORAGE_KEY, true)
 
 -- 预生成的歌词库（全部歌曲打成一个模块）；没生成过/生成失败时为 nil
 local lib = nil
+local lib_has_dur = false   -- 库里条目带 dur（歌曲时长）才能判断「离开期间歌会不会播完」
 do
     local ok, mod = pcall(require, "netease_lyrics_library")
     if ok and type(mod) == "table" and type(mod.index) == "table" and type(mod.entries) == "table" then
         lib = mod
+        local e1 = mod.entries[1]
+        lib_has_dur = type(e1) == "table" and tonumber(e1.dur) ~= nil
     end
 end
 
 local state = {
     on_custom = false,
     key = nil,          -- 当前歌曲键（"歌手 - 歌名"，没有歌手就是歌名）
-    entry = nil,        -- 库里对应的条目（lines / pages / nol）
+    entry = nil,        -- 库里对应的条目（lines / pages / nol / dur）
     entry_idx = 0,
-    t = 0.0,            -- 当前歌曲已播放秒数（歌名一变就清零，按真实时间累加）
+    t = 0.0,            -- 当前歌曲已播放秒数（换歌才清零，按真实时间累加）
     probe = PROBE_INTERVAL,
     label_id = nil,     -- 当前歌曲文字标签 id（9900000+n）
     label_saved = nil,  -- 上次写进 vise.storage 的标签 id
+    song_label = nil,   -- 已识别歌曲的标签 id（判断「还是不是同一首歌」）
+    pending_away = 0.0, -- 切回时还没识别到歌：离开秒数先挂着，识别到再套用
     scan_idx = 0,       -- 找标签时的线性扫描指针（0..9999）
     last_clock = nil,   -- 上一帧的 vise.time.clock（真实经过时间）
     gt = nil,           -- 上一帧 MISC::GET_GAME_TIMER（只用来判断暂停）
     gt_at = nil,        -- 游戏时钟最后一次变化时的墙钟时间（vise.time.clock）
     paused = false,     -- 游戏暂停（暂停菜单/加载）：冻结歌词时间
-    away_s = 0.0,       -- 不在网易云电台且游戏未暂停的累计秒数（对齐插件 away_s；>=3s 切回来会重播）
+    away_s = 0.0,       -- 不在网易云电台且游戏未暂停的累计秒数（对齐插件 away_s）
     draw_fail = false,
     hud_err = false,
     lib_missing = false,
@@ -171,6 +176,28 @@ local function lookup(key)
         return nil, 0
     end
     return ent, idx
+end
+
+-- 切回网易云电台时把「离开的秒数」套到歌词进度上（歌词去追歌的进度）。
+--   插件（radio.ini radio_clock=1 + asi 补丁 12/13）：不在听时歌曲继续「走」，切回时按离开时长前移；
+--   离开期间这首歌会播完时插件改为原地继续（不换下一首）。
+--   所以：t += away；若 t + away >= 歌曲时长（entry.dur）说明插件走的是「原地继续」，t 保持不变。
+local function apply_away(away)
+    if type(away) ~= "number" or away <= 0.0 then
+        return
+    end
+    local dur = 0.0
+    if state.entry ~= nil then
+        dur = tonumber(state.entry.dur) or 0.0
+    end
+    if dur > 0.0 and (state.t + away) >= dur then
+        pcall(vise.log, string.format(
+            "[netease-lyrics] away %.1fs: song would have ended -> resume in place (t=%.1f)", away, state.t))
+    else
+        state.t = state.t + away
+        pcall(vise.log, string.format(
+            "[netease-lyrics] away %.1fs: lyrics catch up -> t=%.1f", away, state.t))
+    end
 end
 
 -- ---------------------------------------------------------------------------
@@ -296,14 +323,27 @@ local function probe_song()
     if key == state.key then
         return
     end
+    -- 换歌判定用「标签 id」而不是歌名：切走再切回时插件续播的是同一首歌（同一个 9900000+n），
+    -- 这时不能把 t 归零（切回时已经按离开时长补偿过了）；只有标签 id 变了才是真的换歌。
+    local same_song = (state.song_label ~= nil and found_id == state.song_label)
+    local had_key = (state.key ~= nil)
     state.key = key
-    state.t = 0.0
+    state.song_label = found_id
+    if had_key and not same_song then
+        state.t = 0.0
+        state.pending_away = 0.0
+    end
     state.entry, state.entry_idx = lookup(key)
     if state.entry ~= nil then
         pcall(vise.log, "[netease-lyrics] song: " .. key .. " -> entry " .. tostring(state.entry_idx)
             .. " (" .. tostring(#state.entry.lines) .. " lines)")
     else
         pcall(vise.log, "[netease-lyrics] song: " .. key .. " -> not in library")
+    end
+    -- 切回时还没识别到歌（entry 未知）→ 离开秒数挂在 pending_away 上，识别到再套用
+    if (state.pending_away or 0.0) > 0.0 then
+        apply_away(state.pending_away)
+        state.pending_away = 0.0
     end
 end
 
@@ -337,28 +377,20 @@ vise.on_tick(function(dt)
     -- 电台切换检测：切走再切回网易云电台时「歌词去追歌的进度」（不重播、不跳下一首）。
     -- 插件侧（radio.ini radio_clock=1 + asi 补丁 12/13）：你不在听的时候歌曲继续「走」，
     -- 切回时按离开时长往前 seek；离开期间这首歌会播完的话改为原地继续（不换下一首）。
-    -- 脚本侧：离开时冻结并累计 away 秒（游戏运行、未暂停才算），切回时 t += away；
-    -- 若 t + away >= 歌曲时长（entry.dur）说明插件走的是「原地继续」，t 保持不变。
+    -- 脚本侧：离开时冻结并累计 away 秒（游戏运行、未暂停才算），切回时 apply_away(away)；
+    -- 还没识别到歌（entry 为 nil）时先挂在 pending_away 上，等识别到同一首歌再套用（见 probe_song）。
     local on_custom_now = station_hash() == CUSTOM_HASH
     if on_custom_now and not state.on_custom then
         local away = state.away_s or 0.0
-        local dur = 0.0
-        if state.entry ~= nil then
-            dur = tonumber(state.entry.dur) or 0.0
-        end
-        if dur <= 0.0 then
+        if lib ~= nil and not lib_has_dur then
             log_once("nodur", "[netease-lyrics] 歌词库没有歌曲时长 dur：重新跑一次 05-预生成歌词.bat（切回时按「不换歌」处理）")
         end
-        local new_t = state.t + away
-        if dur > 0.0 and new_t >= dur then
-            -- 离开期间这首歌会播完：插件（补丁 13）原地继续，歌词也原地继续
+        if state.entry ~= nil then
+            apply_away(away)
+        elseif away > 0.0 then
+            state.pending_away = (state.pending_away or 0.0) + away
             pcall(vise.log, string.format(
-                "[netease-lyrics] back on Custom after %.1fs away: song would have ended -> resume in place (t=%.1f)",
-                away, state.t))
-        else
-            state.t = new_t
-            pcall(vise.log, string.format(
-                "[netease-lyrics] back on Custom after %.1fs away: lyrics catch up -> t=%.1f", away, state.t))
+                "[netease-lyrics] back on Custom after %.1fs away: song not identified yet, catch-up pending", away))
         end
         state.away_s = 0.0
     end
@@ -411,10 +443,9 @@ vise.on_tick(function(dt)
 
     -- 不在网易云电台（切到别的电台 / 关收音机）时冻结计时，离开的秒数累计进 state.away_s；
     -- 切回时一次性加到 t 上（见上面 on_custom false→true 的处理），所以这里不能加。
-    if state.key ~= nil then
-        if not state.paused and state.on_custom then
-            state.t = state.t + dt_real
-        end
+    -- 还没识别到歌（key 为 nil）时也照常累加：切回补偿挂在 t 上，等识别到同一首歌时直接沿用。
+    if not state.paused and state.on_custom then
+        state.t = state.t + dt_real
     end
 end)
 
