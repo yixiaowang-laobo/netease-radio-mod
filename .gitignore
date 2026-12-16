@@ -5,6 +5,7 @@ tools/sync_state.json
 tools/sync_radio.log
 tools/radio_state.json
 tools/launcher_path.txt
+tools/lyrics_cache.json
 
 # ---- 运行产物 / 缓存 ----
 tools/__pycache__/
