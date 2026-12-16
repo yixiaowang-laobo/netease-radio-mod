@@ -35,7 +35,7 @@ local STORAGE_KEY = "lyrics_on"
 local STORAGE_LABEL_KEY = "lyrics_label_id"   -- 上次识别到的歌曲文字标签 id（热重载后直接命中）
 local PROBE_INTERVAL = 0.15     -- 歌曲名探测间隔（秒）
 local PAUSE_STALL = 0.5         -- MISC::GET_GAME_TIMER 在墙钟上停走超过这么久 = 游戏暂停（暂停菜单/加载）
-local RESTART_AWAY = 3.2        -- 离开网易云电台这么久（秒，游戏运行且未暂停）再切回来：插件会从头重播，歌词归零
+local RESTART_AWAY = 0.3        -- 离开网易云电台这么久（秒，游戏运行且未暂停）再切回来：插件会从头重播，歌词归零（插件门槛已降到 0.25s）
 local LABEL_BUF_SIZE = 256      -- VISE::_GET_TEXT_LABEL 输出缓冲（最大 255 字节）
 
 -- GTA6 主题色：霓虹粉 → 橙（VI 的粉橙渐变 + 白字）
