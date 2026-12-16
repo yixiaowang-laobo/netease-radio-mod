@@ -11,15 +11,12 @@
 --   （joaat("9900000+n" + "S"/"A")，n 每换一首 +1；见下方 probe_song 注释），
 --   按「歌手 - 歌名」查 scripts/lib/netease_lyrics_library.luau；
 --   歌名一变就重置计时，用 vise.time.clock()（墙钟/单调时钟，1:1 真实时间）画进度（不依赖任何后台进程）。
---   进度同步：快进/快退已整体禁用（asi 补丁 seek_by 入口 ret + radio.ini key_scrub_fwd/back 留空），
---   歌曲不会再被拖动，本脚本也不再读 LT/RT；
---   切走再切回网易云电台：不重播、也不跳下一首，歌词去追歌的进度。
---     插件侧（radio.ini radio_clock=1 + asi 补丁 12/13）：你不在听的时候歌曲继续「走」，切回时按
---     离开时长往前 seek 到它该到的位置；离开期间这首歌会播完的话改为原地继续（不换下一首）。
---     脚本侧：离开时冻结并累计 away 秒（游戏运行、未暂停才算），切回时 t += away；
---     若 t + away >= 歌曲时长（entry.dur）说明插件走的是「原地继续」，t 保持不变。
---     这样歌词和插件的 target = played + away_s*rate 完全一致（插件的 away_s 从它停止播放那一刻
---     起算，比电台 hash 变化晚一个 heard 窗口；两边一加一减正好抵消，所以是精确的）。
+--   进度同步：快进/快退已整体禁用（asi 补丁 seek_by 入口 ret），歌曲不会再被拖动；
+--   **切到网易云电台（含切走再切回）时歌曲从头播**（asi 补丁 11 把恢复块 target 归零 +
+--   补丁 12 取消「离开 >= 3 秒」门槛）→ 歌词在 on_custom false→true 时把 t 归零，两边一起从 0 开始。
+--   这样每次切回都会把播放过程中累积的偏差清零（切回追进度时歌词和插件续播位置能差 ±1.5s，
+--   根因是播放中累积的漂移，不是切回那一下：① dt 钳制会吞掉卡顿时间、② 每首新歌从识别到标签才归零、
+--   ③ 插件恢复块在自己的 worker 循环里跑、比电台 hash 变化晚，seek/缓冲还要时间）。
 --   游戏暂停（暂停菜单/加载/过场：MISC::GET_GAME_TIMER 在墙钟上停走超过 0.5s）时冻结计时。
 --   ⚠ 计时不要用 MISC::GET_GAME_TIMER：按住十字键左打开电台轮盘时游戏会减速（时间膨胀），
 --   游戏时钟变慢 → 歌词跟着变慢/停住，而歌是正常播的。GET_GAME_TIMER 只用于判断暂停。
@@ -27,18 +24,30 @@
 --   正在查询」，让它左下角控制面板/进度条一直收不起来。
 --   ⚠ 不要用 AUDIO::_GET_CURRENT_TRACK_TIME 校准进度：实测它返回的秒数不跟着 Custom 电台
 --   的歌走（会停在别的值上把歌词锁死）。
+-- 字号：呼出电台轮盘（按住十字键左）时 **RT = 放大歌词、LT = 缩小歌词**（每档 ±0.05，范围 0.60~1.60，
+--   存 vise.storage 的 lyrics_font_scale，跨会话记住）；左侧控制面板对应两行「放大歌词 RT / 缩小歌词 LT」
+--   （radio.ini 的 key_scrub_fwd/back 留空、asi 补丁 9 已撤销 → 面板显示这两行；补丁 8 让 seek_by 直接 ret，
+--   所以 LT/RT 不会再拖动歌曲）。字号只是缩放预渲染的 46px 长条 PNG，放大到 1.4 以上会略微发虚。
+-- 长度：单行歌词最长不超过屏宽的 MAX_LINE_FRAC（超出的行自动缩小到刚好放下），避免长句铺满屏幕。
 -- 数据：scripts/lib/netease_lyrics_library.luau 由 tools/lyrics_pregen.py 预生成（全部歌曲的时间轴 +
---   每行宽度 + 分页 + 歌曲时长 dur + 查表索引），换歌/换歌单后重新运行预生成（05-预生成歌词.bat / 同步歌单时自动跑）。
---   ⚠ 库里没有 dur（旧版本预生成）时，切回只能按「不换歌」处理，歌词可能比歌快一点 → 重新跑一次预生成。
+--   每行宽度 + 分页 + 查表索引），换歌/换歌单后重新运行预生成（05-预生成歌词.bat / 同步歌单时自动跑）。
 -- 开关：当前电台是「网易云电台」（hash 0xF60CF1EA）时按手柄 Y 打开/关闭，仅限网易云电台；
 --       状态存 vise.storage 的 lyrics_on（默认开，跨会话记住）。
 
 local CUSTOM_HASH = 0xF60CF1EA
 local STORAGE_KEY = "lyrics_on"
+local STORAGE_FONT_KEY = "lyrics_font_scale"  -- 用户字号（LT/RT 调，跨会话记住）
 local STORAGE_LABEL_KEY = "lyrics_label_id"   -- 上次识别到的歌曲文字标签 id（热重载后直接命中）
 local PROBE_INTERVAL = 0.15     -- 歌曲名探测间隔（秒）
 local PAUSE_STALL = 0.5         -- MISC::GET_GAME_TIMER 在墙钟上停走超过这么久 = 游戏暂停（暂停菜单/加载）
 local LABEL_BUF_SIZE = 256      -- VISE::_GET_TEXT_LABEL 输出缓冲（最大 255 字节）
+local MAX_DT = 5.0              -- 单帧最多按这么多秒累加（防挂起后一次跳太远；卡顿不再吞时间）
+
+-- 字号（LT/RT）
+local FONT_MIN = 0.60
+local FONT_MAX = 1.60
+local FONT_STEP = 0.05
+local FONT_REPEAT = 0.22        -- 按住 LT/RT 时每 0.22s 再调一档
 
 -- GTA6 主题色：霓虹粉 → 橙（VI 的粉橙渐变 + 白字）
 local PINK = { 0.98, 0.26, 0.56 }
@@ -51,6 +60,7 @@ local UPCOMING_SCALE = 0.80    -- 间奏/未到第一句时预告的下一句比
 local PLACEHOLDER_SCALE = 0.78 -- 「暂无歌词」占位比例
 local RIGHT_FRAC = 0.035       -- 右边缘留白（屏宽比例）
 local BOTTOM_FRAC = 0.962      -- 文字块底边（屏高比例）
+local MAX_LINE_FRAC = 0.46     -- 单行歌词最大宽度（屏宽比例）：超出的行自动缩小到刚好放下
 local DIM_ALPHA = 0.34         -- 未唱部分的白色透明度
 local NEXT_ALPHA = 0.52
 local UPCOMING_ALPHA = 0.46
@@ -68,37 +78,54 @@ local function save_bool(key, v)
     pcall(vise.storage.set, key, v)
 end
 
+local function load_num(key, fallback)
+    local ok, v = pcall(vise.storage.get, key)
+    if ok and type(v) == "number" then
+        return v
+    end
+    return fallback
+end
+
+local function clamp(x, lo, hi)
+    if x < lo then
+        return lo
+    end
+    if x > hi then
+        return hi
+    end
+    return x
+end
+
 local show = load_bool(STORAGE_KEY, true)
+local font_scale = clamp(load_num(STORAGE_FONT_KEY, 1.0), FONT_MIN, FONT_MAX)
 
 -- 预生成的歌词库（全部歌曲打成一个模块）；没生成过/生成失败时为 nil
 local lib = nil
-local lib_has_dur = false   -- 库里条目带 dur（歌曲时长）才能判断「离开期间歌会不会播完」
 do
     local ok, mod = pcall(require, "netease_lyrics_library")
     if ok and type(mod) == "table" and type(mod.index) == "table" and type(mod.entries) == "table" then
         lib = mod
-        local e1 = mod.entries[1]
-        lib_has_dur = type(e1) == "table" and tonumber(e1.dur) ~= nil
     end
 end
 
 local state = {
     on_custom = false,
     key = nil,          -- 当前歌曲键（"歌手 - 歌名"，没有歌手就是歌名）
-    entry = nil,        -- 库里对应的条目（lines / pages / nol / dur）
+    entry = nil,        -- 库里对应的条目（lines / pages / nol）
     entry_idx = 0,
-    t = 0.0,            -- 当前歌曲已播放秒数（换歌才清零，按真实时间累加）
+    t = 0.0,            -- 当前歌曲已播放秒数（换歌 / 切回网易云电台时清零，按真实时间累加）
     probe = PROBE_INTERVAL,
     label_id = nil,     -- 当前歌曲文字标签 id（9900000+n）
     label_saved = nil,  -- 上次写进 vise.storage 的标签 id
     song_label = nil,   -- 已识别歌曲的标签 id（判断「还是不是同一首歌」）
-    pending_away = 0.0, -- 切回时还没识别到歌：离开秒数先挂着，识别到再套用
     scan_idx = 0,       -- 找标签时的线性扫描指针（0..9999）
     last_clock = nil,   -- 上一帧的 vise.time.clock（真实经过时间）
     gt = nil,           -- 上一帧 MISC::GET_GAME_TIMER（只用来判断暂停）
     gt_at = nil,        -- 游戏时钟最后一次变化时的墙钟时间（vise.time.clock）
     paused = false,     -- 游戏暂停（暂停菜单/加载）：冻结歌词时间
-    away_s = 0.0,       -- 不在网易云电台且游戏未暂停的累计秒数（对齐插件 away_s）
+    away_s = 0.0,       -- 不在网易云电台且游戏未暂停的累计秒数（只用于日志）
+    font_dir = 0,       -- LT/RT 当前按住方向（-1 缩小 / +1 放大 / 0 无）
+    font_at = 0.0,      -- 上次调字号的时间（按住时按 FONT_REPEAT 重复）
     draw_fail = false,
     hud_err = false,
     lib_missing = false,
@@ -176,28 +203,6 @@ local function lookup(key)
         return nil, 0
     end
     return ent, idx
-end
-
--- 切回网易云电台时把「离开的秒数」套到歌词进度上（歌词去追歌的进度）。
---   插件（radio.ini radio_clock=1 + asi 补丁 12/13）：不在听时歌曲继续「走」，切回时按离开时长前移；
---   离开期间这首歌会播完时插件改为原地继续（不换下一首）。
---   所以：t += away；若 t + away >= 歌曲时长（entry.dur）说明插件走的是「原地继续」，t 保持不变。
-local function apply_away(away)
-    if type(away) ~= "number" or away <= 0.0 then
-        return
-    end
-    local dur = 0.0
-    if state.entry ~= nil then
-        dur = tonumber(state.entry.dur) or 0.0
-    end
-    if dur > 0.0 and (state.t + away) >= dur then
-        pcall(vise.log, string.format(
-            "[netease-lyrics] away %.1fs: song would have ended -> resume in place (t=%.1f)", away, state.t))
-    else
-        state.t = state.t + away
-        pcall(vise.log, string.format(
-            "[netease-lyrics] away %.1fs: lyrics catch up -> t=%.1f", away, state.t))
-    end
 end
 
 -- ---------------------------------------------------------------------------
@@ -323,15 +328,15 @@ local function probe_song()
     if key == state.key then
         return
     end
-    -- 换歌判定用「标签 id」而不是歌名：切走再切回时插件续播的是同一首歌（同一个 9900000+n），
-    -- 这时不能把 t 归零（切回时已经按离开时长补偿过了）；只有标签 id 变了才是真的换歌。
+    -- 换歌判定用「标签 id」而不是歌名：同一个 id = 还是同一首歌（例如脚本热重载后重新识别、
+    -- 或切回网易云电台后插件把同一首歌从头重播），这时不能把 t 归零（切回时 on_tick 已经归零过了）；
+    -- 只有标签 id 变了才是真的换歌。
     local same_song = (state.song_label ~= nil and found_id == state.song_label)
     local had_key = (state.key ~= nil)
     state.key = key
     state.song_label = found_id
     if had_key and not same_song then
         state.t = 0.0
-        state.pending_away = 0.0
     end
     state.entry, state.entry_idx = lookup(key)
     if state.entry ~= nil then
@@ -340,16 +345,11 @@ local function probe_song()
     else
         pcall(vise.log, "[netease-lyrics] song: " .. key .. " -> not in library")
     end
-    -- 切回时还没识别到歌（entry 未知）→ 离开秒数挂在 pending_away 上，识别到再套用
-    if (state.pending_away or 0.0) > 0.0 then
-        apply_away(state.pending_away)
-        state.pending_away = 0.0
-    end
 end
 
 -- ---------------------------------------------------------------------------
--- 快进/快退已禁用（asi 补丁：seek_by 入口 ret；radio.ini key_scrub_fwd/back 留空），
--- 歌曲不会再被 LT/RT 或键盘 O/U 拖动，所以这里不再同步扳机输入。
+-- 快进/快退已禁用（asi 补丁 8：seek_by 入口 ret），歌曲不会被 LT/RT 或键盘 O/U 拖动；
+-- LT/RT 现在归歌词字号用（见 on_tick 的「字号」段），所以这里不再同步扳机输入。
 -- ---------------------------------------------------------------------------
 
 vise.on_tick(function(dt)
@@ -370,28 +370,20 @@ vise.on_tick(function(dt)
     state.last_clock = now
     if dt_real < 0 then
         dt_real = 0.0
-    elseif dt_real > 0.5 then
-        dt_real = 0.5
+    elseif dt_real > MAX_DT then
+        -- ⚠ 旧版钳到 0.5s：任何超过 0.5s 的卡顿（换台/加载/着色器编译）都会让歌词丢时间，
+        --   而音频一直在播 → 歌词越走越慢。改成 MAX_DT(5s)，只在真的挂起很久时才截断。
+        dt_real = MAX_DT
     end
 
-    -- 电台切换检测：切走再切回网易云电台时「歌词去追歌的进度」（不重播、不跳下一首）。
-    -- 插件侧（radio.ini radio_clock=1 + asi 补丁 12/13）：你不在听的时候歌曲继续「走」，
-    -- 切回时按离开时长往前 seek；离开期间这首歌会播完的话改为原地继续（不换下一首）。
-    -- 脚本侧：离开时冻结并累计 away 秒（游戏运行、未暂停才算），切回时 apply_away(away)；
-    -- 还没识别到歌（entry 为 nil）时先挂在 pending_away 上，等识别到同一首歌再套用（见 probe_song）。
+    -- 电台切换检测：切到网易云电台（含切走再切回）时歌曲从头播（asi 补丁 11 恢复块 target 归零
+    -- + 补丁 12 取消「离开 >= 3 秒」门槛）→ 歌词时间一起归零，两边都从 0 开始。
+    -- 不在网易云电台时冻结计时并累计 away 秒（只用于日志）。
     local on_custom_now = station_hash() == CUSTOM_HASH
     if on_custom_now and not state.on_custom then
         local away = state.away_s or 0.0
-        if lib ~= nil and not lib_has_dur then
-            log_once("nodur", "[netease-lyrics] 歌词库没有歌曲时长 dur：重新跑一次 05-预生成歌词.bat（切回时按「不换歌」处理）")
-        end
-        if state.entry ~= nil then
-            apply_away(away)
-        elseif away > 0.0 then
-            state.pending_away = (state.pending_away or 0.0) + away
-            pcall(vise.log, string.format(
-                "[netease-lyrics] back on Custom after %.1fs away: song not identified yet, catch-up pending", away))
-        end
+        state.t = 0.0
+        pcall(vise.log, string.format("[netease-lyrics] back on Custom after %.1fs away: song restarts -> t=0", away))
         state.away_s = 0.0
     end
     if not on_custom_now and not state.paused then
@@ -425,7 +417,37 @@ vise.on_tick(function(dt)
         pcall(vise.log, "[netease-lyrics] toggle -> " .. (show and "on" or "off"))
     end
 
-    -- 只在网易云电台时探测当前歌曲；切走时保留上次的歌与计时（回来时按上面的规则追进度）
+    -- 字号：呼出电台轮盘（按住十字键左）时 RT = 放大、LT = 缩小；每档 ±FONT_STEP，按住每 FONT_REPEAT 秒再调一档。
+    -- 只在网易云电台 + 轮盘打开时生效（和左侧控制面板的「放大歌词 RT / 缩小歌词 LT」两行对应）。
+    do
+        local dir = 0
+        local okw, wheel = pcall(vise.input.pad_is_down, "DPAD_LEFT")
+        if state.on_custom and okw and wheel then
+            local okr, rt = pcall(vise.input.pad_is_down, "RT")
+            local okl, lt = pcall(vise.input.pad_is_down, "LT")
+            if okr and rt then
+                dir = 1
+            elseif okl and lt then
+                dir = -1
+            end
+        end
+        if dir ~= 0 then
+            local fire = (dir ~= state.font_dir) or (now - (state.font_at or 0.0) >= FONT_REPEAT)
+            if fire then
+                state.font_at = now
+                local old = font_scale
+                font_scale = clamp(font_scale + dir * FONT_STEP, FONT_MIN, FONT_MAX)
+                if math.abs(font_scale - old) > 1e-6 then
+                    pcall(vise.storage.set, STORAGE_FONT_KEY, font_scale)
+                    pcall(vise.log, string.format("[netease-lyrics] font scale -> %.2f (%s)",
+                        font_scale, dir > 0 and "RT 放大" or "LT 缩小"))
+                end
+            end
+        end
+        state.font_dir = dir
+    end
+
+    -- 只在网易云电台时探测当前歌曲；切走时保留上次的歌与计时（切回时 on_tick 已把 t 归零）
     if state.on_custom then
         if not state.paused then
             state.probe = state.probe + dt_real
@@ -441,9 +463,7 @@ vise.on_tick(function(dt)
         state.probe = PROBE_INTERVAL
     end
 
-    -- 不在网易云电台（切到别的电台 / 关收音机）时冻结计时，离开的秒数累计进 state.away_s；
-    -- 切回时一次性加到 t 上（见上面 on_custom false→true 的处理），所以这里不能加。
-    -- 还没识别到歌（key 为 nil）时也照常累加：切回补偿挂在 t 上，等识别到同一首歌时直接沿用。
+    -- 只在网易云电台且游戏未暂停时累加歌曲时间（切走时冻结，切回时 on_tick 归零）。
     if not state.paused and state.on_custom then
         state.t = state.t + dt_real
     end
@@ -600,9 +620,22 @@ local function draw_lyrics()
     -- 文字在长条 PNG 里是右对齐到 text_right（1548），离长条右边缘还有 strip_w - text_right 的空白；
     -- 所以屏幕上文字的右边缘 = 长条左缘 x0 + text_right * 缩放，而不是长条右缘 right。
     -- 染色裁剪和背景底都必须以文字真实边缘为准，否则左边会空出 strip_w - text_right 那一截。
+    -- 字号 = font_scale（LT/RT 调，存 storage）；单行最长不超过屏宽的 MAX_LINE_FRAC：
+    -- 某一行的 宽度像素 × 缩放 超过上限时，只把这一行缩小到刚好放下（不裁字、不换行）。
+    local max_line_w = sw * MAX_LINE_FRAC
+    local function fit(w_px, base)
+        w_px = tonumber(w_px) or 0
+        if w_px > 0 then
+            local lim = max_line_w / w_px
+            if lim < base then
+                return lim
+            end
+        end
+        return base
+    end
     -- ---- 情况 A：有当前句，可带下一句 ----
     if cur ~= nil and not nol then
-        local ds = STRIP_SCALE * s
+        local ds = fit(cur[3], STRIP_SCALE * s * font_scale)
         local rowH = line_h * ds
         local stripW = strip_w * ds
         local stripH = strip_h * ds
@@ -611,7 +644,7 @@ local function draw_lyrics()
         local cur_edge = x0 + text_right * ds
 
         local has_nxt = nxt ~= nil
-        local ds2 = STRIP_SCALE * NEXT_SCALE * s
+        local ds2 = fit(has_nxt and nxt[3] or 0, STRIP_SCALE * NEXT_SCALE * s * font_scale)
         local rowH2 = line_h * ds2
         local stripW2 = strip_w * ds2
         local stripH2 = strip_h * ds2
@@ -701,7 +734,7 @@ local function draw_lyrics()
     end
     local scale = nol and PLACEHOLDER_SCALE or UPCOMING_SCALE
     local alpha = nol and PLACEHOLDER_ALPHA or UPCOMING_ALPHA
-    local ds = STRIP_SCALE * scale * s
+    local ds = fit(nxt[3], STRIP_SCALE * scale * s * font_scale)
     local rowH = line_h * ds
     local stripW = strip_w * ds
     local stripH = strip_h * ds

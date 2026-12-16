@@ -21,12 +21,12 @@ r"""GTA6 Custom Radio 插件补丁工具：菜单汉化 + 稳定性补丁（原�
   5. pause_row::install 入口 ret（撤暂停菜单「网络电台设置」入口，修设置串页）
   6. shuffle 键响应禁用（je→jmp）：控制面板「显示歌词 Y」行借用 shuffle 绑定（radio.ini pad_shuffle=Y）
   7. 电台时钟续播禁用（jbe→jmp）：首次打开 / 从别的电台切回网易云电台时歌曲从头播（歌词从 0 对上）
-  8. 快进快退禁用（seek_by 入口 ret）：LT/RT 与键盘 O/U 不再快进快退
-  9. 控制面板隐藏「快进 / 快退」两行（4 条 lea 指向空串 + radio.ini key_scrub_fwd= / key_scrub_back= 留空）
+  8. 快进快退禁用（seek_by 入口 ret）：LT/RT 与键盘 O/U 不再快进快退（LT/RT 改归歌词字号）
+  9. （已撤销）控制面板隐藏「快进 / 快退」两行 —— 现在复用成「放大歌词 RT / 缩小歌词 LT」两行
  10. 歌曲进度条两端的 LT/RT 提示隐藏（fm::hud::triggers 两个实例化入口 ret）
- 11. （已撤销）恢复块 target 归零 —— 切回网易云电台不再从头重播，保持插件原生的「按离开时长前移」
- 12. 取消恢复块「离开 >= 3 秒」门槛（jb → NOP）：只要离开过就按离开时长前移，歌词「加 away 秒」精确
- 13. 切回时绝不换下一首（target >= length → target = played）：离开期间歌会播完时原地继续
+ 11. 切到网易云电台（含切走再切回）时歌曲从头播：恢复块 target 归零（需 radio.ini radio_clock=1）
+ 12. 取消恢复块「离开 >= 3 秒」门槛（jb → NOP）：只要离开过就一定走恢复块 → 从头播
+ 13. （已撤销）切回不换下一首 —— target 归零后永远走不到「换下一首」分支
 """
 import argparse
 import hashlib
@@ -79,8 +79,11 @@ MAPPING = {
     "Next source": "换音源",
     "Previous source": "上一音源",
     "Toggle Custom": "开关电台",
-    "Seek forward": "快进",
-    "Seek back": "快退",
+    # 这两个串只被 controls_list() 引用（已反汇编确认），控制面板上就显示成歌词字号两行：
+    # 「放大歌词 RT」「缩小歌词 LT」——LT/RT 已不再快进快退（补丁 8 seek_by 入口 ret），
+    # 改由 mod/scripts/netease_lyrics.luau 在轮盘打开时读扳机调歌词字号。
+    "Seek forward": "放大歌词",
+    "Seek back": "缩小歌词",
     "Wheel volume up": "轮盘音量+",
     "Wheel volume down": "轮盘音量-",
     "Next source (wheel)": "换音源(轮盘)",
@@ -652,25 +655,12 @@ def apply_all(data):
     if bytes(new[SEEK_OFF:SEEK_OFF + 7]) == b"\x4c\x63\x81\xc8\x02\x00\x00":
         new[SEEK_OFF] = 0xC3
         seek_disabled = True
-    # 控制面板隐藏「快进 / 快退」两行：controls_list() 里这两行的按钮名是写死的 "RT"/"R2"、"LT"/"L2"
-    # （bind() 只有在 key>0 或按钮名非空时才加行）。把这 4 条 lea 的目标改成空串（"RT" 的结尾 NUL，
-    # VA 0x180170c02），再配合 radio.ini 的 key_scrub_fwd= / key_scrub_back= 留空 → 两行不再出现。
-    EMPTY_VA = 0x180170C02
-    ROW_LEAS = [   # (文件偏移, 期望的 7 字节)
-        (0x5E3D5, b"\x48\x8d\x0d\x24\x1c\x11\x00"),   # VA 0x18005efd5  lea rcx,[rip+...] -> "RT"
-        (0x5E3DC, b"\x48\x8d\x1d\x21\x1c\x11\x00"),   # VA 0x18005efdc  lea rbx,[rip+...] -> "R2"
-        (0x5E447, b"\x48\x8d\x0d\xba\x1b\x11\x00"),   # VA 0x18005f047  lea rcx,[rip+...] -> "LT"
-        (0x5E44E, b"\x48\x8d\x1d\xb7\x1b\x11\x00"),   # VA 0x18005f04e  lea rbx,[rip+...] -> "L2"
-    ]
-    rows_hidden = 0
-    for off, expect in ROW_LEAS:
-        if bytes(new[off:off + 7]) != expect:
-            continue
-        va = 0x180000000 + off + 0xC00
-        disp = EMPTY_VA - (va + 7)
-        new[off + 3:off + 7] = disp.to_bytes(4, "little", signed=True)
-        rows_hidden += 1
-    # 歌曲进度条两端的 LT/RT 提示也隐藏：overlay.cpp 里两处 `if (s.seek_prompts ...) hud::triggers(...)`
+    # 补丁 9（已撤销）：控制面板不再隐藏这两行——它们现在被复用成「放大歌词 RT / 缩小歌词 LT」
+    #   （MAPPING 把 "Seek forward" / "Seek back" 汉化成「放大歌词」/「缩小歌词」；这两个串只被
+    #   controls_list() 引用，已确认没有别处使用）。行是否出现只看按钮名是否非空（add_row:
+    #   `key > 0 || !btn.empty()`），按钮名写死是 "RT"/"R2"、"LT"/"L2"，所以即使 radio.ini 的
+    #   key_scrub_fwd= / key_scrub_back= 留空，这两行也会显示。
+    # 歌曲进度条两端的 LT/RT 提示仍然隐藏：overlay.cpp 里两处 `if (s.seek_prompts ...) hud::triggers(...)`
     # 调用的 fm::hud::triggers（radio_hud.hpp 的模板，void，两个实例化）入口直接 ret。
     # VA 0x18009fe90（file 0x9F290）与 VA 0x1800a0300（file 0x9F700），原首字节 48 8B C4（mov rax,rsp）。
     TRIG_OFFS = (0x9F290, 0x9F700)
@@ -679,36 +669,30 @@ def apply_all(data):
         if bytes(new[off:off + 3]) == b"\x48\x8b\xc4":
             new[off] = 0xC3
             trig_disabled += 1
-    # 补丁 11（已撤销）：恢复块保持原样 `target = played + adv * src->rate`
-    #   → 切回网易云电台时歌曲按「你不在听的时间」往前走到它该到的位置（不重播）。
-    #
-    # 补丁 12：取消恢复块的「离开 >= 3 秒」门槛（jb → NOP），只要离开过就一定走恢复块。
-    #   radio_engine.cpp worker()：
+    # 补丁 11：切到网易云电台（含切走再切回）时歌曲从头播。
+    #   radio_engine.cpp worker() 的恢复块：
     #     if (!was_playing && away_s >= 3.0 && clock_on_ && src && src->rate && !is_stream(...)) {
     #         const double adv = away_s; away_s = 0;
-    #         const uint64_t target = played + (uint64_t)(adv * src->rate);
+    #         const uint64_t target = played + (uint64_t)(adv * src->rate);   // ← 改成 0
     #         ... if (src->seek(target)) { played = target; np_pos_ = played; ... } }
+    #   编译为 VA 0x180090bf5 `4D 03 F0`(add r14, r8；r14=target)。改成 `45 31 F6`(xor r14d,r14d)
+    #   → target=0 → src->seek(0)、played=0 → 回到网易云电台时歌曲从头播（需 radio.ini radio_clock=1）。
+    #   歌词脚本在 on_custom false→true 时把 t 归零，两边一起从 0 开始，播放中累积的偏差每次切回都清零。
+    RESUME_OFF = 0x8FFF5   # VA 0x180090bf5
+    resume_restart = False
+    if bytes(new[RESUME_OFF:RESUME_OFF + 3]) == b"\x4d\x03\xf0":
+        new[RESUME_OFF:RESUME_OFF + 3] = b"\x45\x31\xf6"
+        resume_restart = True
+    # 补丁 12：取消恢复块的「离开 >= 3 秒」门槛（jb → NOP），只要离开过就一定走恢复块（从头播）。
     #   VA 0x180090b33 `0F 82 rel32`(jb 0x180090cdb：away_s < 门槛就整块跳过) → 6× NOP。
-    #   为什么必须取消门槛：插件的 away_s 从「它认为自己停止播放」那一刻起算（音箱 / 走出可听范围
-    #   时比电台 hash 变化晚 ~1.5s，heard 窗口），而歌词脚本的 away 从 hash 变化起算。
-    #   只要恢复块一定执行，target = played + away_s*rate = 歌词 t + 脚本 away（heard 窗口正好抵消），
-    #   歌词「加 away 秒」就是精确的；保留门槛的话，3 秒内切回时插件原地继续、歌词却已经往前加了。
+    #   保留门槛的话，3 秒内切走再切回来时插件原地继续，歌曲不会从头播。
     AWAY_JB_OFF = 0x8FF33   # VA 0x180090b33
     away_always = False
     if bytes(new[AWAY_JB_OFF:AWAY_JB_OFF + 6]) == b"\x0f\x82\xa2\x01\x00\x00":
         new[AWAY_JB_OFF:AWAY_JB_OFF + 6] = b"\x90" * 6
         away_always = True
-    # 补丁 13：切回时绝不「换下一首」——离开期间这首歌会播完的话，改为原地继续。
-    #   原逻辑：target >= length 时走「换下一首并 seek 到溢出位置」分支（VA 0x180090c02 起）。
-    #   改成：target >= length → target = played（r8），并且永远走 seek 分支（VA 0x180090c79）。
-    #   VA 0x180090bfd `4C 3B F2`(cmp r14,rdx) 之后原为 `72 77`(jb seek)；
-    #   新字节：72 03 (jb +3) / 4D 89 C6 (mov r14,r8) / EB 72 (jmp 0x180090c79)，覆盖 VA 0x180090c00~c06。
-    #   已确认整个 .text 没有任何跳转落进 0x180090c02~0x180090c19（原「换下一首」分支），覆盖安全。
-    CLAMP_OFF = 0x90000   # VA 0x180090c00
-    clamp_in_place = False
-    if bytes(new[CLAMP_OFF:CLAMP_OFF + 7]) == b"\x72\x77\x48\x8b\xc2\x4c\x3b":
-        new[CLAMP_OFF:CLAMP_OFF + 7] = b"\x72\x03\x4d\x89\xc6\xeb\x72"
-        clamp_in_place = True
+    # 补丁 13（已撤销）：target 归零后 target(0) 永远不会 >= length，原「换下一首」分支（VA 0x180090c02 起）
+    #   走不到，不需要再改。
     new = bytes(new)
     print("  HUD 超时补丁: %s" % ("120ms -> 400ms" if timeout_fixed else "未应用（字节不匹配/插件版本可能已变）"))
     print("  轮盘输入门限补丁: %d/2 处 (120ms -> 400ms, cave)" % input_fixed)
@@ -716,11 +700,10 @@ def apply_all(data):
     print("  暂停菜单入口补丁: %s" % ("已禁用 pause_row::install（设置串页修复）" if pause_disabled else "未应用（字节不匹配/插件版本可能已变）"))
     print("  shuffle 键禁用补丁: %s" % ("已禁用（控制面板「显示歌词 Y」行借用 shuffle 绑定）" if shuffle_disabled else "未应用（字节不匹配/插件版本可能已变）"))
     print("  电台时钟续播禁用补丁: %s" % ("已禁用（首次打开/切回网易云电台都从头播）" if clock_disabled else "未应用（字节不匹配/插件版本可能已变）"))
-    print("  快进快退禁用补丁: %s" % ("已禁用 seek_by（LT/RT 与键盘 O/U 不再快进快退）" if seek_disabled else "未应用（字节不匹配/插件版本可能已变）"))
-    print("  控制面板快进/快退行隐藏: %d/4 处" % rows_hidden)
+    print("  快进快退禁用补丁: %s" % ("已禁用 seek_by（LT/RT 与键盘 O/U 不再快进快退；LT/RT 改归歌词字号）" if seek_disabled else "未应用（字节不匹配/插件版本可能已变）"))
     print("  进度条 LT/RT 提示隐藏: %d/2 处" % trig_disabled)
-    print("  切回恢复块门槛取消补丁: %s" % ("已应用（离开过就按离开时长前移，不重播；需 radio_clock=1）" if away_always else "未应用（字节不匹配/插件版本可能已变）"))
-    print("  切回不换下一首补丁: %s" % ("已应用（离开期间歌会播完时原地继续，不跳下一首）" if clamp_in_place else "未应用（字节不匹配/插件版本可能已变）"))
+    print("  切到网易云电台从头播补丁: %s" % ("已应用（恢复块 target 归零；需 radio_clock=1）" if resume_restart else "未应用（字节不匹配/插件版本可能已变）"))
+    print("  切回门槛取消补丁: %s" % ("已应用（离开过就一定走恢复块 → 从头播）" if away_always else "未应用（字节不匹配/插件版本可能已变）"))
     if fails:
         print("  [空间不足，未替换] %d 条:" % len(fails))
         for old, newtxt, lo, ln, av in fails:
