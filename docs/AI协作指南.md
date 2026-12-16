@@ -37,7 +37,7 @@ python tools\sync_radio.py --list                  :: 看歌池（首次为空�
 python tools\sync_radio.py                         :: 同步歌池（前提：本机网易云 PC 客户端已登录；--pool 100 可指定数量）
 ```
 
-- 进游戏验证：VODKA 启动器 → 上车 → 电台轮盘 → 「网易云电台」；按键 X/B=下一首、Y=音量加、方向下=音量减
+- 进游戏验证：VODKA 启动器 → 上车 → 电台轮盘 → 「网易云电台」；按键 X/B=下一首、十字键上=音量加、十字键下=音量减
 - 日志：`<runner>\vise.log`（搜 `[radio-pad]`）、`<runner>\plugins\gta6-custom-radio\radio.log`、`<repo>\tools\sync_radio.log`
 
 ## 3. 硬性规则（违反会出事故）
@@ -81,14 +81,14 @@ git push -u origin feat/<简短描述>
 - `tools/sync_radio.py`：只有「不存在/下架/无版权/不可播放/VIP/试听」才拉黑进 `seen`；下载 CDN 偶发 403 是可重试的
 - `tools/nr/client_cookie.py`：`%LOCALAPPDATA%\Netease\CloudMusic\webapp91x64\Cookies`（Chromium v10，DPAPI+AES-GCM）；客户端版本目录不同时改 `default_client_dir()`
 - `tools/nr/discover.py`：runner 判定只认目录里有 `vodka.exe`；`game_scarlett_master.exe` 所在是游戏本体目录，不是 runner
-- `mod/plugins/gta6-custom-radio/radio.ini`：`station_name=网易云电台`、`song_max_chars=24`、`bar_y=0.4000`、`pad_wheel_prev_track=X` / `next=B` / `vol_up=Y` / `vol_down=DOWN`、`pad_wheel_source=` 空
+- `mod/plugins/gta6-custom-radio/radio.ini`：`station_name=网易云电台`、`song_max_chars=24`、`bar_y=0.4000`、`pad_wheel_prev_track=X` / `next=B` / `vol_up=UP` / `vol_down=DOWN`、`pad_wheel_source=` 空
 - `localize_custom_radio.py` 补丁顺序与原因见文件头 docstring 和 `docs/工作流.md` §6；`[原串未找到] 28 条` 是已知无害输出
 - 两个 runner（`D:\VODKA`、旧机「GTA6 vodka 启动器」）在旧机是并排的；本机目前只有 `D:\VODKA` 一个
 
 ## 7. 当前待办 / 未完成（接手时先对齐）
 
 - [ ] **游戏本体尚未下载完**（`<盘>:\gta6\游戏本体\` 夸克 6 个分卷）→ 下载完解压、配置 VODKA 启动器（生成 `%APPDATA%\app.skuza.vodka\launcher-config.json`）后，重跑 `install_mod.py --yes` 与 `sync_radio.py --list` 确认
-- [ ] **实机进游戏验证**：轮盘出现「网易云电台」、X/B 切歌、Y/方向下音量、暂停菜单「设置」不串页
+- [ ] **实机进游戏验证**：轮盘出现「网易云电台」、X/B 切歌、十字键上/下音量、暂停菜单「设置」不串页
 - [ ] 一键包 v1.4 在全新机器上的首次体验（当前只在本机验证过；本机已装过）
 - [ ] 待朋友（本文件读者）注册 GitHub 并被加为 Collaborator，接受邀请后即可 push
 

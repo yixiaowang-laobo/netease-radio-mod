@@ -1,4 +1,4 @@
--- 电台轮盘按键增强（所有电台）：X / B = 下一首，Y = 音量加，十字键下 = 音量减
+-- 电台轮盘按键增强（所有电台）：X / B = 下一首，十字键上 = 音量加，十字键下 = 音量减
 -- 仅对原版电台生效；「网易云电台」（VIP_RADIO_CUSTOM）由 Custom Radio 插件自己处理
 -- 触发条件：按住十字键左（电台轮盘打开的代理判定，与插件行为一致）
 -- 音量每次 ±0.1（0~1），跨会话记住；原版电台没有"上一首"功能，游戏只提供下一首
@@ -42,8 +42,8 @@ vise.on_tick(function()
         end
     end
 
-    -- Y = 音量加，十字键下 = 音量减（音量是车载电台的实体级设置）
-    local up = vise.input.pad_just_pressed("Y")
+    -- 十字键上 = 音量加，十字键下 = 音量减（音量是车载电台的实体级设置）
+    local up = vise.input.pad_just_pressed("DPAD_UP")
     local dn = vise.input.pad_just_pressed("DPAD_DOWN")
     if (up or dn) and now - last_vol > 0.15 then
         last_vol = now
