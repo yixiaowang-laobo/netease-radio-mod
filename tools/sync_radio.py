@@ -24,6 +24,7 @@ import os
 import random
 import re
 import shutil
+import subprocess
 import sys
 import time
 
@@ -55,6 +56,41 @@ def setup_log(quiet=False):
         handlers = [logging.NullHandler()]
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S", handlers=handlers)
     return logging.getLogger("sync")
+
+
+def _runner_from_music_dir(d):
+    """<runner>\\plugins\\gta6-custom-radio\\music -> <runner>；不像就返回 None。"""
+    d = os.path.abspath(d)
+    parts = [p.lower() for p in d.replace("/", "\\").split("\\")[-3:]]
+    if parts == ["plugins", "gta6-custom-radio", "music"]:
+        return os.path.dirname(os.path.dirname(os.path.dirname(d)))
+    return None
+
+
+def _run_lyrics_pregen(dirs, log):
+    """歌池变动后重新预生成歌词（PNG 长条 + scripts\\lib\\netease_lyrics_library.luau）。
+    游戏脚本直接 require 歌词库，不再需要后台服务；失败只记日志，不影响电台播放。"""
+    script = os.path.join(HERE, "lyrics_pregen.py")
+    if not os.path.exists(script):
+        return
+    roots = []
+    for d in dirs:
+        r = _runner_from_music_dir(d)
+        if r and r not in roots and os.path.isdir(r):
+            roots.append(r)
+    cmd = [sys.executable, script, "--quiet"]
+    for r in roots:
+        cmd += ["--runner", r]
+    try:
+        log.info("歌词预生成：开始")
+        r = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=1800)
+        tail = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+        log.info("歌词预生成：%s", tail[-1] if tail else ("退出码 %s" % r.returncode))
+        if r.returncode != 0 and (r.stderr or "").strip():
+            log.info("歌词预生成 stderr: %s", r.stderr.strip()[-300:])
+    except Exception as e:
+        log.info("歌词预生成失败（不影响电台播放）: %r", e)
 
 
 # ---------------------------------------------------------------------- 目标目录
@@ -327,6 +363,7 @@ def main():
                         total += 1
                         log.info("恢复: %s -> %s", fn, d)
         log.info("恢复了 %d 个文件到 music", total)
+        _run_lyrics_pregen(dirs, log)
         return 0
 
     # ---- 清理状态里已不存在的文件（比如游戏内移除到 removed-music 的）
@@ -381,7 +418,7 @@ def main():
     pool_target = int(args.pool or gr.get("pool_tracks") or 30)
     quality = gr.get("quality") or cfg.get("quality") or "exhigh"
 
-    # ---- 先缩池（多了删最旧，所有目录一起删）
+    # ---- 先缩池（多了把最旧的移到 removed-music，不硬删，可用 --restore 找回）
     if len(tracks) > pool_target:
         items = sorted(tracks.items(), key=lambda kv: kv[1].get("ts", 0))
         n_remove = len(tracks) - pool_target
@@ -391,19 +428,29 @@ def main():
                 removed += 1
                 continue
             for d in dirs:
+                src = os.path.join(d, it.get("file", ""))
+                if not os.path.exists(src):
+                    continue
                 try:
-                    os.remove(os.path.join(d, it.get("file", "")))
+                    tray = os.path.join(os.path.dirname(d), "removed-music",
+                                        "tray-" + time.strftime("%Y%m%d-%H%M%S"))
+                    os.makedirs(tray, exist_ok=True)
+                    shutil.move(src, os.path.join(tray, os.path.basename(src)))
                 except Exception:
-                    pass
+                    try:
+                        os.remove(src)
+                    except Exception:
+                        pass
             tracks.pop(sid, None)
             removed += 1
-        log.info("歌曲池超出 %d 首，删除最旧的 %d 首", pool_target, removed)
+        log.info("歌曲池超出 %d 首，把最旧的 %d 首移到 removed-music（可用 --restore 找回）", pool_target, removed)
 
     # ---- 计算还要加几首
     want = (pool_target - len(tracks)) if args.count is None else max(0, args.count)
     if want <= 0:
         log.info("歌曲池已满（%d/%d 首）；如需换一批可删掉 music 里的文件或用 --count", len(tracks), pool_target)
         save_state(state)
+        _run_lyrics_pregen(dirs, log)
         return 0
 
     seen = set(state.get("seen") or [])
@@ -517,6 +564,7 @@ def main():
             pass
     log.info("完成：新增 %d 首，跳过/失败 %d 首；当前歌曲池 %d/%d 首，占 %.0f MB",
              added, failed, len(tracks), pool_target, total_mb)
+    _run_lyrics_pregen(dirs, log)
     log.info("游戏里：上车打开电台轮选「网易云电台」；暂停菜单 → Custom Radio Settings 可改音量等")
     return 0
 

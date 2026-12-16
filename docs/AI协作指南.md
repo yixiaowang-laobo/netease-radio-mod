@@ -11,7 +11,7 @@
 GTA6（Xbox 1.0.2.1 经 **VODKA** 兼容层在 Windows 运行）里的**网易云电台 Mod**：
 用 **VISE 0.5.2** + **GTA6 Custom Radio 1.7.3**（已汉化 + 二进制补丁），把游戏电台轮盘里一个电台变成「网易云电台」，播放使用者自己网易云账号「我喜欢的音乐」。
 
-- 技术栈：Python 3.8+（`requests` / `mutagen` / `cryptography`）、Windows bat、VISE Luau 脚本、asi 补丁
+- 技术栈：Python 3.8+（`requests` / `mutagen` / `cryptography` / `pillow`）、Windows bat、VISE Luau 脚本、asi 补丁
 - 仓库：`yixiaowang-laobo/netease-radio-mod`（Private，分支 `main`）
 - 工作目录记为 `<repo>`（例：`K:\gta6\NetEaseRadio`）；runner 目录是含 `vodka.exe` 的目录（例：`D:\VODKA`）
 - 当前内部版本：**v1.4**（2026-12-16）
@@ -29,7 +29,7 @@ GTA6（Xbox 1.0.2.1 经 **VODKA** 兼容层在 Windows 运行）里的**网易�
 ```bat
 cd /d <repo>
 python --version                                   :: 需 3.8+
-python -m pip install requests mutagen cryptography -i https://mirrors.cloud.tencent.com/pypi/simple/
+python -m pip install requests mutagen cryptography pillow -i https://mirrors.cloud.tencent.com/pypi/simple/
 
 python tools\install_mod.py --find                 :: 看探测到的 runner（判定标志：目录里有 vodka.exe）
 python tools\install_mod.py --yes                  :: 部署 mod/ 到 runner（幂等；探测不到用 --target "<runner目录>"）
@@ -82,14 +82,14 @@ git push -u origin feat/<简短描述>
 - `tools/nr/client_cookie.py`：`%LOCALAPPDATA%\Netease\CloudMusic\webapp91x64\Cookies`（Chromium v10，DPAPI+AES-GCM）；客户端版本目录不同时改 `default_client_dir()`
 - `tools/nr/discover.py`：runner 判定只认目录里有 `vodka.exe`；`game_scarlett_master.exe` 所在是游戏本体目录，不是 runner
 - `mod/plugins/gta6-custom-radio/radio.ini`：`station_name=网易云电台`、`song_max_chars=24`、`bar_y=0.4000`、`pad_wheel_prev_track=X` / `next=B` / `vol_up=UP` / `vol_down=DOWN`、`pad_wheel_source=` 空
-- 歌词（v2）：`mod/scripts/netease_lyrics.luau` 在电台 hash==`0xF60CF1EA` 时按手柄 **Y** 开关（仅网易云电台；状态存 `vise.storage` 的 `lyrics_on`，默认开）。**VISE 0.5.2 的 ImGui 文字（vise.ui.draw_text / ui_kit / load_font）没有中文字形（ImGui 1.91.6 默认 GlyphRanges 只有拉丁），所以歌词走「PIL 预渲染透明长条 PNG + draw_image 染色/裁剪」**：`tools/lyrics_daemon.py` 每首歌渲染 `scripts/lyrics/<strip_id>_<内容指纹>_pN.png`（1560 宽、每行 68 高、每页 52 行、46px 微软雅黑粗体白字黑描边、右对齐 text_right=1548），数据模块写 `pages / lines{t,r,w} / strip_w,h / line_h / rows_per_page / text_right / nol`。脚本在 `vise.ui.on_hud` 里用 `draw_image` + 染色（未唱白 0.34、已唱 GTA6 粉 (0.98,0.26,0.56)、下一句白 0.52）+ `push_clip_rect/pop_clip_rect` 画出右下角块：当前句大字+粉色从左往右扫的进度（frac=(t-t_i)/(t_{i+1}-t_i)）、下一句小一号、粉→橙渐变条（10 段 draw_rect）、半透明深色圆角底。overlay 图片缓存 128 槽且不回收，按歌计 1~2 张 → 单局约可撑 60~120 首；`--prewarm` 会预渲染歌池全部 PNG（runner/scripts/lyrics 约 64MB）。daemon 单实例锁 127.0.0.1:47610；`--status/--once/--prewarm`；缓存 `tools/lyrics_cache.json`（已 gitignore）；本机已放启动文件夹自启 `NeteaseRadioLyrics.vbs`（登录时 pythonw 启动 daemon，单实例锁防重复）；**从助手会话里起的后台进程会在回合结束时被杀，所以让用户测前双击 05-启动歌词服务.bat**。`radio.log` 的 `forward to` 行当前 1.7.3 不输出，拖动进度后歌词暂不同步
+- 歌词（v3，离线版，**无后台服务**）：`mod/scripts/netease_lyrics.luau` 在电台 hash==`0xF60CF1EA` 时按手柄 **Y** 开关（仅网易云电台；状态存 `vise.storage` 的 `lyrics_on`，默认开）。**VISE 0.5.2 的 ImGui 文字（vise.ui.draw_text / ui_kit / load_font）没有中文字形，所以歌词走「PIL 预渲染透明长条 PNG + draw_image 染色/裁剪」**。`tools/lyrics_pregen.py` 一次性预生成（`sync_radio.py` 同步完自动调用；也可 `05-预生成歌词.bat`）：扫歌池读音频**标签**里的 title/artist（和游戏轮盘显示一致；读不到用文件名「歌名 - 歌手」）→ 查网易云歌词（`tools/lyrics_cache.json` 缓存）→ `build_strip` 渲染 `scripts/lyrics/<strip_id>_<内容指纹>_pN.png`（1560 宽、行高 68、每页 52 行、46px 微软雅黑粗体白字黑描边、右对齐 1548；内容没变复用旧图）→ 写 `scripts/lib/netease_lyrics_library.luau`：`entries{ nol, pages, lines{{t,row,w}} }` + `index[键] = 条目号`（键含标签/文件名两套 × 全名/按 `radio.ini` 的 `song_max_chars=24` cut_text 截断名；同键冲突丢弃）。**仓库里的 `mod/scripts/lib/netease_lyrics_library.luau` 只是占位（`return {}`），`install_mod.py` 的 `GENERATED_REL` 会跳过它、不覆盖 runner 已生成的库**；100 首 95 有词约 150KB（< VISE 默认单模块 `max_source_bytes` 256KB，歌池加大要留意）。游戏脚本每 0.15s：`PLAYER::PLAYER_PED_ID` → `PED::GET_VEHICLE_PED_IS_USING`（`h,b->h`）→ `AUDIO::_FIND_ENTITY_RADIO_SONG_TEXT` / `_FIND_ENTITY_RADIO_ARTIST_TEXT`（`h->u32`，Custom Radio 的 song_hook 返回 joaat("<id>S/A") 标签）→ `VISE::_GET_TEXT_LABEL`（`u32,buf,i32->i32`，VISE 的 text_labels 走游戏 FindTextSource→DictLookup，被 Custom 的 text_hook 换成歌名/歌手，UTF-8 ≤255B）拼成 `歌手 - 歌名` 查 `index`；歌名变化才清零计时并记 `[netease-lyrics] song: ... -> entry N / not in library`。**不要用 `MISC::_TEXT_LABEL_TO_STRING`：反汇编确认它吃的是 C 字符串指针、返回堆对象，传 hash 会崩**。计时 = on_tick 按帧累加 dt（只在 station==custom 时探测；切走/暂停不重置，歌名变了才归零；脚本重载后当前歌从 0 起）。`radio.log` 的 `forward to` 行 1.7.3 不输出，拖动进度后歌词暂不同步
 - `localize_custom_radio.py` 补丁顺序与原因见文件头 docstring 和 `docs/工作流.md` §6；`[原串未找到] 28 条` 是已知无害输出
 - 两个 runner（`D:\VODKA`、旧机「GTA6 vodka 启动器」）在旧机是并排的；本机目前只有 `D:\VODKA` 一个
 
 ## 7. 当前待办 / 未完成（接手时先对齐）
 
 - [ ] **游戏本体尚未下载完**（`<盘>:\gta6\游戏本体\` 夸克 6 个分卷）→ 下载完解压、配置 VODKA 启动器（生成 `%APPDATA%\app.skuza.vodka\launcher-config.json`）后，重跑 `install_mod.py --yes` 与 `sync_radio.py --list` 确认
-- [ ] **实机进游戏验证**：轮盘出现「网易云电台」、X/B 切歌、十字键上/下音量、暂停菜单「设置」不串页、**歌词 v2（Y 开关 / 右下角 overlay 显示 + 粉色进度 / 换歌对应 / 切原版电台自动隐藏 / 仅网易云电台响应 Y）**
+- [ ] **实机进游戏验证**：轮盘出现「网易云电台」、X/B 切歌、十字键上/下音量、暂停菜单「设置」不串页、**歌词 v3（离线版：Y 开关 / 右下角 overlay 显示 + 粉色进度 / 换歌对应 / 切原版电台自动隐藏 / 仅网易云电台响应 Y；看 `vise.log` 的 `[netease-lyrics] song:` 是否命中 entry）**
 - [ ] 一键包 v1.4 在全新机器上的首次体验（当前只在本机验证过；本机已装过）
 - [ ] 待朋友（本文件读者）注册 GitHub 并被加为 Collaborator，接受邀请后即可 push
 
