@@ -6,7 +6,7 @@
     "vip": false,
     "vip_label": ""
   },
-  "playlists": ["fav"],
+  "playlists": ["fav", "daily"],
   "quality": "exhigh",
   "volume": 0.85,
   "duck": {
@@ -34,7 +34,7 @@
     "music_dir": "",
     "follow_launcher": true,
     "extra_music_dirs": [],
-    "playlists": ["fav"],
+    "playlists": ["fav", "daily"],
     "pool_tracks": 30,
     "quality": "exhigh"
   }

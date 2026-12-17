@@ -105,9 +105,17 @@ class NetEase:
         return {"id": str(pid), "name": pl.get("name", ""), "count": pl.get("trackCount", len(ids)), "ids": ids}
 
     def recommend_ids(self):
-        d = self._json("/api/recommend/songs", {"timestamp": int(time.time() * 1000)})
-        daily = (d.get("data") or {}).get("dailySongs") or []
-        return [str(s["id"]) for s in daily if s.get("id")]
+        """每日推荐的歌曲 id。
+
+        注意：老的 /api/recommend/songs 已废弃（返回 404 {"code":404}），
+        必须用 /api/v2/discovery/recommend/songs。
+        它的结构是 data.dailySongs（同时顶层还有个 recommend 数组，内容等价），
+        这里优先取 data.dailySongs，取不到再退回 recommend。
+        """
+        d = self._json("/api/v2/discovery/recommend/songs",
+                       {"timestamp": int(time.time() * 1000)})
+        songs = (d.get("data") or {}).get("dailySongs") or d.get("recommend") or []
+        return [str(s["id"]) for s in songs if s.get("id")]
 
     @staticmethod
     def _parse_v3(s):

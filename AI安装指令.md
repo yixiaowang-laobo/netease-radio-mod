@@ -200,7 +200,7 @@ python tools\sync_radio.py
 脚本会自动解析要同步的 `music\` 目录（来自 `tools\config.json` + 安装记录 + 启动器配置自动探测），不需要手改路径。期望日志：
 
 ```
-账号: <使用者昵称> | 来源: 我喜欢的音乐（N 首可选）| 歌曲池: 30 首 | 本次要加: 30 首 | 同步目录: N 个
+账号: <使用者昵称> | 来源: 我喜欢的音乐 + 每日推荐（N 首可选）| 歌曲池: 30 首 | 本次要加: 30 首 | 同步目录: N 个
   + 歌名 - 歌手.mp3  (mp3, 320 kbps)
   ...
 完成：新增 30 首 ... 当前歌曲池 30/30 首，占 XXX MB
@@ -236,7 +236,37 @@ python tools\sync_radio.py
 
 ### 第 5 步：日常使用
 
-- 换一批歌：删掉 `<runner>\plugins\gta6-custom-radio\music\` 里不想要的歌，重跑 `python tools\sync_radio.py`（自动补满）。
+**换一批歌（听腻了）**：双击 `07-更新歌单.bat`，直接回车 = 换掉当前全部歌曲、从歌单补同样多的新歌。
+
+等价的命令行（AI 直接用这个）：
+
+```
+python tools\sync_radio.py --rotate --source fav --yes        # 换掉全部，从「我喜欢的音乐」补
+python tools\sync_radio.py --rotate 30 --source fav --yes     # 只换最旧的 30 首
+python tools\sync_radio.py --rotate --yes                     # 换掉全部，来源用 config 里的 playlists
+```
+
+`--rotate` 不带数字 = 用当前 `pool_tracks` 的数量。它会先把最旧的 N 首移到 `removed-music`，再从来源歌单里挑**和现有池子不重复**的 N 首补进来；新歌不够时按实际数量换（不会出现退了旧歌补不回来、池子净缩水的情况）。
+
+**找回换掉的歌**：
+
+```
+python tools\sync_radio.py --restore-latest    # 只找回最近一批（推荐）
+python tools\sync_radio.py --restore           # 全部找回（池子会变大）
+```
+
+**改歌单来源**：`tools\config.json` 的 `game_radio.playlists`（默认 `["fav", "daily"]`）：
+
+| 值 | 含义 |
+|---|---|
+| `"fav"` | 我喜欢的音乐（名字以「喜欢的音乐」结尾的自建歌单） |
+| `"daily"` | 每日推荐（约 30 首，每天刷新） |
+| `"all_mine"` | 自己创建的全部歌单（**不含**收藏别人的） |
+| `"123456"` | 指定歌单 ID（想用收藏的别人的歌单就写这个） |
+
+> **歌单太小填不满池子**：脚本会打印三档补救办法（扩大来源 / 加收藏歌单 ID / 把 `pool_tracks` 改小）。
+> 默认已经带 `daily` 兜底，新账号「我喜欢的音乐」是空的时候也能凑出歌。
+
 - 加歌 / 扩容：把 `tools\config.json` 的 `game_radio.pool_tracks` 改大（或跑 `python tools\sync_radio.py --pool 新数量`，会写回配置），再双击 `02-同步歌单.bat` 同步；同步完会自动预生成歌词。池子满时直接双击 02 不会加歌（只提示已满）。
 - 改歌单来源：编辑 `tools\config.json` 的 `game_radio.playlists`（`fav` / `daily` / `all_mine` / 歌单数字 id）。
 - 改数量/音质：`game_radio.pool_tracks`、`game_radio.quality`。
