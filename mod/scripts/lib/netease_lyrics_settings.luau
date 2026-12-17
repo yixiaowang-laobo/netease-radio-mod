@@ -31,7 +31,7 @@ M.KEY_SHOW = "lyrics_on"
 M.KEY_FONT = "lyrics_font_scale"
 M.KEY_RIGHT = "lyrics_right_frac"
 M.KEY_BOTTOM = "lyrics_bottom_frac"
-M.KEY_LAYOUT_VER = "lyrics_layout_ver"   -- 版式版本：2 = 默认位置上移到 0.86（避开右下角游戏 HUD）
+M.KEY_LAYOUT_VER = "lyrics_layout_ver"   -- 版式版本：3 = 默认底边 0.78（避开右下角载具信息卡，卡片顶约 0.80）
 
 M.FONT_MIN, M.FONT_MAX, M.FONT_STEP = 0.60, 1.60, 0.05
 M.RIGHT_MIN, M.RIGHT_MAX, M.RIGHT_STEP = 0.0, 0.50, 0.01
@@ -41,7 +41,7 @@ M.OFFSET_MIN, M.OFFSET_MAX, M.OFFSET_STEP = -4.0, 4.0, 0.1
 M.show = true       -- 是否显示歌词
 M.font = 1.0        -- 字号缩放（1 = 原始大小）
 M.right = 0.035     -- 文字块右边缘留白（屏宽比例）
-M.bottom = 0.86     -- 文字块底边（屏高比例）—— 0.86 让出右下角游戏 HUD（武器/弹药）的位置
+M.bottom = 0.78     -- 文字块底边（屏高比例）—— 0.78 让出右下角载具信息卡（佩罗/先驱者 + 驾驶权限…，顶约 0.80）
 M.offset = 0.0      -- 歌词速度偏移（秒；正 = 歌词提前/加快，负 = 歌词延后/减慢）
                     -- ⚠ 不写 storage（不跨会话记住），且每次换歌都会被 reset_offset 清零：
                     --   只对当前这一首歌有效。
@@ -101,16 +101,19 @@ function M.load()
     M.show = get_bool(M.KEY_SHOW, true)
     M.font = clamp(get_num(M.KEY_FONT, 1.0), M.FONT_MIN, M.FONT_MAX)
     M.right = clamp(get_num(M.KEY_RIGHT, 0.035), M.RIGHT_MIN, M.RIGHT_MAX)
-    M.bottom = clamp(get_num(M.KEY_BOTTOM, 0.86), M.BOTTOM_MIN, M.BOTTOM_MAX)
-    -- 版式 v2 迁移：旧默认底边 0.962 会压到右下角游戏 HUD（武器/弹药）。
-    -- 存的值还是旧默认值（=没被用户调过）就迁到新默认 0.86；用户自己调过的保持不动。
-    if get_num(M.KEY_LAYOUT_VER, 1) < 2 then
+    M.bottom = clamp(get_num(M.KEY_BOTTOM, 0.78), M.BOTTOM_MIN, M.BOTTOM_MAX)
+    -- 版式 v3 迁移：
+    --   v1 默认 0.962（压右下角 HUD）→ v2 默认 0.86 → v3 默认 0.78
+    --   v3 原因：右下角「载具信息卡」（佩罗/先驱者 + 驾驶权限/防盗/追踪器，顶边约 0.80 屏高，
+    --   骑自行车戴头盔、上车时出现）会压住 0.86 的歌词。
+    -- 存的值还是旧默认值（=没被用户调过）就迁到 0.78；用户自己调过的保持不动。
+    if get_num(M.KEY_LAYOUT_VER, 1) < 3 then
         local stored_b = get_num(M.KEY_BOTTOM, nil)
-        if stored_b == nil or math.abs(stored_b - 0.962) < 1e-6 then
-            M.bottom = 0.86
+        if stored_b == nil or math.abs(stored_b - 0.962) < 1e-6 or math.abs(stored_b - 0.86) < 1e-6 then
+            M.bottom = 0.78
             pcall(vise.storage.set, M.KEY_BOTTOM, M.bottom)
         end
-        pcall(vise.storage.set, M.KEY_LAYOUT_VER, 2)
+        pcall(vise.storage.set, M.KEY_LAYOUT_VER, 3)
     end
     -- 速度偏移刻意不读 storage：每首歌都从头播，跨会话记住的偏移没有意义，
     -- 每次进游戏都按歌词原本的速度播（offset = 0）。

@@ -66,7 +66,7 @@ do
 end
 if cfg == nil then
     -- 模块缺失时的兜底（正常不会走到）：只读默认值，保证歌词还能画
-    cfg = { show = true, font = 1.0, right = 0.035, bottom = 0.86, offset = 0.0 }
+    cfg = { show = true, font = 1.0, right = 0.035, bottom = 0.78, offset = 0.0 }
 end
 
 -- GTA6 主题色：霓虹粉 → 橙（VI 的粉橙渐变 + 白字）
@@ -684,7 +684,7 @@ local function draw_lyrics()
     local line_h = tonumber(lib.line_h) or 68
     local text_right = tonumber(lib.text_right) or 1548
     local right = sw - sw * (tonumber(cfg.right) or 0.035)
-    local bottom = sh * (tonumber(cfg.bottom) or 0.86)
+    local bottom = sh * (tonumber(cfg.bottom) or 0.78)
 
     -- 文字在长条 PNG 里是右对齐到 text_right（1548），离长条右边缘还有 strip_w - text_right 的空白；
     -- 所以屏幕上文字的右边缘 = 长条左缘 x0 + text_right * 缩放，而不是长条右缘 right。

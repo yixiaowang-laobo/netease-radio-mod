@@ -27,6 +27,7 @@ r"""GTA6 Custom Radio 插件补丁工具：菜单汉化 + 稳定性补丁（原�
  11. 恢复块 target 归零（需 radio.ini radio_clock=1；补丁 13 之后恢复块永远走「换下一首」，这条留作 length==0 兜底）
  12. （已撤销）取消恢复块「离开 >= 3 秒」门槛 —— 会导致换歌分支每轮循环重复进入、歌曲不停切换
  13. 切到网易云电台时换一首新歌从头播：永远走「换下一首」分支（jb → NOP）+ 溢出量清零（shuffle=1 → 随机新歌）
+ 14. 自行车/头盔电台兼容：5 处读取 g_custom_live 改为 g_custom_here（轮盘控制面板 / 标题 / B·X 切歌 / 轮盘音量 / 歌名进度条）
 """
 import argparse
 import hashlib
@@ -712,6 +713,48 @@ def apply_all(data):
         new[OVERFLOW_OFF:OVERFLOW_OFF + 4] = b"\x45\x0f\x57\xc9"
         new[OVERFLOW_OFF + 4:OVERFLOW_OFF + 9] = b"\x90" * 5
         next_on_resume = True
+    # 补丁 14：自行车 / 头盔电台也按「网易云电台正在播」处理（面板 / B·X 切歌 / 轮盘音量 / 进度条）。
+    #   现象（2026-12-17 实机）：骑自行车戴上头盔，轮盘选「网易云电台」歌在播、歌词正常，但
+    #     ① 左下控制面板只有「音量加 / 音量减」（标题是「电台控制」而不是「网易云电台控制」）；
+    #     ② 轮盘里 B/X 切不了歌；③ 轮盘音量键调的是游戏电台音量（日志 built-in volume）而不是网易云音量；
+    #     ④ 歌名下方的进度条不显示。
+    #   根因（对照官方 v1.7.3 源码 src/plugin.cpp）：
+    #     `selected = (h == kCustomHash && !radio_off) || g_custom_on;` 里的 `on = AUDIO::_GET_ENTITY_RADIO_IS_ON(veh)`；
+    #     自行车没有车载收音机，头盔电台走另一条路，该 native 对自行车返回 false → selected=false →
+    #     `g_custom_live = selected && in_vehicle` 恒为 false。
+    #     而另一个全局 `g_custom_here = (selected && in_vehicle) || outside || heard || ...`
+    #     （heard = 游戏音频里确实听到 Custom，game_audio_custom_heard）在自行车上是 true（歌照播、歌词照出）。
+    #   修法：把 5 处对 g_custom_live 的读取改成读 g_custom_here（只改 RIP 相对位移，指令长度不变）：
+    #     VA 0x180066a7c  movzx edx, byte [g_custom_live] → controls_list 的 in_car_custom 参数
+    #     VA 0x180066b8b  movzx eax, byte [g_custom_live] → 面板标题（网易云电台控制 / 电台控制）
+    #     VA 0x180064ea2  cmp   byte [g_custom_live], dl  → 轮盘 B/X 切歌门控 wheel = wheel_open && g_custom_live
+    #     VA 0x1800665a5  movzx ecx, byte [g_custom_live] → 轮盘音量调 Custom 还是游戏电台（volume_saves.adjust）
+    #     VA 0x180066606  movzx ecx, byte [g_custom_live] → 歌名进度条 show = song_bar && g_custom_live && wheel_visible
+    #   为什么不直接去掉 selected 里的 on 条件：汽车里把电台关掉时 station 仍可能是 Custom（源码注释明说），
+    #     去掉 on 会让汽车关电台后 Custom 继续响；g_custom_here 的 heard 在「真没在播」时是 false，
+    #     所以汽车关电台 / 原版电台行为不变（仍只显示音量两行、调游戏电台音量）。
+    #   字节：g_custom_live = 0x1801d67c3，g_custom_here = 0x1801d67c5，5 处 disp32 各 +2。
+    CAR_READS = (
+        (0x66a7c, 3, 7, "controls_list 参数"),
+        (0x66b8b, 3, 7, "面板标题"),
+        (0x64ea2, 2, 6, "轮盘 B/X 切歌门控"),
+        (0x665a5, 3, 7, "轮盘音量目标"),
+        (0x66606, 3, 7, "歌名进度条显示"),
+    )
+    LIVE_VA, HERE_VA = 0x1801d67c3, 0x1801d67c5
+    bike_fixed = 0
+    for rva, drel, ilen, _why in CAR_READS:
+        off = rva - 0xC00
+        doff = off + drel
+        if doff + 4 > len(new):
+            continue
+        cur = int.from_bytes(new[doff:doff + 4], "little", signed=True)
+        end_va = 0x180000000 + rva + ilen
+        if end_va + cur != LIVE_VA:
+            continue
+        want = HERE_VA - end_va
+        new[doff:doff + 4] = int(want).to_bytes(4, "little", signed=True)
+        bike_fixed += 1
     new = bytes(new)
     print("  HUD 超时补丁: %s" % ("120ms -> 400ms" if timeout_fixed else "未应用（字节不匹配/插件版本可能已变）"))
     print("  轮盘输入门限补丁: %d/2 处 (120ms -> 400ms, cave)" % input_fixed)
@@ -723,6 +766,7 @@ def apply_all(data):
     print("  进度条 LT/RT 提示隐藏: %d/2 处" % trig_disabled)
     print("  切到网易云电台从头播补丁: %s" % ("已应用（恢复块 target 归零；需 radio_clock=1）" if resume_restart else "未应用（字节不匹配/插件版本可能已变）"))
     print("  切到网易云换新歌从头播补丁: %s" % ("已应用（永远走换下一首分支 + 溢出量清零；shuffle=1 → 随机新歌）" if next_on_resume else "未应用（字节不匹配/插件版本可能已变）"))
+    print("  自行车/头盔电台兼容补丁: %d/5 处（轮盘面板/B·X 切歌/轮盘音量/进度条 改用 g_custom_here）" % bike_fixed)
     if fails:
         print("  [空间不足，未替换] %d 条:" % len(fails))
         for old, newtxt, lo, ln, av in fails:
