@@ -487,8 +487,12 @@ def retire_tracks(state, tracks, dirs, n_remove, log, dry_run=False):
     removed = 0
     for sid, it in items[:n_remove]:
         if not dry_run:
+            fn = it.get("file", "")
+            # 只接受纯文件名：state 里若是被改过的路径（..\\ 之类），绝不跟着它移/删 music 目录之外的文件
+            if not fn or os.path.basename(fn) != fn:
+                continue
             for d in dirs:
-                src = os.path.join(d, it.get("file", ""))
+                src = os.path.join(d, fn)
                 if not os.path.exists(src):
                     continue
                 try:

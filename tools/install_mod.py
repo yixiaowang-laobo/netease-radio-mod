@@ -18,6 +18,7 @@ import json
 import os
 import shutil
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -37,6 +38,75 @@ GENERATED_REL = {
     os.path.normcase(os.path.join("scripts", "lib", "netease_lyrics_library.luau")),
     os.path.normcase(os.path.join("scripts", "lib", "radio_pc_config.luau")),
 }
+
+# 玩家自己装过别的 VISE / 整合包时，runner\plugins\ 里可能留着这些「启用态」的插件。
+# 本包按 VISE 0.5.2 调校，且把 menu / mnk / console 都放成 .off（原因见 docs/踩坑记录.md）：
+# 旧版插件配 0.5.2 core 轻则菜单重复 / 暂停菜单「设置」串页，重则加载报错。
+# 安装前统一改名为 <名字>.<时间戳>.off —— 只改名不删除，原文件留着可回滚；
+# 用带时间戳的名字是为了不和包里的 vise-menu.asi.off 撞名被覆盖。
+CONFLICT_PLUGINS = (
+    "vise-menu.asi",
+    "vise-mnk.asi",
+    "vise-console.asi",
+    "hello.asi",
+)
+
+# 本包自己会部署的 .asi（装完后 plugins\ 里除此之外的 .asi 都是玩家/别家的插件，只提示不动）
+KNOWN_PLUGINS = {
+    "gta6-custom-radio.asi",
+    "vise-luau.asi",
+    "vise-vfs.asi",
+}
+
+
+def has_existing_vise(runner):
+    """runner 里是否已经有一套 VISE（不管是不是本 Mod 的旧安装）。"""
+    return any(os.path.exists(os.path.join(runner, x))
+               for x in ("vise.ini", "vise_core.dll", "vise-bundle.json"))
+
+
+def read_bundle_version(runner):
+    """读 runner\vise-bundle.json 里的 VISE 版本号（读不到返回空串）。"""
+    try:
+        with open(os.path.join(runner, "vise-bundle.json"), "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return str(d.get("version") or "").strip()
+    except Exception:
+        return ""
+
+
+def disable_conflict_plugins(runner):
+    """把旧 VISE 里启用态的冲突插件改名 .off（保留原文件）。返回 [(原名, 新名)]。"""
+    notes = []
+    pdir = os.path.join(runner, "plugins")
+    if not os.path.isdir(pdir):
+        return notes
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    for name in CONFLICT_PLUGINS:
+        src = os.path.join(pdir, name)
+        if not os.path.isfile(src):
+            continue
+        dst = os.path.join(pdir, "%s.%s.off" % (name, stamp))
+        try:
+            os.replace(src, dst)
+            notes.append((name, os.path.basename(dst)))
+        except Exception as e:
+            notes.append((name, "改名失败: %s" % e))
+    return notes
+
+
+def other_plugins(runner):
+    """装完后 plugins 目录里不是本包自带的 .asi（玩家自己的/别的整合包的）。"""
+    pdir = os.path.join(runner, "plugins")
+    out = []
+    try:
+        for n in sorted(os.listdir(pdir)):
+            low = n.lower()
+            if low.endswith(".asi") and low not in KNOWN_PLUGINS and os.path.isfile(os.path.join(pdir, n)):
+                out.append(n)
+    except Exception:
+        pass
+    return out
 
 
 # copytree 的 ignore 回调只拿得到源侧信息，看不到目标目录。
@@ -193,6 +263,8 @@ def main():
     backups = {}       # runner -> 备份目录
     migrations = []    # (runner, 来源版本, 执行说明)
     todos = []         # 需要玩家手动做的事
+    others = {}        # runner -> [非本包 .asi]
+    disabled_all = []  # (runner, 原名, 新名)
 
     for d in targets:
         from_ver, src_kind = upgrade.installed_version(d)
@@ -208,9 +280,26 @@ def main():
                 print("   已备份你的配置到：%s" % os.path.relpath(bdir, d))
         else:
             print("\n[全新] %s" % d)
+            # 玩家自己装过别的 VISE / 整合包（不是本 Mod 的旧安装）：
+            # 我们也会覆盖 vise.ini / vise_core.dll 等，所以照样先备份、并说清楚。
+            if has_existing_vise(d):
+                old_v = read_bundle_version(d)
+                print("   [兼容] 检测到已有 VISE%s（不是本 Mod 的旧安装），将整套覆盖为 VISE 0.5.2"
+                      % ((" v" + old_v) if old_v else ""))
+                bdir = upgrade.backup_user_files(d)
+                if bdir:
+                    backups[d] = bdir
+                    print("   原配置已备份到：%s" % os.path.relpath(bdir, d))
+
+        # 旧 VISE 里启用态的 menu / mnk / console 等插件与 0.5.2 core 不兼容：改名 .off（保留原文件）
+        for name, newname in disable_conflict_plugins(d):
+            disabled_all.append((d, name, newname))
+            print("[兼容] 已禁用旧插件 plugins\\%s -> %s（避免与 VISE 0.5.2 冲突）" % (name, newname))
 
         install_to(d)
         print("[完成] 已部署 Mod 文件")
+
+        others[d] = other_plugins(d)
 
         # --- 升级后：执行迁移 ---
         if from_ver:
@@ -257,6 +346,20 @@ def main():
         print("[要做] 还需要你手动做一步：")
         for d, t in todos:
             print("   %s" % t)
+
+    if any(others.values()):
+        print("\n" + "-" * 62)
+        print("[提示] plugins 目录里还有不是本包自带的插件（安装器没有动它们）：")
+        for d, names in others.items():
+            if names:
+                print("   %s : %s" % (d, ", ".join(names)))
+        print("   若进游戏报错 / 菜单异常 / 崩溃，先把可疑的那个改名加 .off 再试。")
+
+    if disabled_all:
+        print("\n" + "-" * 62)
+        print("[兼容] 下面这些旧插件已改名禁用（原文件都还在，想还原把名字改回去即可）：")
+        for d, name, newname in disabled_all:
+            print("   %s\\plugins\\%s -> %s" % (d, name, newname))
 
     print("\n" + "=" * 62)
     print("安装完成。下一步：把账号里的歌填进电台")

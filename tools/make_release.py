@@ -1,17 +1,24 @@
 # -*- coding: utf-8 -*-
-"""打发布包：K:\\全部产物归档\\YYYY-MM-DD\\NetEaseRadio_vX.Y.zip
+"""打发布包：默认 K:\\全部产物归档\\YYYY-MM-DD\\其他_未分类\\NetEaseRadio_vX.Y.zip
+（本机没有 K 盘时用 --out 指定输出路径，例如：
+    python tools\\make_release.py --out "D:\\gta6\\电台mod\\网易云电台Mod_v1.5_一键安装.zip" --top 网易云电台Mod_v1.5）
 
 打包规则（都是踩过坑总结出来的，别改）：
   · 文件清单唯一来源 = `git -c core.quotepath=false ls-files`
     不要用 os.walk —— 会把 .gitignore 里的隐私文件（config.json 里的 cookie、
     runner_paths.json 里的本机路径）一起打进去，之前差点出事。
   · 中文文件名必须带 UTF-8 标志位 0x800，否则别人解压是乱码。
-  · 压缩包内顶层目录名 NetEaseRadio_vX.Y/，解压出来是干净的一个文件夹。
-  · 打完自检：条目数、CRC 回读、中文名条目是否全带 0x800。
+  · 压缩包内顶层目录名默认 NetEaseRadio_vX.Y/（--top 可覆盖），解压出来是干净的一个文件夹。
+  · 包内 SHA256SUMS.txt **按发布包里的实际文件重新生成**（不能直接拷仓库那份）：
+    仓库那份包含被排除的开发文档 / .github 条目，玩家照它校验会以为缺了 14 个文件。
+  · 打完自检：条目数、CRC 回读、中文名条目是否全带 0x800、包内 SHA256SUMS 与实际文件 0 缺失/0 不符。
 """
+import argparse
+import hashlib
 import os
 import subprocess
 import sys
+import time
 import zipfile
 from datetime import date
 
@@ -23,7 +30,7 @@ ARCHIVE_ROOT = r"K:\全部产物归档"
 #   · 根 AGENTS.md / docs 下的 AGENTS、AI协作指南、工作流、踩坑记录、CONTRIBUTING、README、CHANGELOG
 #   · .github/（CI、issue/PR 模板、dependabot）
 # 保留：README_必读.txt（玩家）、AI安装指令.md（给 AI 的部署指令）、docs/*.png（玩家文档引用的示意图）、
-#       mod/docs/*（上游 VISE 自带文档）、mod/licenses/*、SHA256SUMS.txt（包内校验用）
+#       mod/docs/*（上游 VISE 自带文档）、mod/licenses/*、SHA256SUMS.txt（包内校验用，重新生成）
 EXCLUDE_FILES = {
     "AGENTS.md",
     "docs/AGENTS.md",
@@ -35,6 +42,8 @@ EXCLUDE_FILES = {
     "docs/CHANGELOG.md",
 }
 EXCLUDE_PREFIXES = (".github/",)
+
+SUMS_NAME = "SHA256SUMS.txt"
 
 
 def is_release_file(rel):
@@ -55,14 +64,34 @@ def git_files():
     return [p for p in raw.split("\0") if p.strip()]
 
 
+def _zip_write(zf, arc, data):
+    """按统一规则写一条进 zip：中文名补 0x800，权限 0644，DEFLATE。"""
+    zi = zipfile.ZipInfo(arc)
+    zi.date_time = time.localtime()[:6]
+    if not arc.isascii():
+        zi.flag_bits |= 0x800
+    zi.compress_type = zipfile.ZIP_DEFLATED
+    zi.external_attr = 0o644 << 16
+    zf.writestr(zi, data)
+
+
 def main():
+    ap = argparse.ArgumentParser(description="打玩家发布包（排除开发文档、重写包内 SHA256SUMS）")
+    ap.add_argument("--out", default="", help="输出 zip 路径（默认写到 K:\\全部产物归档\\<今天>\\其他_未分类\\NetEaseRadio_vX.Y.zip）")
+    ap.add_argument("--top", default="", help="zip 内顶层目录名（默认 NetEaseRadio_vX.Y）")
+    args = ap.parse_args()
+
     today = date.today().isoformat()
-    # 归档中心规范：K:\全部产物归档\YYYY-MM-DD\<分类>\ —— 必须落在分类子目录里，
-    # 不要直接扔在日期根（根目录只放当日索引/临时物）。
-    # 发布包属于「其他_未分类」（固定 7 类之一），与 README 里写的路径保持一致。
-    target_dir = os.path.join(ARCHIVE_ROOT, today, "其他_未分类")
-    os.makedirs(target_dir, exist_ok=True)
-    zpath = os.path.join(target_dir, "NetEaseRadio_v%s.zip" % VERSION)
+    if args.out:
+        zpath = os.path.abspath(args.out)
+        os.makedirs(os.path.dirname(zpath), exist_ok=True)
+    else:
+        # 归档中心规范：K:\全部产物归档\YYYY-MM-DD\<分类>\ —— 必须落在分类子目录里，
+        # 不要直接扔在日期根（根目录只放当日索引/临时物）。
+        # 发布包属于「其他_未分类」（固定 7 类之一），与 README 里写的路径保持一致。
+        target_dir = os.path.join(ARCHIVE_ROOT, today, "其他_未分类")
+        os.makedirs(target_dir, exist_ok=True)
+        zpath = os.path.join(target_dir, "NetEaseRadio_v%s.zip" % VERSION)
 
     files = git_files()
     if not files:
@@ -71,25 +100,28 @@ def main():
     skipped_dev = [f for f in files if not is_release_file(f)]
     files = [f for f in files if is_release_file(f)]
 
-    top = "NetEaseRadio_v%s" % VERSION
+    top = args.top or ("NetEaseRadio_v%s" % VERSION)
     added = 0
     skipped = []
+    sums = []          # (sha256, rel) —— 按发布包实际文件重新生成，不拷仓库那份
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for rel in files:
+            if rel.replace("\\", "/") == SUMS_NAME:
+                continue  # 仓库那份包含被排除的开发文档条目，下面按实际文件重写
             full = os.path.join(ROOT, rel.replace("/", os.sep))
             if not os.path.isfile(full):
                 skipped.append(rel)
                 continue
-            arc = top + "/" + rel.replace("\\", "/")
-            zi = zipfile.ZipInfo.from_file(full, arc)
-            # 中文名（非 ASCII）必须标 UTF-8，否则 Windows 解压按 GBK 猜 -> 乱码
-            if not arc.isascii():
-                zi.flag_bits |= 0x800
-            zi.compress_type = zipfile.ZIP_DEFLATED
-            zi.external_attr = 0o644 << 16
             with open(full, "rb") as src:
-                zf.writestr(zi, src.read())
+                data = src.read()
+            arc = top + "/" + rel.replace("\\", "/")
+            _zip_write(zf, arc, data)
+            sums.append((hashlib.sha256(data).hexdigest(), rel.replace("\\", "/")))
             added += 1
+        sums.sort(key=lambda x: x[1])
+        body = "".join("%s  %s\n" % (h, r) for h, r in sums)
+        _zip_write(zf, top + "/" + SUMS_NAME, body.encode("utf-8"))
+        added += 1
 
     size = os.path.getsize(zpath)
     print("[打包] %s" % zpath)
@@ -118,6 +150,25 @@ def main():
         return 1
     if cjk_total != cjk_flagged:
         print("[错误] 有中文名条目缺 0x800 标志位，解压会乱码")
+        return 1
+
+    # ---- 包内 SHA256SUMS 校验：列出的 = 实际文件（缺 0 / 多 0 / 不符 0）----
+    with zipfile.ZipFile(zpath) as zf:
+        pref = top + "/"
+        actual = {n[len(pref):]: n for n in zf.namelist() if n.startswith(pref) and not n.endswith("/")}
+        listed = {}
+        for ln in zf.read(pref + SUMS_NAME).decode("utf-8").splitlines():
+            if "  " in ln:
+                h, p = ln.split("  ", 1)
+                listed[p.strip()] = h.strip()
+        missing = sorted(set(listed) - set(actual))
+        extra = sorted(set(actual) - set(listed) - {SUMS_NAME})
+        mismatch = [p for p in sorted(set(listed) & set(actual)) if p != SUMS_NAME
+                    and hashlib.sha256(zf.read(actual[p])).hexdigest() != listed[p]]
+    print("[校验] 包内 SHA256SUMS：%d 条 | 缺 %d | 多 %d | 不符 %d"
+          % (len(listed), len(missing), len(extra), len(mismatch)))
+    if missing or extra or mismatch:
+        print("[错误] 包内 SHA256SUMS 与包内文件不一致:", (missing + extra + mismatch)[:8])
         return 1
 
     # ---- 隐私检查：确认没有不该进包的文件 ----

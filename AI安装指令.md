@@ -58,11 +58,22 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 
 启动器找不到时，在 `tools\launcher_path.txt` 写一行启动器目录或 `vodka-launcher.exe` 全路径，`03-启动游戏+同步.bat` 会优先读它。
 
-### 九个 bat 的分工
+### 玩家装过别的 VISE / 整合包怎么办（安装器自动处理）
+
+不用先手动卸载。安装器检测到 runner 里已有 VISE（`vise.ini` / `vise_core.dll` / `vise-bundle.json` 任一存在，且不是本 Mod 的旧安装）时会：
+
+1. 先把原有的 `vise.ini`、`plugins\gta6-custom-radio\radio.ini`、`plugins\vise-menu-settings.json`、`plugins\vise-mnk.ini` 备份到 `<runner>\.mod_backup\<时间戳>\`，并打印 `[兼容] 检测到已有 VISE ... 将整套覆盖为 VISE 0.5.2`；
+2. 把 `plugins\` 里启用态的旧插件 `vise-menu.asi`、`vise-mnk.asi`、`vise-console.asi`、`hello.asi` 改名为 `<原名>.<时间戳>.off`（**只改名不删除**，原文件保留可回滚）——它们配 VISE 0.5.2 的 core 轻则菜单重复 / 暂停菜单「设置」串页，重则加载报错；
+3. 整套覆盖为包内 VISE 0.5.2（`vise_core.dll`、`xinput1_4.dll`、`ViceHook.dll`、`vise-luau.asi`、`vise-vfs.asi`、`profiles\`、`vise.ini` 等）；
+4. 装完如果 `plugins\` 里还有不是本包自带的 `.asi`（玩家自己的 / 别家整合包的），只列出提示、**不动它们**；进游戏异常时把可疑的那个改名加 `.off` 再试。
+
+`vise-menu-settings.json`、`vise-mnk.ini` 这类本包没有的文件不会被覆盖；玩家自己的其他 mod（`plugins\*.asi`、`scripts\*.luau`）也不受影响。
+
+### 十个 bat 的分工
 
 | 文件 | 作用 | 一键安装会跑吗 |
 |---|---|---|
-| `一键安装.bat` | 依次执行 04 → 01 → 02 | 本体 |
+| `一键安装.bat` | 依次执行 04 → 01 → 02 → 09 | 本体 |
 | `01-安装Mod.bat` | 部署 asi + Luau 脚本到 runner | ✅ 第 2 步 |
 | `02-同步歌单.bat` | 下歌 + **自动**预生成歌词（内含 05） | ✅ 第 3 步 |
 | `03-启动游戏+同步.bat` | 拉起游戏；后台补同步+生成歌词 | ❌ 需自行双击 |
@@ -71,7 +82,7 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 | `06-重抓指定歌词.bat` | 修单曲歌词（需交互输入） | ❌ 按需使用 |
 | `07-更新歌单.bat` | 换一批新歌（旧歌移到 `removed-music`） | ❌ 按需使用 |
 | `08-找回换掉的歌.bat` | 把 07 移走的歌搬回来 | ❌ 按需使用 |
-| `09-更新PC音量条配置.bat` | 把 `radio.ini` 的真实音量/键位生成给 `radio_pc.luau`（PC 音量条） | ❌ 装完建议跑一次 |
+| `09-更新PC音量条配置.bat` | 把 `radio.ini` 的真实音量/键位生成给 `radio_pc.luau`（PC 音量条） | ✅ 第 4 步（失败可单独重跑） |
 
 ---
 
