@@ -5,6 +5,11 @@ title 网易云电台 Mod - 重抓指定歌词
 call "%~dp0tools\find_python.bat" /auto
 if errorlevel 1 goto NOPY
 set "PY=%PYEXE%"
+call "%~dp0tools\ensure_deps.bat"
+if errorlevel 1 (
+  pause
+  exit /b 1
+)
 if not defined PY goto NOPY
 echo ============================================================
 echo   强制重新抓取某首歌的歌词
