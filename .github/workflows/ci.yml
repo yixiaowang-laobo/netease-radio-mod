@@ -55,4 +55,9 @@ jobs:
 
       - name: 仓库自检（含 SHA256SUMS 是否过期）
         shell: bash
+        # windows-latest 上 Python 重定向输出默认用 cp1252，print 中文会
+        # UnicodeEncodeError（脚本里已 reconfigure UTF-8，这里再兜一层）
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
         run: python tools/check_repo.py

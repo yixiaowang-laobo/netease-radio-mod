@@ -25,6 +25,26 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+
+def _force_utf8_stdout():
+    """强制 stdout/stderr 用 UTF-8。
+
+    为什么必须这么做（2026-12-17 CI 挂过一次）：
+      GitHub Actions 的 windows-latest 上，Python 重定向输出时的默认编码是
+      **cp1252**（不是 GBK 也不是 UTF-8）。脚本一 print 中文就
+      UnicodeEncodeError: 'charmap' codec can't encode characters ——
+      检查本身全过了，却因为打印崩掉而报 build failure，极难看出原因。
+    本地 Windows 是 GBK/cp936 通常不炸，所以这个问题只在 CI 暴露。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
+_force_utf8_stdout()
+
 # 隐私文件：出现在 git 索引里就是事故（.example 模板除外）
 PRIVATE_NAMES = {
     "config.json", "runner_paths.json", "sync_state.json",
