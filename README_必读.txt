@@ -1,4 +1,4 @@
-网易云电台 Mod v1.5
+网易云电台 Mod v1.5.1
 ===================
 
 效果图：docs\install-steps.png（安装流程）、docs\preview.png（游戏内效果）

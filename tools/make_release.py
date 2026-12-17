@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """打发布包：默认 K:\\全部产物归档\\YYYY-MM-DD\\其他_未分类\\NetEaseRadio_vX.Y.zip
 （本机没有 K 盘时用 --out 指定输出路径，例如：
-    python tools\\make_release.py --out "D:\\gta6\\电台mod\\网易云电台Mod_v1.5_一键安装.zip" --top 网易云电台Mod_v1.5）
+    python tools\\make_release.py --out "D:\\gta6\\电台mod\\网易云电台Mod_v1.5.1_一键安装.zip" --top 网易云电台Mod_v1.5.1）
 
 打包规则（都是踩过坑总结出来的，别改）：
   · 文件清单唯一来源 = `git -c core.quotepath=false ls-files`
@@ -23,7 +23,7 @@ import zipfile
 from datetime import date
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VERSION = "1.5"
+VERSION = "1.5.1"
 ARCHIVE_ROOT = r"K:\全部产物归档"
 
 # 发布包（给玩家的安装包）**不带开发文档**：
