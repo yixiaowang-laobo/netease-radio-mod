@@ -194,6 +194,57 @@ def load_state():
     return {"tracks": {}, "seen": []}
 
 
+def adopt_existing_files(st, music_dir, log=None):
+    """把 music 目录里存在、但 state 没登记的音频补登记进 tracks。
+
+    为什么必须补：tracks 不准会导致两个后果——
+      1. 缩池判断 len(tracks) > pool_target 失效，池子能无限膨胀；
+      2. want = pool_target - len(tracks) 偏大，把已有歌曲再下一遍（重复下载）。
+    典型成因：--restore 用 shutil.move 移回文件（保留原 mtime）但没写 state；
+             或 state 文件被删/上次运行被强杀。
+
+    已有登记的一律不动（按 file 字段比对），只补缺的。
+    返回补进来的条数。
+    """
+    tracks = st.setdefault("tracks", {})
+    if not music_dir or not os.path.isdir(music_dir):
+        return 0
+
+    known_files = set(it.get("file", "") for it in tracks.values())
+    adopted = 0
+    for fn in sorted(os.listdir(music_dir)):
+        if os.path.splitext(fn)[1].lower() not in AUDIO_EXTS:
+            continue
+        p = os.path.join(music_dir, fn)
+        if not os.path.isfile(p):
+            continue
+        stem = os.path.splitext(fn)[0]
+        if " - " in stem:
+            title, artists = stem.rsplit(" - ", 1)
+        else:
+            title, artists = stem, ""
+        key = "file:" + fn          # 合成 key：不冒充真实 song id
+        if key in tracks or fn in known_files:
+            continue
+        try:
+            mtime = os.path.getmtime(p)
+        except Exception:
+            mtime = time.time()
+        tracks[key] = {
+            "file": fn,
+            "title": title.strip(),
+            "artists": artists.strip(),
+            "ext": os.path.splitext(fn)[1].lstrip(".").lower(),
+            "br": 0,
+            "ts": mtime,
+            "adopted": True,        # 标记：来自本地扫描，非本次下载
+        }
+        adopted += 1
+    if adopted and log:
+        log.info("[修复] 有 %d 首歌只在磁盘上、没进同步状态，已补登记（不会重复下载）", adopted)
+    return adopted
+
+
 def save_state(st):
     tmp = STATE_PATH + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -214,6 +265,14 @@ def track_filename(meta, ext):
     base = ("%s - %s" % (title, artists)) if artists else title
     base = base[:70].rstrip(" .-")
     return "%s.%s" % (base or meta["id"], ext)
+
+
+def _stem_key(fn):
+    """把文件名归一成去重指纹：去掉扩展名和 () 后缀，压缩空白、统一小写。"""
+    stem = os.path.splitext(os.path.basename(fn))[0]
+    stem = re.sub(r"\s*\([0-9a-fA-F]{4}\)$", "", stem)   # 去掉 track_filename 加的 (sid) 后缀
+    stem = re.sub(r"\s+", " ", stem).strip().lower()
+    return stem
 
 
 def write_tags(path, ext, meta):
@@ -330,6 +389,12 @@ def main():
     primary, extra_dirs = dirs[0], dirs[1:]
     state = load_state()
     tracks = state["tracks"]
+
+    # 把「磁盘上有、state 没登记」的歌补进 tracks（--restore 恢复过的、state 被删过的都属这类），
+    # 否则 want 会按 0 基数算，把已经存在的歌再下一遍。
+    if dirs:
+        if adopt_existing_files(state, dirs[0], log):
+            save_state(state)
 
     # ---- --list
     if args.list:
@@ -471,9 +536,11 @@ def main():
     seen = set(state.get("seen") or [])
     in_pool = set(tracks)
     pool_files = set()
+    pool_stems = set()          # 存量歌曲的「歌名-歌手」指纹，用于兜底去重
     for fn in os.listdir(primary):
         if fn.lower().endswith(AUDIO_EXTS):
             pool_files.add(fn)
+            pool_stems.add(_stem_key(fn))
     fresh = [i for i in all_ids if i not in seen and i not in in_pool]
     if not fresh:
         log.info("歌单里 %d 首都已经导出过一轮，清空已播记录重新随机", len(all_ids))
@@ -526,6 +593,16 @@ def main():
         time.sleep(0.12)  # 轻微节流，降低取流接口被限流的概率
         ext = (meta.get("ext") or "mp3").lower()
         fname = track_filename(meta, ext)
+
+        # 兜底去重：磁盘上已有同一首歌（归一化「歌名 - 歌手」相同）就不再下一遍。
+        # 否则 fname 冲突时会被改名成 "xxx (sid).ext" 存成第二份，池子悄悄膨胀。
+        if _stem_key(fname) in pool_stems:
+            log.info("  已存在，跳过：%s — %s", meta.get("name"), meta.get("artists"))
+            if sid not in seen:
+                seen.add(sid)
+                state["seen"].append(sid)
+            continue
+
         if fname in pool_files:
             fname = "%s (%s).%s" % (os.path.splitext(fname)[0][:66], sid[-4:], ext)
         dest = os.path.join(primary, fname)
@@ -564,6 +641,7 @@ def main():
         tracks[sid] = {"file": fname, "title": meta.get("name", ""), "artists": meta.get("artists", ""),
                        "ext": ext, "br": meta.get("br", 0), "ts": time.time()}
         pool_files.add(fname)
+        pool_stems.add(_stem_key(fname))
         if sid not in seen:
             seen.add(sid)
             state["seen"].append(sid)
