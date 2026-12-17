@@ -1,0 +1,93 @@
+name: Bug 报告
+description: 装了跑不通 / 游戏里行为不对 / 报错
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        先看一眼 `README_必读.txt` 和 `AI安装指令.md`，常见问题那里多半已经有答案。
+
+        **贴日志时请先删掉自己的路径和账号信息**，别把 `tools\config.json` 的内容贴上来（里面有你的网易云 cookie）。
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: 提之前先确认
+      options:
+        - label: 我是从 README / AI安装指令.md 的步骤安装的，没跳过步骤
+          required: true
+        - label: 我用的是 GTA6 build 1.0.2.1（经 VODKA 启动）
+          required: true
+        - label: 网易云音乐 PC 客户端已登录，且正在运行
+          required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 现象
+      description: 你期望什么，实际发生了什么
+      placeholder: |
+        期望：切到「网易云电台」后应该播我自己喜欢的歌。
+        实际：轮盘里能看到这个台，选进去没声音，右下角也没歌词。
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 双击 03-启动游戏+同步.bat
+        2. 进游戏 → 上车 → 长按电台键开轮盘
+        3. 选「网易云电台」
+        4. 没声音
+    validations:
+      required: true
+
+  - type: dropdown
+    id: stage
+    attributes:
+      label: 卡在哪一步
+      description: 不确定就选「说不清」
+      options:
+        - 一键安装.bat 就报错
+        - 01-安装Mod.bat 部署失败（找不到 VODKA / 文件没过去）
+        - 02-同步歌单.bat 下不到歌
+        - 05-预生成歌词.bat 歌词不对
+        - 游戏进得去，但轮盘里没有「网易云电台」
+        - 有电台但没声音
+        - 有声音但没歌词 / 歌词对不上
+        - 键鼠快捷键没反应（= - HOME END 等）
+        - 说不清 / 其他
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Mod 版本
+      description: 看 `README_必读.txt` 第一行，或者 `tools\install_mod.py` 里的 VERSION
+      placeholder: "v1.5"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 报错原文 / 日志尾部
+      description: |
+        有报错就把 **bat 窗口里的原文** 整段贴上来（别截图，要能复制）。
+        另外可以贴 `tools\sync_radio.log` 最后 30 行。
+        **贴之前把自己的用户名、盘符路径、cookie 删掉。**
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充
+      description: 装了几个 Mod、有没有装别的电台/音频类插件、是不是双系统/双客户端
+    validations:
+      required: false

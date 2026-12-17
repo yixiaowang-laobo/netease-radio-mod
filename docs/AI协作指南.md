@@ -1,10 +1,13 @@
 # 给协作者 AI 的上手说明（AI Onboarding）
 
 > **用法**：把本仓库 clone 到本机后，对 AI 说：
-> **「读一下仓库根目录的 `AGENTS.md`，按里面的规则接手这个项目」**
+> **「读一下仓库根目录的 `AGENTS.md`（它是精简入口），再读 `docs/AGENTS.md` 完整版，按里面的规则接手这个项目」**
 >
 > `AGENTS.md` 是**硬规则摘要（必读，先读它）**；本文件是**完整接手说明**（项目全貌、每个脚本的"为什么"、网络认证细节）。
 > 两份都要读，`AGENTS.md` 优先级更高。
+>
+> 注：根目录的 `AGENTS.md` 是**精简入口**（3 条最要命的规则 + 指向完整版），
+> 完整十条铁律在 `docs/AGENTS.md`。这样分层是因为 Codex / Cursor / Claude Code 只在**仓库根目录**找 `AGENTS.md`。
 
 > 本文件是自包含的，照着做即可，不需要额外背景。
 
@@ -22,12 +25,14 @@ GTA6（Xbox 1.0.2.1 经 **VODKA** 兼容层在 Windows 运行）里的**网易�
 
 ## 1. 上手前必读（按顺序）
 
-0. `AGENTS.md`（**仓库根目录**）—— 硬规则摘要 + 十条铁律，**先读这个**
+0. `AGENTS.md`（**本目录 `docs/`，完整版**）—— 硬规则摘要 + 十条铁律，**先读这个**
+   （仓库根目录另有一份精简入口 `AGENTS.md`，只含 3 条最要命的规则 + 指向完整版）
 1. `docs/工作流.md` —— 完整工作流（安装、双机同步、协作者约定、asi 补丁、发版、踩坑）
 2. `README_必读.txt` —— 给使用者的最短说明
 3. `AI安装指令.md` —— 部署/排障步骤
-4. `tools/` 下脚本本体（`install_mod.py`、`sync_radio.py`、`localize_custom_radio.py`、`nr/*`）
-5. `SHA256SUMS.txt` —— 所有入库文件校验和（除自身）
+4. `docs/CONTRIBUTING.md` —— 从 clone 到开 PR 的操作顺序（环境准备、改完怎么验、版本号五处要一致）
+5. `tools/` 下脚本本体（`install_mod.py`、`sync_radio.py`、`localize_custom_radio.py`、`nr/*`）
+6. `SHA256SUMS.txt` —— 所有入库文件校验和（除自身）
 
 ## 2. 第一步：在本机把环境跑起来
 
