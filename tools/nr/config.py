@@ -12,7 +12,9 @@ STATE_PATH = os.path.join(APP_DIR, "radio_state.json")
 DEFAULTS = {
     "account": {"cookie": "", "uid": 0, "nickname": "", "vip": False, "vip_label": ""},
     # 歌单来源：fav=我喜欢的音乐, daily=每日推荐, all_mine=我创建的全部歌单, 或者直接写歌单数字 id
-    "playlists": ["fav"],
+    # 默认同时取 fav + daily：只取「我喜欢的音乐」的话，歌单少的账号会填不满歌曲池；
+    # 每日推荐有 ~30 首且每天刷新，能当兜底把池子慢慢补满。
+    "playlists": ["fav", "daily"],
     "quality": "exhigh",          # standard / higher / exhigh / lossless
     "volume": 0.85,
     "duck": {
@@ -41,7 +43,7 @@ DEFAULTS = {
         "music_dir": "",             # 留空 = 只按 follow_launcher 自动检测
         "follow_launcher": True,     # 跟随 VODKA 启动器配置里的 larpExe 所在 runner 目录
         "extra_music_dirs": [],      # 其它也装了电台的 runner 目录（一起同步，可选）
-        "playlists": ["fav"],   # 同上方 playlists 写法；留空则沿用 "playlists"
+        "playlists": ["fav", "daily"],   # 同上方 playlists 写法；留空则沿用 "playlists"
         "pool_tracks": 30,      # 歌曲池保持多少首（多了自动删最旧的）
         "quality": "exhigh",    # standard / higher / exhigh / lossless
     },
