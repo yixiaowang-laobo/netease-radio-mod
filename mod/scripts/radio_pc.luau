@@ -1,0 +1,338 @@
+--!nonstrict
+-- 电台音量条 / 操作提示（键盘版）
+--
+-- ===========================================================================
+-- 这个脚本解决什么问题
+-- ===========================================================================
+-- Custom Radio 插件**已经**给键盘绑好了全套键位，按下就能生效（见 radio.ini
+-- 第 90-95 / 194-198 行）：
+--       key_vol_up      = '='   音量 +
+--       key_vol_down    = '-'   音量 -
+--       key_next_track  = END   下一首
+--       key_prev_track  = HOME  上一首
+--       key_next_source = PGDN  下一个音源
+--       key_prev_source = PGUP  上一个音源
+--       key_pause       = PAUSE 暂停
+--
+-- 所以「动作层」是完整的。缺的只有**可视化**：
+--
+--   插件的音量竖条只在「电台轮盘打开 + pad_wheel_vol_up/down 手柄按键」时才绘制。
+--   radio.ini 的原注释写得很明确：
+--     "volume on the radio wheel: while the wheel is open, the configured buttons
+--      change the volume of the station playing ... A vertical bar under the song bar
+--      stays on the open wheel for vol_bar_seconds, then fades over 0.5 s."
+--   键盘的 key_vol_up/down 是**全局**绑定、不经过轮盘，所以音量数值真的变了，
+--   屏幕上却一根条都没有 —— 看起来就像按键没生效。
+--
+-- 实测证据（radio.log 14:23:31 轮盘打开 → 14:23:51 关闭）：
+--   同一时段 "custom-radio: Custom volume 85 / 80 / ... / 25 / ... / 45" 一路在变，
+--   说明键盘 = / - 在轮盘内也生效；而这段时间只有 "bar: shown/hidden"
+--   （那是 song_bar 歌曲进度条），**没有任何音量条记录** —— 缺口就在这里。
+--
+-- ===========================================================================
+-- 本脚本的职责（刻意做得很窄）
+-- ===========================================================================
+--   ★ 只补「可视化」，不碰「动作」。
+--
+--   动作全部交给插件（它是权威，且已经绑好了）。本脚本只做两件事：
+--     1. 监听同样的按键，在屏幕上画一根音量条 —— 不需要打开轮盘，按了就显示。
+--        位置、高度、停留时长、颜色都跟着 radio.ini 走，和手柄版观感一致。
+--     2. 切歌 / 换音源 / 暂停时给一行轻提示，让键鼠玩家知道操作生效了。
+--
+--   为什么不在脚本里自己调 native 改音量：插件已经在响应同一个键了，本脚本再调
+--   一次就是「一次按键走两档」（音量跳变一倍）。这类重复执行是最容易埋进去、
+--   又最难查的 bug，所以这里绝不做动作，只做显示。
+--
+-- ===========================================================================
+-- 音量数值从哪来（重要）
+-- ===========================================================================
+--   音量条必须显示**真实值**，不能自己瞎猜。插件调完音量会实时写回 radio.ini
+--   （实测：轮盘里把 Custom 从 50 降到 45，radio.ini 的 volume 就从 50 变成 45），
+--   所以 ini 是权威来源。
+--
+--   但 VISE 的 Luau 沙盒**没有文件读取 API**（vise 顶层只有 storage / native /
+--   memory / input / ui / gameui，没有 io / fs / read_file），脚本读不到 ini。
+--
+--   解法沿用项目已有的「预生成模块」模式（和 netease_lyrics_library.luau 一样）：
+--     tools/gen_radio_pc_config.py 读 radio.ini → 写 scripts/lib/radio_pc_config.luau
+--     → 本脚本 require 它。
+--   所以改了音量/键位之后，重跑 09-更新PC音量条配置.bat 就能同步过来。
+--
+--   如果那个模块缺失或是占位（return nil），本脚本退回下面的 DEFAULTS，
+--   功能照常，只是音量百分比从 45% 起算 —— 按几下就和真实值对齐了
+--   （插件按 volume_step 走，本脚本用同一个 step）。
+--
+-- ===========================================================================
+-- 键位同步
+-- ===========================================================================
+--   键位也从生成的配置里读，不在这里写死。这样用户在 radio.ini 里把
+--   key_vol_up 改成别的键，本脚本跟着变，不会出现「插件响应 A 键、脚本等 B 键」的错位。
+
+-- ---------------------------------------------------------------------------
+-- 兜底默认值：只在 radio_pc_config.luau 缺失/是占位时用到
+-- 数值和插件出厂默认一致（radio.ini 第 73 / 94 / 95 / 148 / 150 / 152 行）
+-- ---------------------------------------------------------------------------
+local DEFAULTS = {
+    custom_volume = 45,
+    game_volume = 100,
+    step = 5,
+    bar_seconds = 2.0,
+    bar_height = 0.085,
+    color = { 0.988, 0.541, 0.706 },   -- radio.ini 的 bar_color=FD8AB4
+    keys = {
+        vol_up = "=",
+        vol_down = "-",
+        next_track = "END",
+        prev_track = "HOME",
+        next_source = "PGDN",
+        prev_source = "PGUP",
+        pause = "PAUSE",
+    },
+}
+
+-- 读生成的配置；任何一步失败都退回 DEFAULTS，绝不让脚本因为配置缺失而罢工
+local CFG = DEFAULTS
+do
+    local ok, mod = pcall(require, "radio_pc_config")
+    if ok and type(mod) == "table" then
+        -- 逐字段合并，而不是整表替换：旧版生成物可能少了新加的字段
+        if type(mod.custom_volume) == "number" then CFG.custom_volume = mod.custom_volume end
+        if type(mod.game_volume) == "number" then CFG.game_volume = mod.game_volume end
+        if type(mod.step) == "number" and mod.step >= 1 then CFG.step = mod.step end
+        if type(mod.bar_seconds) == "number" then CFG.bar_seconds = mod.bar_seconds end
+        if type(mod.bar_height) == "number" then CFG.bar_height = mod.bar_height end
+        if type(mod.color) == "table" and #mod.color >= 3 then CFG.color = mod.color end
+        if type(mod.keys) == "table" then
+            for k, v in pairs(mod.keys) do
+                if type(v) == "string" and v ~= "" then
+                    CFG.keys[k] = v
+                end
+            end
+        end
+    end
+end
+
+local HINT_SECONDS = 1.2
+local KEY_REPEAT = 0.12        -- 按住不放的连发间隔（与插件轮盘的响应节奏相当）
+local FADE_SECONDS = 0.4
+
+-- 网易云电台在电台轮盘里的 station hash（插件日志 "Custom label F60CF1EA"）。
+-- 用来判断「现在听的是不是网易云电台」→ 决定音量条该读 custom_volume 还是 game_volume。
+-- 这两个音量在插件里是**两套独立的值**（radio.ini 第 73 / 150 行），混用会让条显示错值。
+local CUSTOM_STATION_HASH = 0xF60CF1EA
+
+-- 切歌 / 换音源的小提示必须是英文 ASCII：
+-- VISE 0.5.2 的 ImGui 字体没有中文字形（netease_lyrics.luau 里的注释记过这条），
+-- draw_text 传中文会画成一排豆腐块。中文含义见 README。
+--
+-- ⚠ 提示里刻意**带上键名**（"END  NEXT TRACK" 而不只是 "NEXT TRACK"）：
+--   插件的轮盘控制面板（radio.ini 的 show_controls=1）显示的是**手柄按键名**
+--   （pad_wheel_vol_up=UP / pad_wheel_next_track=B 这些），键鼠玩家照着面板按
+--   根本按不出来 —— 面板上没有任何地方告诉他键盘该按哪个键。
+--   本脚本的提示是唯一会告诉键鼠玩家的地方，所以必须把键名打出来。
+--   这也是「PC 端适配」里最容易被忽略的一环：功能早就通了，但玩家不知道。
+local function hint_for(key, label)
+    if type(key) ~= "string" or key == "" then
+        return label
+    end
+    return key .. "   " .. label
+end
+
+-- ---------------------------------------------------------------------------
+-- 状态
+-- ---------------------------------------------------------------------------
+
+-- 两个音量各存一份（0.0-1.0），不要共用一个变量：插件里 custom 和 game 是两套值，
+-- 共用一个会让「在网易云电台调到 45，切到原版电台又显示 45」这种错值出现。
+local vol_custom = CFG.custom_volume / 100.0
+local vol_game = CFG.game_volume / 100.0
+
+local bar_until = 0.0          -- 音量条消失时刻（含淡出）
+local last_key_at = 0.0        -- 连发节流
+local hint_text = nil
+local hint_until = 0.0
+local on_custom = false        -- 当前是否停在网易云电台
+local logged = {}
+
+local function clamp01(x)
+    if x < 0.0 then return 0.0 end
+    if x > 1.0 then return 1.0 end
+    return x
+end
+
+local function log_once(tag, msg)
+    if logged[tag] then return end
+    logged[tag] = true
+    pcall(vise.log, "[radio-pc] " .. msg)
+end
+
+local function is_down(key)
+    if type(key) ~= "string" or key == "" then return false end
+    local ok, r = pcall(vise.input.is_down, key)
+    return ok and r == true
+end
+
+local function just_pressed(key)
+    if type(key) ~= "string" or key == "" then return false end
+    local ok, r = pcall(vise.input.just_pressed, key)
+    return ok and r == true
+end
+
+local function show_hint(text)
+    hint_text = text
+    hint_until = vise.time.clock() + HINT_SECONDS
+end
+
+-- 现在是不是停在网易云电台？
+-- 只用 _GET_PLAYER_RADIO_STATION_HASH：它在任何地方都能调，不需要玩家在车里；
+-- 而且插件自己也是靠这个 hash 让 Custom 出现在轮盘上（日志里的 F60CF1EA 就是它）。
+local function refresh_station()
+    local ok, hash = pcall(vise.native.call, "AUDIO::_GET_PLAYER_RADIO_STATION_HASH", "->u32")
+    if ok and type(hash) == "number" then
+        on_custom = (hash == CUSTOM_STATION_HASH)
+    end
+end
+
+local function current_volume()
+    if on_custom then
+        return vol_custom
+    end
+    return vol_game
+end
+
+local function set_current_volume(v)
+    v = clamp01(v)
+    if on_custom then
+        vol_custom = v
+    else
+        vol_game = v
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- 输入：只刷新显示，绝不执行动作
+-- ---------------------------------------------------------------------------
+vise.on_tick(function()
+    local now = vise.time.clock()
+
+    -- 每 tick 读一次当前电台：玩家可能在车上随手切台，音量条必须跟着换基准值
+    refresh_station()
+
+    local up = is_down(CFG.keys.vol_up)
+    local dn = is_down(CFG.keys.vol_down)
+
+    -- 音量：按住连续走档。
+    -- ⚠ 这里**不能**调 native 改音量 —— 插件已经在响应同一个键（日志证明轮盘内外都生效），
+    --   再调一次就变成一次按键走两档。本脚本只把本地估值推进一格，让条跟上插件的实际变化。
+    if (up or dn) and now - last_key_at >= KEY_REPEAT then
+        last_key_at = now
+        local step = CFG.step / 100.0
+        set_current_volume(current_volume() + (up and step or -step))
+        bar_until = now + math.max(CFG.bar_seconds, 0.5)
+        log_once("vol", string.format(
+            "音量条已接管键盘显示（每档 %d%%；音量本身仍由插件修改，本脚本不改动作）", CFG.step))
+    end
+
+    -- 切歌 / 换音源 / 暂停：只给提示，不执行动作（插件已绑同样的键）
+    -- 提示里带上键名，让键鼠玩家知道刚才按的是什么键、下次不用再猜
+    if just_pressed(CFG.keys.next_track) then
+        show_hint(hint_for(CFG.keys.next_track, "NEXT TRACK"))
+    elseif just_pressed(CFG.keys.prev_track) then
+        show_hint(hint_for(CFG.keys.prev_track, "PREV TRACK"))
+    elseif just_pressed(CFG.keys.next_source) then
+        show_hint(hint_for(CFG.keys.next_source, "NEXT SOURCE"))
+    elseif just_pressed(CFG.keys.prev_source) then
+        show_hint(hint_for(CFG.keys.prev_source, "PREV SOURCE"))
+    elseif just_pressed(CFG.keys.pause) then
+        show_hint(hint_for(CFG.keys.pause, "PAUSE / RESUME"))
+    end
+end)
+
+-- ---------------------------------------------------------------------------
+-- 绘制
+-- ---------------------------------------------------------------------------
+vise.ui.on_hud(function()
+    local now = vise.time.clock()
+    local okv, sw, sh = pcall(vise.ui.viewport_size)
+    if not okv or type(sw) ~= "number" or sw <= 0 or type(sh) ~= "number" or sh <= 0 then
+        return
+    end
+
+    -- UI 按 1080p 基准缩放：4K 下不放大、720p 下不挤成一团。
+    -- 用高度而不是宽度做基准，因为竖条的高度是主要视觉量（16:9 / 21:9 都能对上）。
+    local s = sh / 1080.0
+    if s <= 0 then s = 1.0 end
+
+    -- ---- 音量条 ----
+    -- 位置：屏幕右侧偏下。避开三处已知 HUD：
+    --   · 轮盘歌曲进度条 bar_x=0.4350 / bar_y=0.4000（屏幕中间偏左）
+    --   · 歌词区 right_frac=0.035 / bottom_frac=0.962（右下角）
+    --   · 插件的 "正在播放" 卡片 now_playing_x=0.0165 / y=0.695（左下角）
+    -- 右侧中部是干净的。
+    local left = bar_until - now
+    if left > -FADE_SECONDS then
+        local a = 1.0
+        if left < 0.0 then
+            a = 1.0 + (left / FADE_SECONDS)
+            if a < 0.0 then a = 0.0 end
+        end
+
+        local vol = current_volume()
+        local bar_w = 10.0 * s
+        -- 高度用 radio.ini 的 vol_bar_height（占屏幕高度比），和手柄版视觉一致
+        local bar_h = sh * math.max(CFG.bar_height, 0.03)
+        local x = sw - 56.0 * s
+        local y = sh * 0.52
+
+        -- 轨道（黑底 + 圆角，和插件的竖条同风格）
+        pcall(vise.ui.draw_rect, x, y, bar_w, bar_h, 0.0, 0.0, 0.0, 0.52 * a, bar_w * 0.5)
+
+        -- 填充：从底部往上长（音量越大越高）
+        local fill_h = bar_h * vol
+        if fill_h > 0.5 then
+            local r, g, b = CFG.color[1], CFG.color[2], CFG.color[3]
+            pcall(vise.ui.draw_rect, x, y + (bar_h - fill_h), bar_w, fill_h,
+                r, g, b, 0.95 * a, bar_w * 0.5)
+        end
+
+        -- 百分比数字放在条左边，右对齐贴住条
+        local txt = string.format("%d%%", math.floor(vol * 100.0 + 0.5))
+        local tw = 0
+        local okm, mw = pcall(vise.ui.measure_text, txt)
+        if okm and type(mw) == "number" then
+            tw = mw
+        end
+        pcall(vise.ui.draw_text, x - tw - 10.0 * s, y + bar_h - 12.0 * s, txt,
+            1.0, 1.0, 1.0, 0.92 * a)
+
+        -- 标一行小字说明这是哪个音量（Custom = 网易云电台自己的音量，GAME = 原生电台音量）
+        local tag = on_custom and "CUSTOM" or "GAME"
+        local okt, tgw = pcall(vise.ui.measure_text, tag)
+        local tgw2 = (okt and type(tgw) == "number") and tgw or 0
+        pcall(vise.ui.draw_text, x - tgw2 - 10.0 * s, y - 16.0 * s, tag,
+            0.78, 0.82, 0.90, 0.80 * a)
+    end
+
+    -- ---- 切歌 / 换音源提示 ----
+    local hleft = hint_until - now
+    if hint_text and hleft > -FADE_SECONDS then
+        local a = 1.0
+        if hleft < 0.0 then
+            a = 1.0 + (hleft / FADE_SECONDS)
+            if a < 0.0 then a = 0.0 end
+        end
+        -- 居中小字，避开车名（左下）和雷达（左下/中下）
+        local okw2, tw2 = pcall(vise.ui.measure_text, hint_text)
+        local w2 = (okw2 and type(tw2) == "number") and tw2 or 0
+        pcall(vise.ui.draw_text, sw * 0.5 - w2 * 0.5, sh * 0.80, hint_text,
+            1.0, 0.72, 0.42, 0.92 * a)
+    end
+end)
+
+pcall(vise.log, string.format(
+    "[radio-pc] ready: %s / %s = 音量条（Custom %d%% / Game %d%%，每档 %d%%）；%s %s = 切歌；%s %s = 换音源；%s = 暂停（动作全部由插件执行）",
+    CFG.keys.vol_up, CFG.keys.vol_down,
+    math.floor(vol_custom * 100.0 + 0.5), math.floor(vol_game * 100.0 + 0.5), CFG.step,
+    CFG.keys.prev_track, CFG.keys.next_track,
+    CFG.keys.prev_source, CFG.keys.next_source,
+    CFG.keys.pause))

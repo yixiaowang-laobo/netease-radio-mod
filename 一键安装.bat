@@ -3,17 +3,18 @@ chcp 936 >nul
 cd /d "%~dp0"
 title 网易云电台 Mod - 一键安装
 echo ============================================================
-echo   网易云电台 Mod v1.4 - 一键安装
+echo   网易云电台 Mod v1.5 - 一键安装
 echo ============================================================
 echo.
-echo   本脚本会自动完成下面 3 步（对应 04 / 01 / 02 三个文件）：
-echo     [1/3] 装 Python 依赖     （= 04-安装Python依赖.bat）
-echo     [2/3] 部署 Mod 到 VODKA  （= 01-安装Mod.bat）
-echo     [3/3] 同步歌单 + 预生成歌词（= 02-同步歌单.bat，内含 05 的歌词功能）
+echo   本脚本会自动完成下面 4 步（对应 04 / 01 / 02 / 09 四个文件）：
+echo     [1/4] 装 Python 依赖     （= 04-安装Python依赖.bat）
+echo     [2/4] 部署 Mod 到 VODKA  （= 01-安装Mod.bat）
+echo     [3/4] 同步歌单 + 预生成歌词（= 02-同步歌单.bat，内含 05 的歌词功能）
+echo     [4/4] 生成 PC 音量条配置  （= 09-更新PC音量条配置.bat，读出 radio.ini 的音量/键位）
 echo.
 echo   不会自动做的两件事：
 echo     - 03-启动游戏+同步.bat  ：装完后请自行双击，用来启动游戏
-echo     - 06-重抓指定歌词.bat   ：只有某首歌歌词不对/缺失时才需要双击
+echo     - 06/07/08 系列        ：修歌词、换歌、找回旧歌，都在需要时才双击
 echo.
 echo   路径不用你填：会自动从 VODKA 启动器配置里找 runner；
 echo   找不到会扫描磁盘，再不行会提示你用 --target 手动指定。
@@ -30,7 +31,7 @@ echo [环境] 使用 Python：
 echo.
 
 rem ---------- 1. 依赖 ----------
-echo [1/3] 安装 Python 依赖（requests / mutagen / cryptography / pillow）...
+echo [1/4] 安装 Python 依赖（requests / mutagen / cryptography / pillow）...
 "%PY%" -m pip install --disable-pip-version-check -q requests mutagen cryptography pillow -i https://mirrors.cloud.tencent.com/pypi/simple/
 if errorlevel 1 (
   echo    腾讯云镜像失败，换清华源重试...
@@ -42,14 +43,14 @@ echo    依赖就绪。
 
 rem ---------- 2. 安装 Mod ----------
 echo.
-echo [2/3] 部署 Mod 到 VODKA runner（自动探测路径）...
+echo [2/4] 部署 Mod 到 VODKA runner（自动探测路径）...
 set PYTHONIOENCODING=gbk:replace
 "%PY%" tools\install_mod.py --yes
 if errorlevel 1 goto MODFAIL
 
 rem ---------- 3. 同步歌单 ----------
 echo.
-echo [3/3] 同步网易云歌单到游戏电台（并自动预生成歌词）...
+echo [3/4] 同步网易云歌单到游戏电台（并自动预生成歌词）...
 echo    说明：读取本机网易云音乐 PC 客户端的登录态（需已登录），
 echo          把歌曲下载进游戏电台的 music 目录。
 set "POOL="
@@ -58,6 +59,18 @@ if not defined POOL set "POOL=30"
 set PYTHONIOENCODING=gbk:replace
 "%PY%" tools\sync_radio.py --pool %POOL%
 if errorlevel 1 goto SYNCFAIL
+
+rem ---------- 4. 生成 PC 音量条配置 ----------
+rem 把 radio.ini 里的真实音量 / 键位读出来，生成 scripts\lib\radio_pc_config.luau。
+rem 不跑这一步也能用，但音量条会从脚本内置的默认值起算，第一次显示的数字不准。
+echo.
+echo [4/4] 生成 PC 音量条配置（读 radio.ini 的真实音量/键位）...
+set "PYTHONIOENCODING=gbk:replace"
+"%PY%" tools\gen_radio_pc_config.py
+if errorlevel 1 (
+  echo    [提醒] 这一步没成功，音量条仍可用但初始百分比可能不准。
+  echo           稍后可以双击 09-更新PC音量条配置.bat 重试。
+)
 
 echo.
 echo ============================================================
@@ -71,6 +84,15 @@ echo  进游戏后：
 echo   - 上车 - 打开电台轮盘 - 选「网易云电台」
 echo   - 手柄：十字键上/下 = 音量加减（所有电台生效）
 echo   - 手柄 Y = 开关右下角歌词（仅网易云电台有效）
+echo.
+echo   键鼠（PC）玩家看这里 —— 键盘键位全都可用，不用手柄：
+echo     =     音量加（屏幕上会出现音量条 + 百分比）
+echo     -     音量减
+echo     HOME  上一首      END   下一首
+echo     PGUP  上一音源    PGDN  下一音源
+echo     PAUSE 暂停/继续   INSERT 开关歌词
+echo   这些键任何时候都能按，不需要先打开电台轮盘。
+echo   （轮盘左下角那个控制面板显示的是手柄按键名，键鼠照着按是按不出来的）
 echo   - 首次打开电台会自动拨到「网易云电台」；切走再切回来从头播
 echo.
 echo  歌词说明：

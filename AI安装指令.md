@@ -1,4 +1,4 @@
-# 网易云电台 Mod v1.4 —— 交给 AI 的部署指令
+# 网易云电台 Mod v1.5 —— 交给 AI 的部署指令
 
 > **给朋友的用法**：把整个压缩包解压，把 **本文件** 连同压缩包一起发给你的 AI（WorkBuddy），
 > 然后说一句「按这个文件帮我把网易云电台装好」。AI 会自行完成安装、路径探测、账号衔接、同步歌曲和验证。
@@ -58,7 +58,7 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 
 启动器找不到时，在 `tools\launcher_path.txt` 写一行启动器目录或 `vodka-launcher.exe` 全路径，`03-启动游戏+同步.bat` 会优先读它。
 
-### 六个 bat 的分工
+### 九个 bat 的分工
 
 | 文件 | 作用 | 一键安装会跑吗 |
 |---|---|---|
@@ -69,6 +69,9 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 | `04-安装Python依赖.bat` | 装 4 个 Python 库 | ✅ 第 1 步 |
 | `05-预生成歌词.bat` | 单独重跑歌词预生成 | ⚠️ 由 02 内部调用 |
 | `06-重抓指定歌词.bat` | 修单曲歌词（需交互输入） | ❌ 按需使用 |
+| `07-更新歌单.bat` | 换一批新歌（旧歌移到 `removed-music`） | ❌ 按需使用 |
+| `08-找回换掉的歌.bat` | 把 07 移走的歌搬回来 | ❌ 按需使用 |
+| `09-更新PC音量条配置.bat` | 把 `radio.ini` 的真实音量/键位生成给 `radio_pc.luau`（PC 音量条） | ❌ 装完建议跑一次 |
 
 ---
 
@@ -224,6 +227,18 @@ python tools\sync_radio.py
 「网易云电台」由插件自己处理同样的按键。说明：原版电台没有“上一首”功能（游戏只提供下一首）；
 音量调节在车内生效（音量属于车载电台），每次 ±0.1，跨会话记住。首次按键会写 `<runner>\vise.log`
 （搜 `[radio-pad]`），可用于排错。
+
+**PC（键鼠）音量条与操作提示**（`mod\scripts\radio_pc.luau`，VISE 自动加载；配置来自生成模块 `mod\scripts\lib\radio_pc_config.luau`，由 `tools\gen_radio_pc_config.py` 读 `radio.ini` 生成，双击 `09-更新PC音量条配置.bat` 运行）：
+
+*背景（为什么需要这个脚本）*：插件其实**已经**给键盘绑好了全套键位（`radio.ini` 第 90-95 / 194-198 行）：`key_vol_up==`、`key_vol_down=-`、`key_next_track=END`、`key_prev_track=HOME`、`key_next_source=PGDN`、`key_prev_source=PGUP`、`key_pause=PAUSE`；这些是**全局绑定**，轮盘内外、车里车外都生效（`radio.log` 实测：轮盘打开期间 `Custom volume` 一路 85→25→45 变化，轮盘内按 `END` 也记录了 `next track`）。**缺的只有可视化**：插件的音量竖条只在「轮盘打开 + `pad_wheel_vol_up/down` 手柄十字键」时才画（`radio.ini` 原注释 "while the wheel is open, the configured buttons change the volume ... A vertical bar under the song bar stays on the open wheel"），键盘的 `=`/`-` 不经过轮盘 → 音量真的变了但屏幕上没有任何反馈，看起来像没生效。
+
+*本脚本只补可视化、绝不执行动作*：动作全部交给插件（它是权威且已绑好），脚本若再调一次 native 就会变成「一次按键走两档」。所以它只做两件事：① 监听同样的键，在屏幕右侧绘制竖音量条 + 百分比（位置避开轮盘进度条 `bar_x=0.4350/bar_y=0.4000`、歌词区右下角、`now_playing` 左下角卡片）；② 切歌/换音源/暂停时给一行提示，**提示里带键名**（如 `END   NEXT TRACK`）。**提示带键名是刻意设计**：轮盘左下角控制面板（`show_controls=1`）显示的是**手柄按键名**（`pad_wheel_vol_up=UP` 等），键鼠玩家照着面板按根本按不出来，本脚本的提示是唯一告诉他们键盘该按哪个键的地方。
+
+*音量数值来源*：`radio.ini` 是权威（插件调完音量会**实时写回** ini，实测 `volume` 从 `50` 变 `45`，正好等于日志最后调到的值）。但 VISE 的 Luau 沙盒**没有文件读取 API**（`vise` 顶层只有 `storage`/`native`/`memory`/`input`/`ui`/`gameui` 等，无 `io`/`fs`/`read_file`），脚本读不到 ini → 沿用项目已有的「预生成模块」模式（与 `netease_lyrics_library.luau` 相同）：`tools\gen_radio_pc_config.py` 读 ini 写 `scripts\lib\radio_pc_config.luau`，脚本 `require` 它。**`install_mod.py` 的 `GENERATED_REL` 必须包含该文件**，否则重装会用仓库占位覆盖玩家已配好的数据。模块缺失或是占位（`return nil`）时脚本退回内置默认值，功能照常，只是百分比从 45% 起算。
+
+*custom / game 两套音量分开存*：插件里 `volume`（网易云电台自己，`radio.ini` 第 73 行）和 `game_radio_volume`（游戏原生电台，第 150 行）是**两个独立值**。脚本每 tick 用 `AUDIO::_GET_PLAYER_RADIO_STATION_HASH`（签名 `->u32`）判断当前是否停在网易云电台（hash `0xF60CF1EA`，即插件日志的 `Custom label F60CF1EA`），据此选择显示哪一套，条上标 `CUSTOM` / `GAME`。**不要共用一个变量**——共用会让「在网易云调到 45，切到原版电台还显示 45」这种错值出现。
+
+*键位不写死*：全部从生成模块读，用户在 `radio.ini` 改了 `key_vol_up` 等键，重跑 `09` 即可同步，不会出现「插件响应 A 键、脚本等 B 键」的错位。UI 按屏幕**高度**缩放（`sh/1080`）而非宽度，因为竖条高度是主视觉量，16:9 / 21:9 都能对上。排错：`<runner>\vise.log` 搜 `[radio-pc]`（启动时会打印实际生效的键位与两边音量）。
 
 **歌词**（`mod\scripts\netease_lyrics.luau` + 预生成脚本 `tools\lyrics_pregen.py`，**不需要任何后台常驻进程**）：当前电台是「网易云电台」时按手柄 **Y** 或键盘 **INSERT** 打开/关闭歌词（**仅限网易云电台**；别的电台按无效；轮盘左下角控制面板最后一行显示「显示歌词 Y」），开关状态跨会话记住（默认开）。显示在**屏幕右下角**（VISE overlay 自绘）：当前句大字，已唱过的部分按本句时长从左到右染成 GTA6 霓虹粉（卡拉OK 进度），未唱部分是暗白色；下面一行是下一句（小一号半透明）；左边一条粉→橙渐变强调条，背后一块半透明深色圆角底；间奏空行/前奏时暗色预告下一句 + 下方一条细进度条（随时间填满，不会看起来像卡住）。
 歌词预生成（一次性运行，`02-同步歌单.bat` / `03-启动游戏+同步.bat` 会在同步歌单后自动调用，也可双击 `05-预生成歌词.bat`）：扫描 `<runner>\plugins\gta6-custom-radio\music` 里每首歌的标签（歌名/歌手，和游戏轮盘显示的一致），查网易云歌词（`tools\lyrics_cache.json` 缓存，开头「作词/作曲…」制作信息已过滤），用 PIL 渲染透明长条 PNG（`<runner>\scripts\lyrics\<id>_<内容指纹>_pN.png`，白字黑描边，歌词没变就复用旧图），并把**全部歌曲**的歌词时间轴 + 每行宽度 + 分页 + 歌名索引打包成一个 Luau 模块 `<runner>\scripts\lib\netease_lyrics_library.luau`。
