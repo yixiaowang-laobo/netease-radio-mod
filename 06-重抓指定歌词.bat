@@ -2,6 +2,10 @@
 chcp 936 >nul
 cd /d "%~dp0"
 title 网易云电台 Mod - 重抓指定歌词
+call "%~dp0tools\find_python.bat" /auto
+if errorlevel 1 goto NOPY
+set "PY=%PYEXE%"
+if not defined PY goto NOPY
 echo ============================================================
 echo   强制重新抓取某首歌的歌词
 echo ============================================================
@@ -26,7 +30,7 @@ echo.
 echo [处理中] 正在清除匹配「%KW%」的歌词缓存并重新抓取...
 echo.
 set PYTHONIOENCODING=gbk:replace
-python tools\lyrics_pregen.py --refetch "%KW%"
+"%PY%" tools\lyrics_pregen.py --refetch "%KW%"
 chcp 936 >nul
 if errorlevel 1 goto FAIL
 goto DONE
@@ -42,7 +46,7 @@ echo.
 echo [处理中] 正在清空全部歌词缓存并重新抓取...
 echo.
 set PYTHONIOENCODING=gbk:replace
-python tools\lyrics_pregen.py --refetch "*"
+"%PY%" tools\lyrics_pregen.py --refetch "*"
 chcp 936 >nul
 if errorlevel 1 goto FAIL
 goto DONE
@@ -64,6 +68,16 @@ echo   1) 没装 Python 3.8+（先双击 04-安装Python依赖.bat）
 echo   2) 没装依赖 pillow / requests / mutagen / cryptography
 echo   3) 网络连不上网易云
 echo.
+pause
+exit /b 1
+
+:NOPY
+echo.
+echo [错误] 没有找到 Python 3，自动下载安装也没成功。
+echo   1) 检查网络后重新双击本文件，脚本会自动下载安装
+echo   2) 或先双击 04-安装Python依赖.bat
+echo   3) 或手动装：https://www.python.org/downloads/windows
+echo      安装时务必勾选 "Add python.exe to PATH"
 pause
 exit /b 1
 

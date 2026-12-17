@@ -8,7 +8,7 @@ echo.
 echo 用法：玩家自己往 music 文件夹里拖了新歌，双击本文件即可。
 echo       脚本会先识别这些新文件（补登记），再抓它们的歌词。
 echo.
-call "%~dp0toolsind_python.bat" /auto
+call "%~dp0tools\find_python.bat" /auto
 if errorlevel 1 goto NOPY
 set "PY=%PYEXE%"
 if not defined PY goto NOPY

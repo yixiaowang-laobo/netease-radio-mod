@@ -1,7 +1,11 @@
 # 给协作者 AI 的上手说明（AI Onboarding）
 
-> 用法：把本仓库 clone 到本机后，对 AI 说：
-> **「读一下仓库里的 `docs/AI协作指南.md` 和 `docs/工作流.md`，按里面的规则接手这个项目」**
+> **用法**：把本仓库 clone 到本机后，对 AI 说：
+> **「读一下仓库根目录的 `AGENTS.md`，按里面的规则接手这个项目」**
+>
+> `AGENTS.md` 是**硬规则摘要（必读，先读它）**；本文件是**完整接手说明**（项目全貌、每个脚本的"为什么"、网络认证细节）。
+> 两份都要读，`AGENTS.md` 优先级更高。
+
 > 本文件是自包含的，照着做即可，不需要额外背景。
 
 ---
@@ -14,10 +18,11 @@ GTA6（Xbox 1.0.2.1 经 **VODKA** 兼容层在 Windows 运行）里的**网易�
 - 技术栈：Python 3.8+（`requests` / `mutagen` / `cryptography` / `pillow`）、Windows bat、VISE Luau 脚本、asi 补丁
 - 仓库：`yixiaowang-laobo/netease-radio-mod`（Private，分支 `main`）
 - 工作目录记为 `<repo>`（例：`K:\gta6\NetEaseRadio`）；runner 目录是含 `vodka.exe` 的目录（例：`D:\VODKA`）
-- 当前内部版本：**v1.4**（2026-12-16）
+- 当前内部版本：**v1.5**（2026-12-17 · 新增 PC 键鼠音量条 + 玩家自加歌识别）
 
 ## 1. 上手前必读（按顺序）
 
+0. `AGENTS.md`（**仓库根目录**）—— 硬规则摘要 + 十条铁律，**先读这个**
 1. `docs/工作流.md` —— 完整工作流（安装、双机同步、协作者约定、asi 补丁、发版、踩坑）
 2. `README_必读.txt` —— 给使用者的最短说明
 3. `AI安装指令.md` —— 部署/排障步骤
@@ -49,6 +54,11 @@ python tools\sync_radio.py                         :: 同步歌池（前提：�
 5. **测试同步别指向真实 runner 的歌池**：新 clone 的 `sync_state.json` 是空的，`sync_radio.py` 认不出已有歌曲会重新下载（同名加 `(1781)` 后缀）。要测就在隔离临时目录造假 runner
 6. **改 bat 注意编码**：`一键安装.bat` 含 `goto` 标签，**必须 GBK（chcp 936）**；`01~04-*.bat` 是 UTF-8 + `chcp 65001` 且不含标签。参见 `docs/工作流.md` §8.4
 7. **不要改换行**：`.gitattributes` 为 `* -text`（保留原始字节）；否则 `SHA256SUMS.txt` 全部对不上。若误触发过换行归一化：`git add --renormalize .` 再提交
+8. **⛔ commit 不许临时指定作者名**（2026-12-17 用户明确要求）：
+   - 一律直接 `git commit -m "..."`，**不要**用 `git -c user.name=... -c user.email=... commit`、`GIT_AUTHOR_NAME` / `GIT_COMMITTER_*` 环境变量、`--author="..."`、或临时 `git config user.name`。
+   - 提交身份只由 `git config user.name/user.email`（仓库级或全局）决定。用 `@local` 之类的假邮箱提交会让 GitHub 认不出作者、头像变成绿色默认方块、贡献图也不计数。
+   - 反面案例：本仓库历史上曾出现 `haidou <haidou@local>`（8 个）、`wangwenbo <wangwenbo@local>`（3 个）两种假身份，都是 AI 客户端用 `-c` 临时传名造成的；`-c` 不落盘，事后查 `.gitconfig` 完全看不到，极难排查。
+   - 用户需要换署名时，只在当次按其要求执行，且必须用**已在 GitHub 账号里验证过的真实邮箱**。
 
 ## 4. Git 协作流程（每个改动）
 
@@ -91,7 +101,7 @@ git push -u origin feat/<简短描述>
 
 - [ ] **游戏本体尚未下载完**（`<盘>:\gta6\游戏本体\` 夸克 6 个分卷）→ 下载完解压、配置 VODKA 启动器（生成 `%APPDATA%\app.skuza.vodka\launcher-config.json`）后，重跑 `install_mod.py --yes` 与 `sync_radio.py --list` 确认
 - [ ] **实机进游戏验证**：轮盘出现「网易云电台」、X/B 切歌、十字键上/下音量、暂停菜单「设置」不串页、**歌词 v3（离线版：Y 开关 / 右下角 overlay 显示 + 粉色进度 / 换歌对应 / 切原版电台自动隐藏 / 仅网易云电台响应 Y / LT-RT 快退快进同步 / 松手后插件 HUD 正常收起；看 `vise.log` 的 `[netease-lyrics] song:` 是否命中 entry）**
-- [ ] 一键包 v1.4 在全新机器上的首次体验（当前只在本机验证过；本机已装过）
+- [ ] 一键包 v1.5 在全新机器上的首次体验（当前只在本机验证过；本机已装过）
 - [ ] 待朋友（本文件读者）注册 GitHub 并被加为 Collaborator，接受邀请后即可 push
 
 ## 8. 收工前自检

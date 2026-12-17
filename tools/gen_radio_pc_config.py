@@ -7,14 +7,17 @@
      memory / input / ui / gameui 这些，没有 io / fs / read_file。所以
      mod/scripts/radio_pc.luau 自己**读不到** radio.ini。
 
-  2. 音量条必须显示真实值。插件会把用户调过的音量实时写回 radio.ini
-     （实测：轮盘里把 Custom 从 50 降到 45，radio.ini 的 volume 就从 50 变成 45），
-     所以 radio.ini 是权威来源。脚本若硬编码一个初值（比如 100），
-     条上显示的百分比会和实际听感完全对不上 —— 那比没有条更糟。
+  2. 音量条必须显示真实值。radio.ini 是权威来源 —— 它是**游戏启动时**插件读的那个值。
+     ⚠ 但注意：插件**不会**把游戏内调过的音量写回 ini（2026-12-17 实测纠正：
+       一次 35 分钟会话里音量 85→45，vise.log 有完整记录，而 radio.ini 的 mtime
+       始终没变、volume 仍是 90）。也就是 ini 里的值 = 「每次启动的默认音量」，
+       游戏内调整只存在内存、退出即丢。
+     所以模块里给的是启动基准值；条会从这个值开始跟着按键走，两边 step 一致就不会错位。
+     （以前这里写「插件实时写回 ini，实测 50→45」是错的，已改正。）
 
   3. 为什么不用 vise.storage 存：storage 是「用户上次在游戏里调到的位置」，
-     和 radio.ini 会出现分歧（ini 已改、storage 还是旧值）。而 ini 是插件自己
-     维护的权威配置，用它的值做基准，脚本热重载后也自然对齐，不需要额外同步。
+     和 radio.ini 会出现分歧（ini 已改、storage 还是旧值）。拿 ini 当基准更可预测：
+     重开游戏后实际音量就回到 ini 的值，条和听感天然对齐。
 
 做法：Python 侧读 ini → 写成一个 Luau 模块 → 脚本 require 它。
 和 tools/lyrics_pregen.py 生成 netease_lyrics_library.luau 是同一套模式，
@@ -126,10 +129,11 @@ def build_luau(ini):
 
     lines = []
     lines.append("-- 本文件由 tools/gen_radio_pc_config.py 从 radio.ini 生成，不要手改。")
-    lines.append("-- radio.ini 是权威来源（插件调音量时会实时写回）；改了音量/键位后")
-    lines.append("-- 重跑 09-更新PC音量条配置.bat 或 tools/gen_radio_pc_config.py 即可刷新。")
+    lines.append("-- 这里的数字是「游戏启动时的默认音量」（radio.ini 的值）；")
+    lines.append("-- 插件不会把游戏内调过的音量写回 ini，所以它不代表你上次玩到多少。")
+    lines.append("-- 改了 radio.ini 的音量/键位后，重跑 09-更新PC音量条配置.bat 即可刷新。")
     lines.append("return {")
-    lines.append("    -- 网易云电台自己的音量（0-100）：轮盘调音量时改的就是它，实测会写回 radio.ini")
+    lines.append("    -- 网易云电台自己的音量（0-100），取自 radio.ini 的 volume")
     lines.append("    custom_volume = %d," % custom)
     lines.append("    -- 游戏原生电台的音量（0-100）：当前电台不是网易云时，轮盘调的是它")
     lines.append("    game_volume = %d," % game)

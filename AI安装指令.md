@@ -10,7 +10,7 @@
 
 > 效果预览：`docs/preview.png`（游戏内电台轮盘 + 右下角滚动歌词）、`docs/install-steps.png`（4 步安装流程，标出哪两步是自动的）。安装完成后可以用这两张图跟用户确认「是不是这个效果」。
 
-1. 解压压缩包到任意目录（路径别太长，不要放 C://Program Files）
+1. 解压压缩包到任意目录（路径别太长，不要放 C:\\Program Files）
 2. 确认本机**网易云音乐 PC 客户端已登录**，且 GTA6 + VODKA 已装好（runner 目录里有 `vodka.exe`）
 3. 双击 **`一键安装.bat`** → 按提示输入歌曲数（直接回车 = 30 首，输入 100 = 装满 100 首）
    - 自动装 Python 依赖 → 自动探测 runner 并部署 Mod → 自动同步歌单
@@ -134,7 +134,7 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 ## 3. 包里有什么
 
 ```
-网易云电台Mod_v1.4/
+网易云电台Mod_v1.5/
 ├─ AI安装指令.md          ← 本文件，先读它
 ├─ README_必读.txt         ← 人类速览版
 ├─ mod/                    ← VISE + Custom Radio 的完整干净文件（music\ 为空）
@@ -234,7 +234,7 @@ python tools\sync_radio.py
 
 *本脚本只补可视化、绝不执行动作*：动作全部交给插件（它是权威且已绑好），脚本若再调一次 native 就会变成「一次按键走两档」。所以它只做两件事：① 监听同样的键，在屏幕右侧绘制竖音量条 + 百分比（位置避开轮盘进度条 `bar_x=0.4350/bar_y=0.4000`、歌词区右下角、`now_playing` 左下角卡片）；② 切歌/换音源/暂停时给一行提示，**提示里带键名**（如 `END   NEXT TRACK`）。**提示带键名是刻意设计**：轮盘左下角控制面板（`show_controls=1`）显示的是**手柄按键名**（`pad_wheel_vol_up=UP` 等），键鼠玩家照着面板按根本按不出来，本脚本的提示是唯一告诉他们键盘该按哪个键的地方。
 
-*音量数值来源*：`radio.ini` 是权威（插件调完音量会**实时写回** ini，实测 `volume` 从 `50` 变 `45`，正好等于日志最后调到的值）。但 VISE 的 Luau 沙盒**没有文件读取 API**（`vise` 顶层只有 `storage`/`native`/`memory`/`input`/`ui`/`gameui` 等，无 `io`/`fs`/`read_file`），脚本读不到 ini → 沿用项目已有的「预生成模块」模式（与 `netease_lyrics_library.luau` 相同）：`tools\gen_radio_pc_config.py` 读 ini 写 `scripts\lib\radio_pc_config.luau`，脚本 `require` 它。**`install_mod.py` 的 `GENERATED_REL` 必须包含该文件**，否则重装会用仓库占位覆盖玩家已配好的数据。模块缺失或是占位（`return nil`）时脚本退回内置默认值，功能照常，只是百分比从 45% 起算。
+*音量数值来源*：`radio.ini` 是权威 —— 它是**游戏启动时**插件读的那个值。⚠ 但插件**不会**把游戏内调过的音量写回 ini（2026-12-17 实测纠正：一次 35 分钟会话里音量 85→45，`vise.log` 有完整记录，而 `radio.ini` 的 mtime 始终没变、`volume` 仍是 90）。即 ini 里的值 = 「每次启动的默认音量」，游戏内调整只存在内存、退出即丢；所以模块里的数字是启动基准值，条从它开始跟着按键走、两边 `step` 一致就不会错位（以前这里写「实时写回、实测 50→45」是错的，已改正）。VISE 的 Luau 沙盒**没有文件读取 API**（`vise` 顶层只有 `storage`/`native`/`memory`/`input`/`ui`/`gameui` 等，无 `io`/`fs`/`read_file`），脚本读不到 ini → 沿用项目已有的「预生成模块」模式（与 `netease_lyrics_library.luau` 相同）：`tools\gen_radio_pc_config.py` 读 ini 写 `scripts\lib\radio_pc_config.luau`，脚本 `require` 它。**`install_mod.py` 的 `GENERATED_REL` 必须包含该文件**，否则重装会用仓库占位覆盖玩家已配好的数据。模块缺失或是占位（`return nil`）时脚本退回内置默认值，功能照常，只是百分比从 45% 起算。
 
 *custom / game 两套音量分开存*：插件里 `volume`（网易云电台自己，`radio.ini` 第 73 行）和 `game_radio_volume`（游戏原生电台，第 150 行）是**两个独立值**。脚本每 tick 用 `AUDIO::_GET_PLAYER_RADIO_STATION_HASH`（签名 `->u32`）判断当前是否停在网易云电台（hash `0xF60CF1EA`，即插件日志的 `Custom label F60CF1EA`），据此选择显示哪一套，条上标 `CUSTOM` / `GAME`。**不要共用一个变量**——共用会让「在网易云调到 45，切到原版电台还显示 45」这种错值出现。
 
