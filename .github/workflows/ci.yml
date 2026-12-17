@@ -1,0 +1,63 @@
+name: repo-check
+
+# 只做「客观可判定」的检查，不做主观格式审查。
+# 检查逻辑在 tools/check_repo.py，本地跑的是同一份 —— 不要在 yml 里另写一套。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repo-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    # Windows runner：.bat 是 GBK 编码，Linux 上的 python 读出来会乱码 / 换行判定全错
+    runs-on: windows-latest
+    timeout-minutes: 10
+
+    steps:
+      # ⚠ 这一 step 必须在 checkout 之前。
+      # Windows 版 Git 默认 core.autocrlf=true，会把 CRLF 改成 LF，
+      # 那样 SHA256SUMS.txt 会全线对不上 —— 而且报错信息完全看不出是这个原因。
+      # 第一层保护是仓库的 .gitattributes(`* -text`)；这里是第二层。
+      # 放在 checkout 之后就晚了（那时文件已经落地了）。
+      - name: 关闭换行转换（必须在 checkout 之前）
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.safecrlf false
+
+      - uses: actions/checkout@v4
+        with:
+          # check_repo.py 靠 `git ls-files` 判断清单；浅克隆足够，但要能跑 git 命令
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 环境信息
+        shell: bash
+        run: |
+          python --version
+          git --version
+          echo "已跟踪文件数: $(git ls-files | wc -l)"
+          echo "工作区状态: $(git status --porcelain | wc -l) 个改动（应为 0）"
+
+      - name: 仓库自检（含 SHA256SUMS 是否过期）
+        shell: bash
+        # windows-latest 上 Python 重定向输出默认用 cp1252，print 中文会
+        # UnicodeEncodeError（脚本里已 reconfigure UTF-8，这里再兜一层）
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: python tools/check_repo.py

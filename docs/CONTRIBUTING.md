@@ -1,0 +1,135 @@
+# 参与开发
+
+> **本文件只讲「从 clone 到开 PR」的操作顺序。**
+> 所有硬性规则（提交身份、不许擅自推送、不入库清单、编码换行、每个脚本"为什么不能那样做"）
+> **统一在 [`AGENTS.md`](AGENTS.md)（完整版）里**，不在这里重复 —— 两处写同一件事，必然会漂移，最后没人知道该信哪个。
+>
+> 一句话版本：**读完 `AGENTS.md` 再动手。** 用 AI 的话，第一句对它说：
+> 「读一下仓库根目录的 `AGENTS.md`（精简入口），再读 `docs/AGENTS.md` 完整版，按里面的规则接手这个项目。」
+
+---
+
+## 0. 这是给谁看的
+
+- **玩家**：不用看这里。去读 [`README_必读.txt`](../README_必读.txt)。
+- **想改代码的人**：往下看。
+- **AI 客户端（Claude Code / Cursor / Codex 等）**：根目录 `AGENTS.md`（精简入口）会被自动读取，完整版在 `docs/AGENTS.md`；本文件是给人看的操作稿。
+
+## 1. 本机依赖
+
+| 需要 | 版本 | 备注 |
+|---|---|---|
+| Python | 3.8+ | `python -c "import sys;assert sys.version_info>=(3,8)"` 判断，**别用 `where python`**（微软商店占位符会误判） |
+| Git | 任意近期版 | |
+| GTA6 | build 1.0.2.1 | 经 **VODKA** 兼容层在 Windows 跑 |
+| 网易云音乐 PC 客户端 | 已登录且在运行 | 脚本读它的 cookie，不碰你的密码 |
+
+Python 库（`04-安装Python依赖.bat` 就是干这个的）：
+
+```bat
+python -m pip install requests mutagen cryptography pillow
+```
+
+## 2. 环境准备
+
+```bat
+git clone git@github.com:yixiaowang-laobo/netease-radio-mod.git
+cd netease-radio-mod
+python tools\install_mod.py --find      :: 看它探测到的 VODKA 目录对不对
+```
+
+`--find` 没找到就手动指：
+
+```bat
+python tools\install_mod.py --target "D:\你的VODKA目录" --yes
+```
+
+> **`<repo>` vs `<runner>`**：本仓库是**源**，VODKA 目录里的 `plugins\`、`scripts\` 是 `install_mod.py`
+> 部署出来的**产物**。**永远改源、再重新部署**，不要直接改产物（`AGENTS.md` 铁律 4）。
+
+## 3. 改完之后
+
+```bat
+:: 语法
+python -m py_compile tools\*.py tools\nr\*.py
+
+:: 重新部署到 VODKA（改过 mod\ 或 tools\ 必做）
+python tools\install_mod.py --yes
+
+:: 仓库有文件增删改 -> 必须重算校验和
+python tools\make_sums.py
+
+:: 看状态
+git status -sb
+```
+
+**要升版本号的话，五个地方要一致**（漏一处就会出「bat 标题写 v1.4、实际是 v1.5」这种事故，踩过）：
+
+1. `tools/install_mod.py` 的 `VERSION`
+2. `tools/make_release.py` 的 `VERSION`
+3. `01-安装Mod.bat` 的标题行
+4. `README_必读.txt` 首行
+5. `AI安装指令.md` 里的示例目录名
+
+## 4. 提 PR
+
+1. 从 `main` 开分支：`git checkout -b feat/xxx` 或 `fix/xxx`
+2. 提交：`git commit -m "..."`（**什么都不加，别指定作者名** —— 见 `AGENTS.md` 铁律 1）
+3. 推送：`git push -u origin feat/xxx`
+4. 开 PR。**PR 描述会被模板自动填好**，照着勾完 checklist 再提交
+5. 合并后删掉远程分支
+
+> 提交信息格式不强制，但历史上有惯例，跟着写比较一致：
+> `feat(lyrics): ...`、`fix(radio): ...`、`docs: ...`、`chore(release): ...`，
+> 冒号后面直接写中文，一句话说清改了什么。
+
+## 5. 项目结构速查
+
+```
+<repo>/
+├─ AGENTS.md              ← 精简入口（10 行壳）：3 条最要命的规则 + 指向 docs/AGENTS.md
+├─ README_必读.txt         ← 给玩家的最短说明
+├─ AI安装指令.md           ← 给 AI 执行的完整部署步骤（压缩包版也用它）
+├─ 一键安装.bat            ← 10 个 bat 必须留在根目录（靠 %~dp0 定位 tools\）
+├─ 01~09-*.bat
+├─ SHA256SUMS.txt         ← 所有入库文件的校验和（make_sums.py 生成）
+├─ .github/               ← CI、PR 模板、issue 表单、dependabot
+├─ mod/                   ← 源：VISE 插件 + Luau 脚本 + 汉化产物
+│   ├─ plugins/gta6-custom-radio/   （radio.ini 里全是游戏内行为参数，改前先读指南）
+│   ├─ scripts/                     （*.luau；歌词 PNG 是生成物，不入库）
+│   └─ tools/                       （vise-manage.py、luau 静态校验器）
+├─ tools/                 ← 安装器、同步、歌词生成、发版打包、自检
+│   └─ nr/                （网易云 API 客户端：api / cookie / config / discover）
+└─ docs/                  ← 开发文档都在这里
+    ├─ AGENTS.md          ← ★ 完整版硬规则（十条铁律）
+    ├─ README.md          ← GitHub 首页（GitHub 原生支持 docs/README.md）
+    ├─ AI协作指南.md       ← 自包含接手说明
+    ├─ 工作流.md           ← 双机同步、asi 流程、发版、踩坑
+    ├─ CONTRIBUTING.md    ← 本文件
+    ├─ CHANGELOG.md
+    └─ *.png              ← 示意图
+```
+
+> **两个不能挪的东西：**
+> 1. **根目录的 bat** —— 每个都用 `%~dp0`（自身所在目录）拼 `tools\` 路径，移进子目录会全部失效。
+> 2. **根目录的 `AGENTS.md`** —— Codex / Cursor / Claude Code 只在仓库根找它。完整版在 `docs/AGENTS.md`，
+>    根目录这份是精简壳，**改规则时两边都要同步**。
+
+## 6. 哪些文件绝对不能提
+
+已在 `.gitignore`，**不要 `git add -f` 绕过**：
+
+| 文件 | 里面有什么 |
+|---|---|
+| `tools/config.json` | 你的网易云 cookie |
+| `tools/sync_state.json` | 本机歌曲池状态 |
+| `tools/runner_paths.json` | 本机路径 |
+| `tools/*.log` | 运行日志 |
+| `music/` | 歌池（1GB+，且是版权内容，不分发） |
+| `__pycache__/` `*.pyc` | 垃圾 |
+
+## 7. 不确定的事
+
+- **"为什么这里要这么写"** → 先看对应文件的 **docstring / 注释**。项目里大量"不能那样做"的结论都写在代码顶上，`AGENTS.md` §2 有一张必读清单表。
+- **"我这样改行不行"** → 开个 issue 或 draft PR 问，别闷头改完再提。
+- **不碰的东西**：GitHub 登录态（Edge cookie 是 App-Bound `v20` 加密）、`.asi` 的十六进制直改、别人机器的 `runner_paths.json`。理由都在 `AGENTS.md`。

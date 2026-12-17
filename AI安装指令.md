@@ -137,18 +137,29 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 网易云电台Mod_v1.5/
 ├─ AI安装指令.md          ← 本文件，先读它
 ├─ README_必读.txt         ← 人类速览版
+├─ 一键安装.bat            ← 新手只要这一个（10 个 bat 都在根目录）
+├─ 01-安装Mod.bat          ← 以下为手动兜底
+├─ 02-同步歌单.bat
+├─ 03-启动游戏+同步.bat
+├─ 04-安装Python依赖.bat
+├─ 05-预生成歌词.bat
+├─ 06-重抓指定歌词.bat
+├─ 07-更新歌单.bat
+├─ 08-找回换掉的歌.bat
+├─ 09-更新PC音量条配置.bat
 ├─ mod/                    ← VISE + Custom Radio 的完整干净文件（music\ 为空）
 ├─ tools/
 │   ├─ install_mod.py      ← 安装器（自动探测路径，你直接运行它）
 │   ├─ sync_radio.py       ← 歌曲同步器（自动跟随探测到的 runner）
 │   ├─ start_game.py       ← 后台同步 + 启动启动器
+│   ├─ find_python.bat     ← 找 Python（找不到就自动下载装）
 │   ├─ config.example.json ← 脱敏配置模板（账户和路径都留空）
 │   └─ nr/                 ← api.py / client_cookie.py / config.py / discover.py / __init__.py
-├─ 01-安装Mod.bat          ← 手动兜底
-├─ 02-同步歌单.bat
-├─ 03-启动游戏+同步.bat
-└─ 04-安装Python依赖.bat
+└─ docs/                   ← 示意图 + 工作流 / 开发文档
 ```
+
+> **bat 必须留在根目录。** 每个 bat 都用 `%~dp0`（自身所在目录）拼 `tools\` 路径，
+> 挪进子目录会全部失效。整理目录时别动它们。
 
 `mod\plugins\gta6-custom-radio\radio.ini` 已配好：电台名=网易云电台、随机播放、游戏原生音频引擎、台标 `logo.png`，**菜单文案已汉化**。不用再改电台配置。
 
