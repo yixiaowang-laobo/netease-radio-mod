@@ -155,7 +155,7 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 │   ├─ find_python.bat     ← 找 Python（找不到就自动下载装）
 │   ├─ config.example.json ← 脱敏配置模板（账户和路径都留空）
 │   └─ nr/                 ← api.py / client_cookie.py / config.py / discover.py / __init__.py
-└─ docs/                   ← 示意图 + 工作流 / 开发文档
+└─ docs/                   ← 示意图（preview.png / install-steps.png）
 ```
 
 > **bat 必须留在根目录。** 每个 bat 都用 `%~dp0`（自身所在目录）拼 `tools\` 路径，

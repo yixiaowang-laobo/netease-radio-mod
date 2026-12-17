@@ -73,6 +73,10 @@ git status -sb
 4. `README_必读.txt` 首行
 5. `AI安装指令.md` 里的示例目录名
 
+### 打玩家发布包（纯净版）的规则
+
+给玩家的安装包**不带任何开发文档**：`tools/make_release.py` 的 `EXCLUDE_FILES`（`AGENTS.md`、`docs/AGENTS.md`、`docs/AI协作指南.md`、`docs/工作流.md`、`docs/踩坑记录.md`、`docs/CONTRIBUTING.md`、`docs/README.md`、`docs/CHANGELOG.md`）+ `EXCLUDE_PREFIXES`（`.github/`）+ `is_release_file()` 过滤；**新增开发文档必须同步加进 `EXCLUDE_FILES`**；玩家文档（`README_必读.txt` / `AI安装指令.md`）不要引用被排除的文件。完整打包与校验步骤见 `工作流.md` §7。
+
 ## 4. 提 PR
 
 1. 从 `main` 开分支：`git checkout -b feat/xxx` 或 `fix/xxx`

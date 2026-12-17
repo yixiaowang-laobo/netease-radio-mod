@@ -28,6 +28,8 @@
 
 **另外：根目录 10 个 `.bat` 不要移动。** 它们都用 `%~dp0`（自身所在目录）拼 `tools\` 路径，移进子目录会全部失效。
 
+**给玩家的发布包（纯净版）不带开发文档**：打包走 `tools/make_release.py` 的 `is_release_file()`（`EXCLUDE_FILES` / `EXCLUDE_PREFIXES`），**新增开发文档要同步加进 `EXCLUDE_FILES`**，玩家文档不要引用被排除的文件（详见 `docs/工作流.md` §7）。
+
 ---
 
 ## 接下来读什么

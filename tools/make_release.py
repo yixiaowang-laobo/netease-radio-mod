@@ -19,6 +19,31 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VERSION = "1.5"
 ARCHIVE_ROOT = r"K:\全部产物归档"
 
+# 发布包（给玩家的安装包）**不带开发文档**：
+#   · 根 AGENTS.md / docs 下的 AGENTS、AI协作指南、工作流、踩坑记录、CONTRIBUTING、README、CHANGELOG
+#   · .github/（CI、issue/PR 模板、dependabot）
+# 保留：README_必读.txt（玩家）、AI安装指令.md（给 AI 的部署指令）、docs/*.png（玩家文档引用的示意图）、
+#       mod/docs/*（上游 VISE 自带文档）、mod/licenses/*、SHA256SUMS.txt（包内校验用）
+EXCLUDE_FILES = {
+    "AGENTS.md",
+    "docs/AGENTS.md",
+    "docs/AI协作指南.md",
+    "docs/工作流.md",
+    "docs/踩坑记录.md",
+    "docs/CONTRIBUTING.md",
+    "docs/README.md",
+    "docs/CHANGELOG.md",
+}
+EXCLUDE_PREFIXES = (".github/",)
+
+
+def is_release_file(rel):
+    """这个仓库文件要不要进玩家安装包。"""
+    r = rel.replace("\\", "/")
+    if r in EXCLUDE_FILES:
+        return False
+    return not any(r.startswith(pre) for pre in EXCLUDE_PREFIXES)
+
 
 def git_files():
     """返回 (含中文的原样路径列表)。用 -z 避免引号转义问题。"""
@@ -43,6 +68,8 @@ def main():
     if not files:
         print("[错误] git ls-files 没返回任何文件")
         return 1
+    skipped_dev = [f for f in files if not is_release_file(f)]
+    files = [f for f in files if is_release_file(f)]
 
     top = "NetEaseRadio_v%s" % VERSION
     added = 0
@@ -69,6 +96,8 @@ def main():
     print("       %d 条目, %.2f MB" % (added, size / 1048576.0))
     if skipped:
         print("[提示] 跳过 %d 个（git 索引有但磁盘无）：%s" % (len(skipped), skipped[:5]))
+    if skipped_dev:
+        print("[发布包] 按规则排除 %d 个开发文档：%s" % (len(skipped_dev), skipped_dev[:8]))
 
     # ---- 自检 ----
     bad_crc = 0

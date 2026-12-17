@@ -22,6 +22,7 @@ GTA6（Xbox 1.0.2.1 经 **VODKA** 兼容层在 Windows 运行）里的**网易�
 - 仓库：`yixiaowang-laobo/netease-radio-mod`（Private，分支 `main`）
 - 工作目录记为 `<repo>`（例：`K:\gta6\NetEaseRadio`）；runner 目录是含 `vodka.exe` 的目录（例：`D:\VODKA`）
 - 当前内部版本：**v1.5**（2026-12-17 · 新增 PC 键鼠音量条 + 玩家自加歌识别）
+- 玩家发布包（纯净版）：**不带任何开发文档** —— `tools/make_release.py` 的 `is_release_file()` 过滤 `EXCLUDE_FILES`（`AGENTS.md`、`docs/` 下 7 份开发文档）与 `.github/`；保留 `README_必读.txt`、`AI安装指令.md`、`docs/*.png`、`mod/docs`、`mod/licenses`、`SHA256SUMS.txt`。新增开发文档要同步加进排除表；玩家文档不要引用被排除文件（详见 `工作流.md` §7）
 
 ## 1. 上手前必读（按顺序）
 
