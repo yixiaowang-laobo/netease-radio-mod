@@ -6,7 +6,7 @@
   游戏内效果（电台轮盘 + 右下角歌词）：docs\preview.png
 
 【最简单的用法：双击「一键安装.bat」】
-1. 把整个压缩包解压到任意目录（不要放 C://Program Files 里面）。
+1. 把整个压缩包解压到任意目录（不要放 C:\Program Files 里面）。
 2. 确认本机已装并登录「网易云音乐 PC 客户端」。
 3. 双击「一键安装.bat」，按提示直接回车或输入歌曲数量（30 / 100）。
    它会自动装依赖 -> 探测 VODKA runner 并安装 Mod -> 同步你的歌单。
@@ -69,10 +69,29 @@
 歌词由 05-预生成歌词.bat 预先打包进脚本（同步歌单时自动跑），不需要后台服务）。
 某首歌歌词不对或没歌词时，双击 06-重抓指定歌词.bat，输入歌名或歌手名（支持中文）重新抓一次即可。
 
-【开始前需要】
-1. 本机已装并登录「网易云音乐 PC 客户端」（脚本直接复用它的登录态，不用扫码）。
-2. Python 3.8+ —— 没装也不用管：双击「一键安装.bat」会自动下载并安装（优先走国内镜像，约 26MB，十几秒下完）。
-3. 黑胶 VIP 音质最好；非 VIP 也能用，部分歌可能只能试听而被跳过。
+【开始前需要（除了这个包，本机还得有什么）】
+
+  必须有：
+  1. GTA6 游戏本体 —— 能正常进游戏，版本 build 1.0.2.1
+     （包里 VISE 锁定了 target_build=1.0.2.1，版本不对插件不会加载）
+  2. VODKA 启动器 —— 安装器的唯一判据是「那个目录里有 vodka.exe」
+     注意：runner 目录 ≠ 游戏本体目录（游戏里是 game_scarlett_master.exe）
+  3. 网易云音乐 PC 客户端，并且已经在本机登录过 ★最关键★
+     脚本直接复用它的登录态（读 %LOCALAPPDATA%\Netease\CloudMusic 下的 Cookies），
+     不用扫码。包里不含任何歌曲、也不含任何账号信息。
+  4. Windows 10 / 11 64 位（VISE 是 windows-x64；登录态解密走 Windows DPAPI）
+  5. 磁盘空间：歌曲池 100 首约 1.1 GB（装在 runner 的 plugins\gta6-custom-radio\music）
+
+  不用管：
+  - Python 3.8+ —— 没装会自动下载并静默安装（优先国内镜像，约 26MB，十几秒下完；
+    只装给当前用户，不需要管理员权限）
+  - requests / mutagen / cryptography / pillow —— 一键安装或 04 会自动装好
+  - VISE —— 已经打包在 mod\ 里了（vise_core.dll 0.5.2 + xinput1_4.dll + ViceHook.dll
+    + vise-luau.asi + vise-vfs.asi），不需要另外去下
+  - ffmpeg / 任何解码器 —— 不需要，全程纯 Python
+  - 管理员权限 —— 不需要（前提：别把包解压到 C:\Program Files）
+  - 黑胶 VIP —— 不是必需。有 VIP 音质最好；非 VIP 也能用，
+    部分歌可能只能试听而被跳过（默认不播试听片段）。
 
 【包里有什么】
 - AI安装指令.md   —— 给 AI 看的完整部署步骤（核心）
