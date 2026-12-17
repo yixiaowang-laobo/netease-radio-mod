@@ -33,16 +33,19 @@
 --   所以 LT/RT 不会再拖动歌曲）。偏移量作用在绘制时间上：t + cfg.offset（正 = 歌词提前/加快）。
 -- 位置 / 大小：单独一个模块 `scripts/lib/netease_lyrics_settings.luau` 管（storage 持久化 +
 --   游戏「设置 → 显示（Display）标签页末尾」的「歌词」分区）；本脚本只读 cfg.font / cfg.right /
---   cfg.bottom / cfg.offset / cfg.show。**没有 F8 面板、也没有键盘快捷键**：大小和位置只在设置里调。
+--   cfg.bottom / cfg.offset / cfg.show。**没有 F8 面板**：大小和位置只在设置里调；
+--   键盘只有 INSERT 一个键（开关歌词），不改字号/位置。
 --   字号只是缩放预渲染的 46px 长条 PNG，放大到 1.4 以上会略微发虚。
 -- 长度：单行歌词最长不超过屏宽的 MAX_LINE_FRAC（超出的行自动缩小到刚好放下），避免长句铺满屏幕。
 -- 数据：scripts/lib/netease_lyrics_library.luau 由 tools/lyrics_pregen.py 预生成（全部歌曲的时间轴 +
 --   每行宽度 + 分页 + 查表索引），换歌/换歌单后重新运行预生成（05-预生成歌词.bat / 同步歌单时自动跑）。
--- 开关：当前电台是「网易云电台」（hash 0xF60CF1EA）时按手柄 Y 打开/关闭，仅限网易云电台；
---       状态存 vise.storage 的 lyrics_on（默认开，跨会话记住）。
+-- 开关：当前电台是「网易云电台」（hash 0xF60CF1EA）时按手柄 Y 或键盘 INSERT 打开/关闭，
+--       仅限网易云电台；状态存 vise.storage 的 lyrics_on（默认开，跨会话记住）。
+--       INSERT 走 vise.input.just_pressed（VISE 键盘轮询，支持 "INSERT"/"INS" 友好名）。
 
 local CUSTOM_HASH = 0xF60CF1EA
 local STORAGE_LABEL_KEY = "lyrics_label_id"   -- 上次识别到的歌曲文字标签 id（热重载后直接命中）
+local TOGGLE_KEY = "INSERT"     -- 键盘开关歌词的键（VISE 友好名；"INS" 也行）
 local PROBE_INTERVAL = 0.15     -- 完整歌曲名探测间隔（秒）
 local PAUSE_STALL = 0.5         -- MISC::GET_GAME_TIMER 在墙钟上停走超过这么久 = 游戏暂停（暂停菜单/加载）
 local LABEL_BUF_SIZE = 256      -- VISE::_GET_TEXT_LABEL 输出缓冲（最大 255 字节）
@@ -107,6 +110,7 @@ local state = {
     away_s = 0.0,       -- 不在网易云电台且游戏未暂停的累计秒数（只用于日志）
     font_dir = 0,       -- LT/RT 当前按住方向（-1 减慢 / +1 加快 / 0 无）
     font_at = 0.0,      -- 上次调 LT/RT 的时间（按住时按 KEY_REPEAT 重复）
+    toggle_at = 0.0,    -- 上次开关歌词的时间（Y / INSERT 的 0.3s 防抖）
     draw_fail = false,
     hud_err = false,
     lib_missing = false,
@@ -397,8 +401,29 @@ vise.on_tick(function(dt)
         end
     end
 
-    -- Y 键开关歌词：只在网易云电台生效（状态交给设置模块，设置页里的「显示歌词」开关同步）
-    if state.on_custom and vise.input.pad_just_pressed("Y") then
+    -- 开关歌词：手柄 Y 或键盘 INSERT（只在网易云电台生效）
+    -- 状态交给设置模块，设置页里的「显示歌词」开关同步。
+    -- 键盘轮询用 pcall 包住：老版本 VISE 没有 just_pressed 时不能把整个脚本带崩。
+    -- 加 0.3s 防抖：手柄 Y 和 INSERT 在同一帧被读到、或某版本 just_pressed 不严格去重时，
+    -- 不至于连翻两次（翻两次等于没按）。
+    local toggled = false
+    if state.on_custom then
+        local hit = false
+        local ok_y, y = pcall(vise.input.pad_just_pressed, "Y")
+        if ok_y and y then
+            hit = true
+        else
+            local ok_k, down = pcall(vise.input.just_pressed, TOGGLE_KEY)
+            if ok_k and down then
+                hit = true
+            end
+        end
+        if hit and (now - (state.toggle_at or 0.0) > 0.3) then
+            state.toggle_at = now
+            toggled = true
+        end
+    end
+    if toggled then
         if type(cfg.set_show) == "function" then
             pcall(cfg.set_show, not cfg.show)
         else
@@ -435,7 +460,8 @@ vise.on_tick(function(dt)
         state.font_dir = dir
     end
 
-    -- 字号 / 位置只在游戏「设置 → 显示 → 歌词」分区里调（没有键盘快捷键、没有 F8 面板）
+    -- 字号 / 位置只在游戏「设置 → 显示 → 歌词」分区里调（没有 F8 面板；
+    -- 键盘 INSERT 只负责开关歌词，不调字号/位置）
 
     -- 设置模块每帧：处理「设置行需要重建」
     if type(cfg.tick) == "function" then
