@@ -50,6 +50,8 @@
 | `tools/sync_radio.py` | 只有「不存在/下架/无版权/不可播放/VIP/试听」才拉黑；CDN 403 是可重试的 |
 | `tools/nr/client_cookie.py` | 读 `%LOCALAPPDATA%\Netease\CloudMusic\webapp91x64\Cookies` |
 | `tools/nr/discover.py` | runner 判定只认目录里有 `vodka.exe` |
+| `tools/nr/upgrade.py` | 版本记录写在 **runner** 目录（`.mod_install.json`），不写包目录；`profiles/` 绝不能当残留删（VISE 运行时必需）；新增迁移只往 `MIGRATIONS` 追加，不动老逻辑 |
+| `tools/install_mod.py` | `_skip_generated` 只在**目标已存在**时才跳过，否则全新安装会永久缺文件（v1.3 升级没歌词就是这个 bug）；`install_to` **只增不删** |
 | `mod/scripts/netease_lyrics.luau` | 歌词**不能**用 VISE 的 ImGui 画中文（无字形）→ 走 PIL 预渲染 PNG；**不要**定时调 `_FIND_ENTITY_RADIO_SONG_TEXT`（会让 HUD 收不起来）；**不要**用 `_TEXT_LABEL_TO_STRING`（传 hash 会崩） |
 | `tools/lyrics_pregen.py` | 输出 `<runner>\scripts\lyrics\*.png` + `lib\netease_lyrics_library.luau`；仓库里那份只是占位，`install_mod.py` 的 `GENERATED_REL` 会跳过不覆盖 |
 | `mod/plugins/gta6-custom-radio/radio.ini` | 大量游戏内行为参数，改之前先读 `AI协作指南.md` §6 |
