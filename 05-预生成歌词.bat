@@ -1,25 +1,33 @@
 @echo off
-chcp 65001 >nul
+chcp 936 >nul
 cd /d "%~dp0tools"
 echo ============================================================
-echo  é¢„ç”Ÿæˆç½‘æ˜“äº‘ç”µå°æ­Œè¯ï¼ˆæ­Œè¯å›¾ç‰‡ + æ­Œè¯åº“ï¼Œä¸€æ¬¡æ€§è¿è¡Œï¼‰
+echo  Ô¤Éú³ÉÍøÒ×ÔÆµçÌ¨¸è´Ê£¨¸è´ÊÍ¼Æ¬ + ¸è´Ê¿â£¬Ò»´ÎÐÔÔËÐÐ£©
 echo ============================================================
 echo.
-python --version >nul 2>&1
-if errorlevel 1 (
-  echo [é”™è¯¯] æ²¡æœ‰æ‰¾åˆ° Pythonã€‚è¯·å…ˆå®‰è£… Python 3.8+ å¹¶å‹¾é€‰ Add to PATHã€‚
-  echo.
-  pause
-  exit /b 1
-)
+call "%~dp0tools\find_python.bat" /auto
+if errorlevel 1 goto NOPY
+set "PY=%PYEXE%"
+if not defined PY goto NOPY
 if not exist lyrics_pregen.py (
-  echo [é”™è¯¯] æ‰¾ä¸åˆ° tools\lyrics_pregen.pyï¼Œè¯·ç¡®è®¤åŽ‹ç¼©åŒ…è§£åŽ‹å®Œæ•´ã€‚
+  echo [´íÎó] ÕÒ²»µ½ tools\lyrics_pregen.py£¬ÇëÈ·ÈÏÑ¹Ëõ°ü½âÑ¹ÍêÕû¡£
   echo.
   pause
   exit /b 1
 )
-python lyrics_pregen.py
+set PYTHONIOENCODING=gbk:replace
+"%PY%" lyrics_pregen.py
 echo.
-echo è¯´æ˜Žï¼šåŒæ­¥æ­Œå•ï¼ˆ02/03ï¼‰æ—¶ä¼šè‡ªåŠ¨è·‘ä¸€æ¬¡ï¼›æ¢è¿‡æ­Œã€æˆ–æƒ³é‡æ–°æ‹‰æ­Œè¯æ—¶å†åŒå‡»æœ¬æ–‡ä»¶å³å¯ã€‚
-echo é¢„ç”Ÿæˆå®Œè¿›æ¸¸æˆï¼šç”µå°ä¸ºã€Œç½‘æ˜“äº‘ç”µå°ã€æ—¶æŒ‰æ‰‹æŸ„ Y é”® æ‰“å¼€/å…³é—­å³ä¸‹è§’æ­Œè¯ï¼ˆç²‰å­—è¿›åº¦+ä¸‹ä¸€å¥é¢„è§ˆï¼‰ã€‚
-timeout /t 3 >nul
+echo ËµÃ÷£ºÍ¬²½¸èµ¥£¨02/03£©Ê±»á×Ô¶¯ÅÜÒ»´Î£»»»¹ý¸è¡¢»òÏëÖØÐÂÀ­¸è´ÊÊ±ÔÙË«»÷±¾ÎÄ¼þ¼´¿É¡£
+echo Ô¤Éú³ÉÍê½øÓÎÏ·£ºµçÌ¨Îª¡¸ÍøÒ×ÔÆµçÌ¨¡¹Ê±°´ÊÖ±ú Y ¼ü ´ò¿ª/¹Ø±ÕÓÒÏÂ½Ç¸è´Ê£¨·Û×Ö½ø¶È+ÏÂÒ»¾äÔ¤ÀÀ£©¡£
+pause
+exit /b 0
+
+:NOPY
+echo.
+echo [´íÎó] Ã»ÓÐÕÒµ½ Python 3£¬×Ô¶¯ÏÂÔØ°²×°Ò²Ã»³É¹¦¡£
+echo   1) ¼ì²éÍøÂçºóÖØÐÂË«»÷±¾ÎÄ¼þ£¬½Å±¾»á×Ô¶¯ÏÂÔØ°²×°
+echo   2) »òÊÖ¶¯×°£ºhttps://www.python.org/downloads/windows/
+echo      °²×°Ê±Îñ±Ø¹´Ñ¡ "Add python.exe to PATH"
+pause
+exit /b 1

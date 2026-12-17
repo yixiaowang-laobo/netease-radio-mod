@@ -20,29 +20,23 @@ echo   找不到会扫描磁盘，再不行会提示你用 --target 手动指定。
 echo ------------------------------------------------------------
 echo.
 
-rem ---------- 0. 找 Python ----------
-set "PY="
-where python >nul 2>nul
-if not errorlevel 1 set "PY=python"
-if not defined PY (
-  where py >nul 2>nul
-  if not errorlevel 1 set "PY=py"
-)
-if not defined PY goto NOPY
-%PY% --version >nul 2>&1
+rem ---------- 0. 找 Python（找不到就自动下载安装）----------
+call "%~dp0tools\find_python.bat" /auto
 if errorlevel 1 goto NOPY
+set "PY=%PYEXE%"
+if not defined PY goto NOPY
 echo [环境] 使用 Python：
-%PY% --version
+"%PY%" --version
 echo.
 
 rem ---------- 1. 依赖 ----------
 echo [1/3] 安装 Python 依赖（requests / mutagen / cryptography / pillow）...
-%PY% -m pip install --disable-pip-version-check -q requests mutagen cryptography pillow -i https://mirrors.cloud.tencent.com/pypi/simple/
+"%PY%" -m pip install --disable-pip-version-check -q requests mutagen cryptography pillow -i https://mirrors.cloud.tencent.com/pypi/simple/
 if errorlevel 1 (
   echo    腾讯云镜像失败，换清华源重试...
-  %PY% -m pip install --disable-pip-version-check -q requests mutagen cryptography pillow -i https://pypi.tuna.tsinghua.edu.cn/simple/
+  "%PY%" -m pip install --disable-pip-version-check -q requests mutagen cryptography pillow -i https://pypi.tuna.tsinghua.edu.cn/simple/
 )
-%PY% -c "import requests, mutagen, cryptography, PIL" >nul 2>&1
+"%PY%" -c "import requests, mutagen, cryptography, PIL" >nul 2>&1
 if errorlevel 1 goto DEPFAIL
 echo    依赖就绪。
 
@@ -50,7 +44,7 @@ rem ---------- 2. 安装 Mod ----------
 echo.
 echo [2/3] 部署 Mod 到 VODKA runner（自动探测路径）...
 set PYTHONIOENCODING=gbk:replace
-%PY% tools\install_mod.py --yes
+"%PY%" tools\install_mod.py --yes
 if errorlevel 1 goto MODFAIL
 
 rem ---------- 3. 同步歌单 ----------
@@ -62,7 +56,7 @@ set "POOL="
 set /p "POOL=    要多少首？直接回车=30 首，想装满就输入 100："
 if not defined POOL set "POOL=30"
 set PYTHONIOENCODING=gbk:replace
-%PY% tools\sync_radio.py --pool %POOL%
+"%PY%" tools\sync_radio.py --pool %POOL%
 if errorlevel 1 goto SYNCFAIL
 
 echo.
@@ -89,13 +83,20 @@ echo ============================================================
 pause
 exit /b 0
 
-:NOPY
 echo.
-echo [错误] 没有找到 Python 3（需要 3.8 或更高版本）。
-echo  1) 即将打开官网下载页 https://www.python.org/downloads/
-echo  2) 安装时务必勾选最下方的 "Add python.exe to PATH"
-echo  3) 装完重新双击本文件即可。
-start "" "https://www.python.org/downloads/"
+echo [错误] 没有找到 Python 3，自动下载安装也没成功。
+echo.
+echo  可能的原因：
+echo   1) 网络不通，下不到官方安装包
+echo   2) 电脑安全软件拦截了静默安装
+echo.
+echo  手动装法（两步）：
+echo   1) 打开 https://www.python.org/downloads/windows/
+echo   2) 下载 Windows installer (64-bit)，安装时务必勾选
+echo      最下方的 "Add python.exe to PATH"
+echo  装完重新双击本文件即可，脚本会自动找到它。
+echo.
+if not "%NOPY_OPEN%"=="0" start "" "https://www.python.org/downloads/windows/"
 pause
 exit /b 1
 
@@ -103,7 +104,7 @@ exit /b 1
 echo.
 echo [错误] Python 依赖安装失败（requests / mutagen / cryptography / pillow）。
 echo  检查网络后重试，或手动运行：
-echo  python -m pip install requests mutagen cryptography pillow -i https://mirrors.cloud.tencent.com/pypi/simple/
+echo  "%PY%" -m pip install requests mutagen cryptography pillow -i https://mirrors.cloud.tencent.com/pypi/simple/
 pause
 exit /b 1
 
@@ -118,7 +119,7 @@ echo   3) 本压缩包所在目录及其父目录
 echo   4) 所有本地磁盘浅层扫描（跳过系统目录）
 echo.
 echo  手动指定方法（把路径换成你自己的 VODKA 目录）：
-echo    python tools\install_mod.py --target "D://你的VODKA目录" --yes
+echo    "%PY%" tools\install_mod.py --target "D:\你的VODKA目录" --yes
 echo  然后重新双击本文件。
 echo.
 echo  提示：VODKA 目录就是里面有 vodka.exe 的那个文件夹，

@@ -12,7 +12,7 @@
 2. 确认本机**网易云音乐 PC 客户端已登录**，且 GTA6 + VODKA 已装好（runner 目录里有 `vodka.exe`）
 3. 双击 **`一键安装.bat`** → 按提示输入歌曲数（直接回车 = 30 首，输入 100 = 装满 100 首）
    - 自动装 Python 依赖 → 自动探测 runner 并部署 Mod → 自动同步歌单
-   - 没装 Python 时会自动打开 python.org 下载页（安装时勾选 `Add python.exe to PATH`，装完重新双击）
+   - **没装 Python 不用手动下载**：脚本会自动下载官方安装包并静默安装（优先国内镜像，约 26MB / 十几秒），只装给当前用户、不需要管理员权限
 4. 双击 `03-启动游戏+同步.bat`（或手动开 VODKA 启动器）→ 上车 → 电台轮盘 → 「网易云电台」
    - 歌词在同步歌单时会自动预生成（全部歌曲的歌词时间轴打包进 `<runner>\scripts\lib\netease_lyrics_library.luau` + 歌词长条图 `<runner>\scripts\lyrics\*.png`），**不需要任何后台服务**；之后在游戏里电台为「网易云电台」时按手柄 **Y** 开关歌词。换过歌后可双击 `05-预生成歌词.bat` 重新生成。
 
@@ -132,7 +132,12 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 
 ### 第 1 步：确认 Python 环境
 
-运行 `python --version`，需要 Python 3.8+。若没有，先安装 Python（勾选 Add to PATH），再装依赖：
+运行 `python --version`，需要 Python 3.8+。若没有，**直接执行 `一键安装.bat` 或任一 bat**，它们会自动下载安装（Python 3.12.10，只装当前用户），装完自动继续。
+
+> 判定 Python 一律走 `tools\find_python.bat`，它会按 `py -3` → `python -c` 实跑校验 → 注册表 → 常见安装路径 的顺序找。
+> **不要用 `where python` 判断**：微软商店会在 `%LOCALAPPDATA%\Microsoft\WindowsApps\` 放一个 `python.exe` 假占位符（`AppInstallerPythonRedirector.exe`），`where` 会命中它，而它执行时退出码 49、不输出任何东西，容易被误判成「没装 Python」。
+
+若已确定 Python 存在，只补依赖：
 
 ```
 python -m pip install requests mutagen cryptography pillow -i https://mirrors.cloud.tencent.com/pypi/simple/
@@ -244,7 +249,7 @@ profiles\, scripts\, tools\, mods\, licenses\
 
 ## 6. 给 AI 的执行清单
 
-- [ ] 确认 Python 与三个依赖可用
+- [ ] 确认 Python 与四个依赖可用（`requests` / `mutagen` / `cryptography` / `PIL`；注意包名是 `pillow`，模块名是 `PIL`）
 - [ ] `python tools\install_mod.py --find` 看探测结果（路径因机器而异）
 - [ ] `python tools\install_mod.py --yes` 安装；若探测不到，问使用者路径后 `--target`
 - [ ] 确认使用者网易云客户端已登录（必要时改 `client_cookie.py` 的版本目录）
