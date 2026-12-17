@@ -34,7 +34,24 @@ DJ_NAME = "dj-index.lsix"
 
 def find_runner():
     """定位 VODKA runner 目录（找带 plugins\\gta6-custom-radio 的那一层）。"""
-    cands = [r"D:\VODKA", os.path.abspath(os.path.join(os.path.dirname(__file__), "..")), os.getcwd()]
+    cands = [
+        r"D:\VODKA",
+        r"D:\gta6\VODKA",
+        os.path.abspath(os.path.join(os.path.dirname(__file__), "..")),
+        os.getcwd(),
+    ]
+    # tools/runner_paths.json 里记过 runner 路径也一起试（install_mod --find 写进去的）
+    try:
+        import json
+        rp = os.path.join(os.path.dirname(__file__), "runner_paths.json")
+        if os.path.isfile(rp):
+            d = json.load(open(rp, encoding="utf-8"))
+            if isinstance(d, dict):
+                for v in d.values():
+                    if isinstance(v, str) and v not in cands:
+                        cands.append(v)
+    except Exception:
+        pass
     for c in cands:
         if os.path.isdir(os.path.join(c, "plugins", "gta6-custom-radio")):
             return c
