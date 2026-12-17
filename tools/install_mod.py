@@ -25,11 +25,17 @@ if HERE not in sys.path:
 from nr import discover  # noqa: E402
 
 MOD_DIR = os.path.join(os.path.dirname(HERE), "mod")
-VERSION = "1.4"
+VERSION = "1.5"
 
-# 这些是「运行时由 tools\lyrics_pregen.py 预生成」的文件：仓库里只放占位（给校验器/打包用），
+# 这些是「运行时由 tools\ 下的脚本预生成」的文件：仓库里只放占位（给校验器/打包用），
 # 安装时不能拿占位覆盖 runner 里已经生成好的真数据。
-GENERATED_REL = {os.path.normcase(os.path.join("scripts", "lib", "netease_lyrics_library.luau"))}
+#   netease_lyrics_library.luau  <- tools\lyrics_pregen.py（歌词库）
+#   radio_pc_config.luau         <- tools\gen_radio_pc_config.py（音量条的音量/键位）
+# ⚠ 新增生成文件必须同步加到这里，否则重装一次就把玩家已经配好的数据抹成占位了。
+GENERATED_REL = {
+    os.path.normcase(os.path.join("scripts", "lib", "netease_lyrics_library.luau")),
+    os.path.normcase(os.path.join("scripts", "lib", "radio_pc_config.luau")),
+}
 
 
 def _skip_generated(dirpath, names):

@@ -1,0 +1,78 @@
+@echo off
+chcp 936 >nul
+cd /d "%~dp0"
+set "PYTHONIOENCODING=gbk:replace"
+title 更新PC音量条配置 - 网易云电台 Mod
+
+echo ============================================================
+echo  更新 PC 音量条配置
+echo ============================================================
+echo.
+echo  这个工具把 radio.ini 里的真实音量 / 键位读出来，
+echo  生成 scripts\lib\radio_pc_config.luau 给音量条脚本用。
+echo.
+echo  什么时候需要跑：
+echo    - 第一次安装之后（一定要跑一次，否则音量条从 45%% 起算）
+echo    - 在游戏里调过音量之后（插件会把新值写回 radio.ini）
+echo    - 改过 radio.ini 里的 key_vol_up / key_vol_down 等键位之后
+echo    - 换成新的电脑 / 新的 runner 目录之后
+echo.
+echo  不跑也能用：音量条会从内置默认值起算，按几下就和真实值对齐，
+echo  只是第一次显示的数字可能不准。
+echo.
+
+call "%~dp0tools\find_python.bat" /auto
+if errorlevel 1 goto NOPY
+set "PY=%PYEXE%"
+if not defined PY goto NOPY
+
+if not exist "tools\gen_radio_pc_config.py" (
+  echo [错误] 找不到 tools\gen_radio_pc_config.py，请确认压缩包完整。
+  echo.
+  pause
+  exit /b 1
+)
+
+echo ------------------------------------------------------------
+echo [探测] 正在寻找 VODKA runner 目录...
+echo.
+"%PY%" tools\gen_radio_pc_config.py
+if errorlevel 1 goto FAIL
+
+echo.
+echo ============================================================
+echo  完成
+echo ============================================================
+echo  重启游戏（或重新载入脚本）后，进车里按 = / - 就能看到音量条了。
+echo.
+echo  键位对照（都来自 radio.ini，改 ini 后重跑本工具即可同步）：
+echo    =        音量加
+echo    -        音量减
+echo    HOME     上一首
+echo    END      下一首
+echo    PGUP     上一音源
+echo    PGDN     下一音源
+echo    PAUSE    暂停 / 继续
+echo.
+echo  注意：这些键的动作是插件自己执行的，本工具和音量条脚本都不重复执行，
+echo        所以不会出现「按一下走两档」。
+echo.
+pause
+exit /b 0
+
+:FAIL
+echo.
+echo [失败] 生成没有成功，请把上面的报错发出来。
+echo.
+pause
+exit /b 1
+
+:NOPY
+echo.
+echo [错误] 没找到 Python 3（自动下载安装也没成功）。
+echo   1) 先双击根目录的「04-安装Python依赖.bat」自动下载安装
+echo   2) 或手动装：https://www.python.org/downloads/windows/
+echo      安装时务必勾选 "Add python.exe to PATH"
+echo.
+pause
+exit /b 1
