@@ -21,7 +21,7 @@ GTA6（Xbox 1.0.2.1 经 **VODKA** 兼容层在 Windows 运行）里的**网易�
 - 技术栈：Python 3.8+（`requests` / `mutagen` / `cryptography` / `pillow`）、Windows bat、VISE Luau 脚本、asi 补丁
 - 仓库：`yixiaowang-laobo/netease-radio-mod`（Private，分支 `main`）
 - 工作目录记为 `<repo>`（例：`K:\gta6\NetEaseRadio`）；runner 目录是含 `vodka.exe` 的目录（例：`D:\VODKA`）
-- 当前内部版本：**v1.5**（2026-12-17 · 新增 PC 键鼠音量条 + 玩家自加歌识别）
+- 当前内部版本：**v1.5.1**（2026-12-18 · 小版本：补丁 14 自行车/头盔电台兼容、歌词底边 0.78；版本号三段规则：补丁/修 bug/小更新只升第三位）
 - 玩家发布包（纯净版）：**不带任何开发文档** —— `tools/make_release.py` 的 `is_release_file()` 过滤 `EXCLUDE_FILES`（`AGENTS.md`、`docs/` 下 7 份开发文档）与 `.github/`；保留 `README_必读.txt`、`AI安装指令.md`、`docs/*.png`、`mod/docs`、`mod/licenses`、`SHA256SUMS.txt`。新增开发文档要同步加进排除表；玩家文档不要引用被排除文件（详见 `工作流.md` §7）
 
 ## 1. 上手前必读（按顺序）
@@ -107,7 +107,7 @@ git push -u origin feat/<简短描述>
 
 - [ ] **游戏本体尚未下载完**（`<盘>:\gta6\游戏本体\` 夸克 6 个分卷）→ 下载完解压、配置 VODKA 启动器（生成 `%APPDATA%\app.skuza.vodka\launcher-config.json`）后，重跑 `install_mod.py --yes` 与 `sync_radio.py --list` 确认
 - [ ] **实机进游戏验证**：轮盘出现「网易云电台」、X/B 切歌、十字键上/下音量、暂停菜单「设置」不串页、**歌词 v3（离线版：轮盘打开时 Y/INSERT 开关 / 右下角 overlay 显示 + 粉色进度 / 换歌对应 / 切原版电台自动隐藏 / 轮盘里 LT-RT 歌词速度微调（换歌复位） / 松手后插件 HUD 正常收起；看 `vise.log` 的 `[netease-lyrics] song:` 是否命中 entry）**
-- [ ] 一键包 v1.5 在全新机器上的首次体验（当前只在本机验证过；本机已装过）
+- [ ] 一键包 v1.5.1 在全新机器上的首次体验（当前只在本机验证过；本机已装过）
 - [ ] 待朋友（本文件读者）注册 GitHub 并被加为 Collaborator，接受邀请后即可 push
 
 ## 8. 收工前自检

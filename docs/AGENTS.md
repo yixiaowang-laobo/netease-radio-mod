@@ -45,6 +45,7 @@
 - **给玩家的发布包不带任何开发文档。** `tools/make_release.py` 的 `EXCLUDE_FILES`（`AGENTS.md`、`docs/AGENTS.md`、`docs/AI协作指南.md`、`docs/工作流.md`、`docs/踩坑记录.md`、`docs/CONTRIBUTING.md`、`docs/README.md`、`docs/CHANGELOG.md`）+ `EXCLUDE_PREFIXES`（`.github/`）+ `is_release_file(rel)` 过滤；**不要**用裸 `git ls-files` 全量打包。
 - **保留**：`README_必读.txt`、`AI安装指令.md`、`docs/*.png`（示意图）、`mod/docs/*`、`mod/licenses/*`、`SHA256SUMS.txt`、`mod/`、`tools/`、全部 bat。
 - **新增开发文档必须同步加进 `EXCLUDE_FILES`**；玩家文档（`README_必读.txt` / `AI安装指令.md`）不要引用被排除的文件。
+- **版本号用三段 `vX.Y.Z`**（用户 2026-12-18 要求）：新功能 / 大改动升次版本（v1.5 → v1.6），**补丁 / 修 bug / 小更新只升第三位**（v1.5 → v1.5.1）；改完版本号六处一起改（`tools/install_mod.py`、`tools/make_release.py`、`01-安装Mod.bat`、`一键安装.bat`、`README_必读.txt`、`AI安装指令.md`），`check_repo.py` 会校验；CHANGELOG 按版本加条目。
 - 打包后必须校验：zip 条目 = 过滤后 `git ls-files`（缺/多 0）、`testzip` OK、包内哈希对 `SHA256SUMS` 0 失败（**包内 `SHA256SUMS.txt` 由 `make_release.py` 按发布包实际文件重写，不拷仓库那份**）、隐私/生成物残留 0、开发文档残留 0；并解压到临时目录冒烟（`py` 语法、工具 `--help`、`install_mod.py --find`）。详见 `工作流.md` §7。
 
 ## 2. 判断"当前行为什么这样"之前的必读清单
@@ -86,7 +87,7 @@ git log --oneline -5
 python tools\check_repo.py
 ```
 
-它查 5 项：`SHA256SUMS.txt` 是否过期、所有 `.py` 能否编译、`.bat` 是否合规（GBK + CRLF + `chcp 936` + 无控制字符）、隐私文件是否误入库、版本号是否一致。全过才输出「全部通过」。
+它查 5 项：`SHA256SUMS.txt` 是否过期、所有 `.py` 能否编译、`.bat` 是否合规（GBK + CRLF + `chcp 936` + 无控制字符）、隐私文件是否误入库、版本号是否一致（六处，支持 `vX.Y.Z` 小版本号）。全过才输出「全部通过」。
 > 本地和 CI 跑的是同一份脚本（`.github/workflows/ci.yml`）。**别在 yml 里另写一套检查逻辑** —— 两套必然漂移。
 > `--fast` 跳过 `SHA256SUMS` 重算（只读，不改工作区）。
 

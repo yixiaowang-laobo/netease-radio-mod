@@ -182,9 +182,9 @@ def check_private():
         record(True, "隐私文件未入库", "✓")
 
 
-# ---- 5. 版本号五处一致 ----
+# ---- 5. 版本号六处一致 ----
 def read_first_version(path):
-    """从文件里抠第一个 vX.Y 或 VERSION = "X.Y"。"""
+    """从文件里抠第一个 vX.Y 或 vX.Y.Z，或 VERSION = "X.Y[.Z]"。"""
     full = os.path.join(ROOT, path.replace("/", os.sep))
     if not os.path.isfile(full):
         return None
@@ -199,7 +199,7 @@ def read_first_version(path):
     m = re.search(r'VERSION\s*=\s*"([\d.]+)"', text)
     if m:
         return m.group(1)
-    m = re.search(r"v(\d+\.\d+)", text)
+    m = re.search(r"v(\d+\.\d+(?:\.\d+)?)", text)
     return m.group(1) if m else None
 
 
@@ -208,7 +208,9 @@ def check_version():
         "tools/install_mod.py": None,
         "tools/make_release.py": None,
         "01-安装Mod.bat": None,
+        "一键安装.bat": None,
         "README_必读.txt": None,
+        "AI安装指令.md": None,
     }
     found = {}
     for p in sources:

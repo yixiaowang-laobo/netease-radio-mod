@@ -271,10 +271,23 @@ MIGRATIONS = {
 
 
 def plan_steps(from_version):
-    """给定来源版本，返回要跑的步骤列表。全新安装不跑迁移。"""
+    """给定来源版本，返回要跑的步骤列表。全新安装不跑迁移。
+
+    版本号是「主.次[.修订]」：小版本（1.5.1）没有单独写迁移时，回退到同一次版本（1.5）的迁移，
+    再不行回退到主版本（1）。这样加小版本号不用给每个修订号复制一份迁移。
+    """
     if not from_version:
         return []
-    return MIGRATIONS.get(from_version, [])
+    key = str(from_version).strip()
+    if key in MIGRATIONS:
+        return MIGRATIONS[key]
+    parts = key.split(".")
+    while len(parts) > 1:
+        parts = parts[:-1]
+        cand = ".".join(parts)
+        if cand in MIGRATIONS:
+            return MIGRATIONS[cand]
+    return []
 
 
 def run_migration(runner, from_version, to_version, mod_dir):
