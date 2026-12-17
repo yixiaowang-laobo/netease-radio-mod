@@ -20,11 +20,11 @@ r"""GTA6 Custom Radio 插件补丁工具：菜单汉化 + 稳定性补丁（原�
   4. 稳定期 fresh 门限 80ms -> 400ms（cave；修偶现吞键）
   5. pause_row::install 入口 ret（撤暂停菜单「网络电台设置」入口，修设置串页）
   6. shuffle 键响应禁用（je→jmp）：控制面板「显示歌词 Y」行借用 shuffle 绑定（radio.ini pad_shuffle=Y）
-  7. 电台时钟续播禁用（jbe→jmp）：首次打开 / 从别的电台切回网易云电台时歌曲从头播（歌词从 0 对上）
-  8. 快进快退禁用（seek_by 入口 ret）：LT/RT 与键盘 O/U 不再快进快退（LT/RT 改归歌词字号）
-  9. （已撤销）控制面板隐藏「快进 / 快退」两行 —— 现在复用成「放大歌词 RT / 缩小歌词 LT」两行
+  7. 电台时钟续播禁用（jbe→jmp）：离开期间的电台时钟不再补进度（切回时的行为由补丁 11/13 接管：换新歌从头播）
+  8. 快进快退禁用（seek_by 入口 ret）：LT/RT 与键盘 O/U 不再快进快退（LT/RT 改归歌词速度微调）
+  9. （已撤销）控制面板隐藏「快进 / 快退」两行 —— 现在复用成「加快歌词 RT / 减慢歌词 LT」两行
  10. 歌曲进度条两端的 LT/RT 提示隐藏（fm::hud::triggers 两个实例化入口 ret）
- 11. 切到网易云电台（含切走再切回）时歌曲从头播：恢复块 target 归零（需 radio.ini radio_clock=1）
+ 11. 恢复块 target 归零（需 radio.ini radio_clock=1；补丁 13 之后恢复块永远走「换下一首」，这条留作 length==0 兜底）
  12. （已撤销）取消恢复块「离开 >= 3 秒」门槛 —— 会导致换歌分支每轮循环重复进入、歌曲不停切换
  13. 切到网易云电台时换一首新歌从头播：永远走「换下一首」分支（jb → NOP）+ 溢出量清零（shuffle=1 → 随机新歌）
 """
@@ -677,7 +677,7 @@ def apply_all(data):
     #         ... if (src->seek(target)) { played = target; np_pos_ = played; ... } }
     #   编译为 VA 0x180090bf5 `4D 03 F0`(add r14, r8；r14=target)。改成 `45 31 F6`(xor r14d,r14d)
     #   → target=0 → src->seek(0)、played=0 → 回到网易云电台时歌曲从头播（需 radio.ini radio_clock=1）。
-    #   歌词脚本在 on_custom false→true 时把 t 归零，两边一起从 0 开始，播放中累积的偏差每次切回都清零。
+    #   歌词脚本在 probe 认到歌曲标签 id 变化（换歌）时把 t 归零，两边一起从 0 开始。
     RESUME_OFF = 0x8FFF5   # VA 0x180090bf5
     resume_restart = False
     if bytes(new[RESUME_OFF:RESUME_OFF + 3]) == b"\x4d\x03\xf0":
@@ -718,8 +718,8 @@ def apply_all(data):
     print("  稳定期 fresh 门限补丁: %s" % ("80ms -> 400ms（偶现吞键修复）" if fresh_fixed else "未应用（字节不匹配）"))
     print("  暂停菜单入口补丁: %s" % ("已禁用 pause_row::install（设置串页修复）" if pause_disabled else "未应用（字节不匹配/插件版本可能已变）"))
     print("  shuffle 键禁用补丁: %s" % ("已禁用（控制面板「显示歌词 Y」行借用 shuffle 绑定）" if shuffle_disabled else "未应用（字节不匹配/插件版本可能已变）"))
-    print("  电台时钟续播禁用补丁: %s" % ("已禁用（首次打开/切回网易云电台都从头播）" if clock_disabled else "未应用（字节不匹配/插件版本可能已变）"))
-    print("  快进快退禁用补丁: %s" % ("已禁用 seek_by（LT/RT 与键盘 O/U 不再快进快退；LT/RT 改归歌词字号）" if seek_disabled else "未应用（字节不匹配/插件版本可能已变）"))
+    print("  电台时钟续播禁用补丁: %s" % ("已禁用（切回改由补丁 11/13 接管：换新歌从头播）" if clock_disabled else "未应用（字节不匹配/插件版本可能已变）"))
+    print("  快进快退禁用补丁: %s" % ("已禁用 seek_by（LT/RT 与键盘 O/U 不再快进快退；LT/RT 改归歌词速度微调）" if seek_disabled else "未应用（字节不匹配/插件版本可能已变）"))
     print("  进度条 LT/RT 提示隐藏: %d/2 处" % trig_disabled)
     print("  切到网易云电台从头播补丁: %s" % ("已应用（恢复块 target 归零；需 radio_clock=1）" if resume_restart else "未应用（字节不匹配/插件版本可能已变）"))
     print("  切到网易云换新歌从头播补丁: %s" % ("已应用（永远走换下一首分支 + 溢出量清零；shuffle=1 → 随机新歌）" if next_on_resume else "未应用（字节不匹配/插件版本可能已变）"))

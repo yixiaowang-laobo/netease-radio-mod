@@ -7,6 +7,9 @@
 --      （原本速度）开始，只对当前这一首歌有效（轮盘打开时 RT = 加快 / LT = 减慢，微调用）。
 --   2. 在游戏「设置 → 显示（Display）标签页最末尾」注册一个 Lyrics 分区
 --      （VISE 原生 Game UI：vise.gameui.settings）。
+--      ⚠ 当前**暂时屏蔽**（M.SETTINGS_UI_ENABLED = false）：游戏「设置 → 显示」页里
+--        注册分区后出现带锁的异常行（701 / 9701、51 / 101 之类，VISE 借原生行渲染出错）。
+--        先不注册任何分区/行，字号/位置用默认值；等 VISE 侧或注册方式修好再打开。
 --      ⚠ 原生设置行只支持 bool 开关（kind 只能是 bool/label），所以微调做成「点一下走一档」的开关行：
 --        打开某一行 → 走一档（开关本身留在「开」的位置，不再重建，避免抖动）。
 --      「Show lyrics」是真正的开关行，状态跟着歌词脚本走。
@@ -28,6 +31,7 @@ M.KEY_SHOW = "lyrics_on"
 M.KEY_FONT = "lyrics_font_scale"
 M.KEY_RIGHT = "lyrics_right_frac"
 M.KEY_BOTTOM = "lyrics_bottom_frac"
+M.KEY_LAYOUT_VER = "lyrics_layout_ver"   -- 版式版本：2 = 默认位置上移到 0.86（避开右下角游戏 HUD）
 
 M.FONT_MIN, M.FONT_MAX, M.FONT_STEP = 0.60, 1.60, 0.05
 M.RIGHT_MIN, M.RIGHT_MAX, M.RIGHT_STEP = 0.0, 0.50, 0.01
@@ -37,7 +41,7 @@ M.OFFSET_MIN, M.OFFSET_MAX, M.OFFSET_STEP = -4.0, 4.0, 0.1
 M.show = true       -- 是否显示歌词
 M.font = 1.0        -- 字号缩放（1 = 原始大小）
 M.right = 0.035     -- 文字块右边缘留白（屏宽比例）
-M.bottom = 0.962    -- 文字块底边（屏高比例）
+M.bottom = 0.86     -- 文字块底边（屏高比例）—— 0.86 让出右下角游戏 HUD（武器/弹药）的位置
 M.offset = 0.0      -- 歌词速度偏移（秒；正 = 歌词提前/加快，负 = 歌词延后/减慢）
                     -- ⚠ 不写 storage（不跨会话记住），且每次换歌都会被 reset_offset 清零：
                     --   只对当前这一首歌有效。
@@ -61,6 +65,11 @@ M.KEY_ROWS = "lyrics_ui_rows"         -- 上一轮注册的行 id 列表（逗�
 --   显示成「锁图标 + 斜杠 + 左右箭头」的裸壳 —— 就是那个空行 bug 的来历。
 --   历史涨停点：上一版注册了 9 行（多了「歌词速度 加快/减慢」两行），直接越界。
 M.MAX_ROWS = 8
+
+-- ⚠ 设置分区开关：false = 不注册「Lyrics」分区（屏蔽游戏「设置 → 显示」页里的异常行）。
+--   带锁的「701 / 9701」「51 / 101」两行就是注册分区后 VISE 借原生行渲染出来的异常行。
+--   等设置页问题解决后再改回 true。
+M.SETTINGS_UI_ENABLED = false
 
 local function clamp(x, lo, hi)
     if x < lo then
@@ -92,7 +101,17 @@ function M.load()
     M.show = get_bool(M.KEY_SHOW, true)
     M.font = clamp(get_num(M.KEY_FONT, 1.0), M.FONT_MIN, M.FONT_MAX)
     M.right = clamp(get_num(M.KEY_RIGHT, 0.035), M.RIGHT_MIN, M.RIGHT_MAX)
-    M.bottom = clamp(get_num(M.KEY_BOTTOM, 0.962), M.BOTTOM_MIN, M.BOTTOM_MAX)
+    M.bottom = clamp(get_num(M.KEY_BOTTOM, 0.86), M.BOTTOM_MIN, M.BOTTOM_MAX)
+    -- 版式 v2 迁移：旧默认底边 0.962 会压到右下角游戏 HUD（武器/弹药）。
+    -- 存的值还是旧默认值（=没被用户调过）就迁到新默认 0.86；用户自己调过的保持不动。
+    if get_num(M.KEY_LAYOUT_VER, 1) < 2 then
+        local stored_b = get_num(M.KEY_BOTTOM, nil)
+        if stored_b == nil or math.abs(stored_b - 0.962) < 1e-6 then
+            M.bottom = 0.86
+            pcall(vise.storage.set, M.KEY_BOTTOM, M.bottom)
+        end
+        pcall(vise.storage.set, M.KEY_LAYOUT_VER, 2)
+    end
     -- 速度偏移刻意不读 storage：每首歌都从头播，跨会话记住的偏移没有意义，
     -- 每次进游戏都按歌词原本的速度播（offset = 0）。
     M.offset = 0.0
@@ -263,6 +282,9 @@ local function add_row(s, section_id, label, value, on_change)
 end
 
 local function build_rows()
+    if not M.SETTINGS_UI_ENABLED then
+        return
+    end
     local s = settings_api()
     if s == nil or M.section_id == nil then
         return
@@ -310,6 +332,18 @@ function M.register()
         return
     end
     local s = settings_api()
+    if not M.SETTINGS_UI_ENABLED then
+        -- 屏蔽：先把上一轮（热重载前）注册过的分区/行清掉，然后不再注册任何东西
+        if s ~= nil then
+            local ok_purge, purge_err = pcall(purge_prev, s)
+            if not ok_purge then
+                pcall(vise.log, "[netease-settings] 清理残留时出错: " .. tostring(purge_err))
+            end
+        end
+        M.registered = true   -- 避免每帧重复尝试
+        pcall(vise.log, "[netease-settings] settings UI disabled (屏蔽设置页异常行)；字号/位置用默认值")
+        return
+    end
     if s == nil then
         pcall(vise.log, "[netease-settings] native Settings bridge unavailable; 歌词大小/位置暂时无法在设置里调")
         return

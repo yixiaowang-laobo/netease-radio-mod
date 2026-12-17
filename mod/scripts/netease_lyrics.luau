@@ -39,8 +39,9 @@
 -- 长度：单行歌词最长不超过屏宽的 MAX_LINE_FRAC（超出的行自动缩小到刚好放下），避免长句铺满屏幕。
 -- 数据：scripts/lib/netease_lyrics_library.luau 由 tools/lyrics_pregen.py 预生成（全部歌曲的时间轴 +
 --   每行宽度 + 分页 + 查表索引），换歌/换歌单后重新运行预生成（05-预生成歌词.bat / 同步歌单时自动跑）。
--- 开关：当前电台是「网易云电台」（hash 0xF60CF1EA）时按手柄 Y 或键盘 INSERT 打开/关闭，
---       仅限网易云电台；状态存 vise.storage 的 lyrics_on（默认开，跨会话记住）。
+-- 开关：当前电台是「网易云电台」（hash 0xF60CF1EA）**且电台轮盘打开时**（按住十字键左 / 键盘左方向键）
+--       按手柄 Y 或键盘 INSERT 打开/关闭；状态存 vise.storage 的 lyrics_on（默认开，跨会话记住）。
+--       ⚠ 必须要求轮盘打开：手柄 Y 在游戏里是通用键（上下车等），不判轮盘会在正常游玩时误触。
 --       INSERT 走 vise.input.just_pressed（VISE 键盘轮询，支持 "INSERT"/"INS" 友好名）。
 
 local CUSTOM_HASH = 0xF60CF1EA
@@ -65,7 +66,7 @@ do
 end
 if cfg == nil then
     -- 模块缺失时的兜底（正常不会走到）：只读默认值，保证歌词还能画
-    cfg = { show = true, font = 1.0, right = 0.035, bottom = 0.962, offset = 0.0 }
+    cfg = { show = true, font = 1.0, right = 0.035, bottom = 0.86, offset = 0.0 }
 end
 
 -- GTA6 主题色：霓虹粉 → 橙（VI 的粉橙渐变 + 白字）
@@ -73,11 +74,11 @@ local PINK = { 0.98, 0.26, 0.56 }
 local ORANGE = { 1.00, 0.62, 0.25 }
 
 -- 版式（1080p 基准，按 overlay 视口缩放；和 tools/lyrics_pregen.py 的 STRIP_* / LINE_H 对应）
-local STRIP_SCALE = 0.90       -- 长条像素 → 屏幕像素（× s）
+local STRIP_SCALE = 0.82       -- 长条像素 → 屏幕像素（× s）
 local NEXT_SCALE = 0.62        -- 下一句相对当前句的比例
 local UPCOMING_SCALE = 0.80    -- 间奏/未到第一句时预告的下一句比例
 local PLACEHOLDER_SCALE = 0.78 -- 「暂无歌词」占位比例
-local MAX_LINE_FRAC = 0.46     -- 单行歌词最大宽度（屏宽比例）：超出的行自动缩小到刚好放下
+local MAX_LINE_FRAC = 0.32     -- 单行歌词最大宽度（屏宽比例）：超出的行自动缩小到刚好放下
 local DIM_ALPHA = 0.34         -- 未唱部分的白色透明度
 local NEXT_ALPHA = 0.52
 local UPCOMING_ALPHA = 0.46
@@ -107,7 +108,8 @@ local state = {
     gt = nil,           -- 上一帧 MISC::GET_GAME_TIMER（只用来判断暂停）
     gt_at = nil,        -- 游戏时钟最后一次变化时的墙钟时间（vise.time.clock）
     paused = false,     -- 游戏暂停（暂停菜单/加载）：冻结歌词时间
-    away_s = 0.0,       -- 不在网易云电台且游戏未暂停的累计秒数（只用于日志）
+    away_s = 0.0,       -- 不在网易云电台且游戏未暂停的累计秒数
+    pending_away = 0.0, -- 切回时还没确认「是不是同一首歌」：离开秒数先挂起，probe 确认后补进 t 或随换歌清零
     font_dir = 0,       -- LT/RT 当前按住方向（-1 减慢 / +1 加快 / 0 无）
     font_at = 0.0,      -- 上次调 LT/RT 的时间（按住时按 KEY_REPEAT 重复）
     toggle_at = 0.0,    -- 上次开关歌词的时间（Y / INSERT 的 0.3s 防抖）
@@ -131,6 +133,21 @@ local function station_hash()
         return h
     end
     return 0
+end
+
+-- 电台轮盘是否打开：按住十字键左（手柄）或 左方向键（键盘，VODKA bindings.ini 里 DpadLeft = Left）。
+-- 这是本项目统一的「轮盘打开」代理判定（radio_pad_all.luau、LT/RT 歌词速度微调都用它）。
+-- ⚠ 手柄和键盘要都判：VISE 的 pad_is_down 读的是 SDL3/XInput 手柄，看不到 VODKA 的键盘映射。
+local function wheel_open()
+    local okp, pad = pcall(vise.input.pad_is_down, "DPAD_LEFT")
+    if okp and pad then
+        return true
+    end
+    local okk, key = pcall(vise.input.is_down, "LEFT")
+    if okk and key then
+        return true
+    end
+    return false
 end
 
 local function ncall(target, sig, ...)
@@ -311,6 +328,15 @@ local function probe_song()
     end
     local key = (artist ~= "" and (artist .. " - " .. title)) or title
     if key == state.key then
+        -- 同一首歌：刚切回网易云电台（离开 <3 秒、插件没换歌，歌曲原地继续）→ 把离开秒数补进 t。
+        -- 插件 radio_clock=1：离开期间歌曲仍在「走」（位置照样前进），脚本切走时冻结了 t
+        -- → 不补的话歌词会比歌慢「离开的秒数」（切回越快越明显）。
+        local pend = state.pending_away or 0.0
+        if pend > 0.0 then
+            state.pending_away = 0.0
+            state.t = state.t + pend
+            pcall(vise.log, string.format("[netease-lyrics] same song after %.1fs away: t += away -> %.1f", pend, state.t))
+        end
         return
     end
     -- 换歌判定用「标签 id」（9900000+n）：id 变了 = 插件换了新歌（切到网易云电台时会换一首新歌从头播）→ t 归零；
@@ -321,6 +347,7 @@ local function probe_song()
     state.song_label = found_id
     if not same_song then
         state.t = 0.0
+        state.pending_away = 0.0
         -- 换歌 → 上次用 RT/LT 调出来的歌词速度偏移作废，新歌按原本速度播
         if type(cfg.reset_offset) == "function" then
             pcall(cfg.reset_offset, "song change")
@@ -339,7 +366,7 @@ end
 
 -- ---------------------------------------------------------------------------
 -- 快进/快退已禁用（asi 补丁 8：seek_by 入口 ret），歌曲不会被 LT/RT 或键盘 O/U 拖动；
--- LT/RT 现在归歌词字号用（见 on_tick 的「字号」段），所以这里不再同步扳机输入。
+-- LT/RT 现在归歌词速度微调用（见 on_tick 的「歌词速度微调」段），所以这里不再同步扳机输入。
 -- ---------------------------------------------------------------------------
 
 vise.on_tick(function(dt)
@@ -368,13 +395,19 @@ vise.on_tick(function(dt)
 
     -- 电台切换检测：切到网易云电台时插件会换一首新歌从头播（asi 补丁 13；需离开 >= 3 秒才触发，
     -- 门槛是插件原生的，不能去掉——去掉后换歌分支每轮循环重复进入，歌曲会不停切换）。
-    -- ⚠ 这里**不要**把 t 归零：到底换没换歌以 probe 认到的歌曲标签 id 为准
-    --   （id 变了 = 新歌从头播 → probe 里归零；id 没变 = 切走不足 3 秒、歌曲原地继续 → 保持 t）。
-    -- 不在网易云电台时冻结计时并累计 away 秒（只用于日志）。
+    -- ⚠ 这里**不要**直接把 t 归零：到底换没换歌以 probe 认到的歌曲标签 id 为准
+    --   （id 变了 = 新歌从头播 → probe 里归零；id 没变 = 切走不足 3 秒、歌曲原地继续 →
+    --     plugin radio_clock=1 期间歌照走，probe 认到同一首后 t += away，否则歌词偏慢）。
+    -- 不在网易云电台时冻结计时并累计 away 秒。
     local on_custom_now = station_hash() == CUSTOM_HASH
     if on_custom_now and not state.on_custom then
         local away = state.away_s or 0.0
-        pcall(vise.log, string.format("[netease-lyrics] back on Custom after %.1fs away: waiting for song change", away))
+        if away > 0.0 then
+            -- 先挂起：probe 认到「还是同一首歌」→ t += away（离开 <3 秒插件不换歌、歌曲原地继续，
+            -- 但 radio_clock=1 期间歌照走）；认到换歌 → t 归零（pending 一起清掉）。
+            state.pending_away = (state.pending_away or 0.0) + away
+        end
+        pcall(vise.log, string.format("[netease-lyrics] back on Custom after %.1fs away: waiting for song check", away))
         state.away_s = 0.0
     end
     if not on_custom_now and not state.paused then
@@ -401,13 +434,15 @@ vise.on_tick(function(dt)
         end
     end
 
-    -- 开关歌词：手柄 Y 或键盘 INSERT（只在网易云电台生效）
+    -- 开关歌词：手柄 Y 或键盘 INSERT —— **必须电台轮盘打开时**（网易云电台 + 按住十字键左）。
+    --   ⚠ 不能只看 state.on_custom：手柄 Y 在游戏里是通用键（上下车等），不打开电台界面也会按到，
+    --     以前不判轮盘 → 开车门/上下车时顺手把歌词关了。现在和 LT/RT 微调一样只在轮盘打开时响应。
     -- 状态交给设置模块，设置页里的「显示歌词」开关同步。
     -- 键盘轮询用 pcall 包住：老版本 VISE 没有 just_pressed 时不能把整个脚本带崩。
     -- 加 0.3s 防抖：手柄 Y 和 INSERT 在同一帧被读到、或某版本 just_pressed 不严格去重时，
     -- 不至于连翻两次（翻两次等于没按）。
     local toggled = false
-    if state.on_custom then
+    if state.on_custom and wheel_open() then
         local hit = false
         local ok_y, y = pcall(vise.input.pad_just_pressed, "Y")
         if ok_y and y then
@@ -438,8 +473,7 @@ vise.on_tick(function(dt)
     -- 只在网易云电台 + 轮盘打开时生效（和左侧控制面板的「加快歌词 RT / 减慢歌词 LT」两行对应）。
     do
         local dir = 0
-        local okw, wheel = pcall(vise.input.pad_is_down, "DPAD_LEFT")
-        if state.on_custom and okw and wheel then
+        if state.on_custom and wheel_open() then
             local okr, rt = pcall(vise.input.pad_is_down, "RT")
             local okl, lt = pcall(vise.input.pad_is_down, "LT")
             if okr and rt then
@@ -650,7 +684,7 @@ local function draw_lyrics()
     local line_h = tonumber(lib.line_h) or 68
     local text_right = tonumber(lib.text_right) or 1548
     local right = sw - sw * (tonumber(cfg.right) or 0.035)
-    local bottom = sh * (tonumber(cfg.bottom) or 0.962)
+    local bottom = sh * (tonumber(cfg.bottom) or 0.86)
 
     -- 文字在长条 PNG 里是右对齐到 text_right（1548），离长条右边缘还有 strip_w - text_right 的空白；
     -- 所以屏幕上文字的右边缘 = 长条左缘 x0 + text_right * 缩放，而不是长条右缘 right。

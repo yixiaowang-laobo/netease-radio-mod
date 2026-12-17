@@ -64,13 +64,65 @@ _PIL_FONT = None
 
 LRC_TAG_ONE = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
 LRC_META = re.compile(r"^\[(ti|ar|al|by|offset|kana|re|ve|length):(.*)\]$")
-# 歌词开头的制作信息行（作词：xxx / 作曲：xxx 等）不往 HUD 上放
-CREDIT_RE = re.compile(
-    r"^\s*(作词|作曲|作编曲|编曲|制作人|制作|监制|出品人?|混音|母带|录音|吉他|贝斯|木吉他|电吉他|鼓|键盘|钢琴|"
-    r"和声|和声编写|弦乐|发行人?|发行|统筹|企划|营销|封面|设计|策划|OP|SP|词|曲|"
-    r"Written by|Composer|Lyricist|Producer|Arranger|Mixing|Mastering)\s*[:：]",
+# 制作名单行（作词/作曲/编曲/制作人/混音/母带/录音/乐器/封面/策划/出品…）一律不往 HUD 上放。
+# 网易云 LRC 里常见几种写法，都要覆盖：
+#   1) 「职务：人名」—— 作词：xxx、混音工程师 Mixing Engineer：xxx、母带后期处理录音室 Mastering Studio：xxx
+#      （冒号前的「头部」含中/英文职务关键词就算制作名单，不管中间夹没夹英文）
+#   2) 「职务 + 人名」无冒号 —— 和声 Background Vocals by DT、Strings Arranged by Bill Meyers、
+#      Produced by xxx、制作人 陶喆
+#   3) 版权行 —— ℗ / © / ISRC / UPC / 「…出品」结尾
+CREDIT_ZH_HEAD = re.compile(
+    r"^\s*(?:作词|作曲|作编曲|编曲|制作人?|监制|出品人?|发行人?|发行|混音|母带|录音|吉他|贝斯|低音吉他|木吉他|电吉他|"
+    r"鼓|键盘|钢琴|钢片琴|弦乐|管弦乐|指挥|和声|和音|伴唱|配唱|词|曲)(?![\u4e00-\u9fff])"
+)
+CREDIT_ZH_KW = re.compile(
+    r"(作词|作曲|作编曲|编曲|制作人|制作助理|制作协力|制作统筹|制作团队|制作和|制作组|制作|监制|出品|发行|"
+    r"混音|母带|录音|工作室|鼓手|吉他手|贝斯手|键盘手|演奏|配唱|人声|后期|"
+    r"低音吉他|木吉他|电吉他|钢片琴|键盘|钢琴|弦乐编写|弦乐|管弦乐|指挥|和声|和音|伴唱|"
+    r"统筹|企划|营销|宣传|封面|设计|策划|艺术指导|视觉|平面|摄影|导演|剪辑|造型|发型|服装|经纪|法务|财务|"
+    r"行政|宣发|运营|推广|商务|版权|唱片|厂牌)"
+)
+CREDIT_EN_KW = re.compile(
+    r"\b(produc\w*|compos\w*|lyric\w*|writ\w*|arrang\w*|mixing|mixer|mixed|mastering|mastered|master|"
+    r"recording|recorded|recordist|engineer\w*|studio\w*|vocals?|backing|background|guitars?|bass|drums?|"
+    r"keys|keyboard\w*|piano|strings?|glockenspiel|conductor|orchestr\w*|production|assistant|coordinator|"
+    r"executive|label|publish\w*|copyright|artwork|design\w*|photograph\w*|director|management|marketing|"
+    r"promotion|distribution|licen[cs]\w*|isrc|upc|a&r)\b",
     re.IGNORECASE,
 )
+CREDIT_BY_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:produced|written|arranged|composed|mixed|mastered|recorded|performed|published|distributed|licensed|"
+    r"executive\s+produced)\s+by\b"
+    r"|[A-Za-z][A-Za-z &/]{0,30}\b(?:arranged|produced|written|composed|mixed|mastered|recorded)\s+by\b"
+    r"|(?:background\s+vocals?|backing\s+vocals?|vocals?|guitars?|bass|drums?|piano|strings|keys)\s+by\b"
+    r"|(?:recorded|mixed|mastered|produced)\s+at\b"
+    r"|(?:和声|伴唱|配唱|制作|编曲|作词|作曲|混音|母带|录音|演奏|吉他|贝斯|鼓|键盘|钢琴|弦乐)[^:：]{0,40}?\bby\b"
+    r"|(?:制作人|编曲|作曲|作词|混音|母带|录音|监制|出品|和声|吉他|贝斯|键盘|钢琴|弦乐|管弦乐|指挥)\s+[^\s:：].{0,30}$"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_credit_line(body):
+    """这一行是不是制作名单 / 版权信息（作词作曲、混音母带、录音室、封面策划、出品…）。"""
+    s = (body or "").strip()
+    if not s:
+        return False
+    if s[0] in "\u2117\u00a9":          # ℗ ©
+        return True
+    if re.match(r"^(ISRC|UPC)\b", s, re.IGNORECASE):
+        return True
+    if re.match(r"^.{0,30}出品$", s):     # 「-某某制作组-出品」「网易云音乐特别企划“…”出品」
+        return True
+    m = re.match(r"^([^:：]{1,80})[:：]", s)
+    if m:
+        head = m.group(1)
+        if CREDIT_ZH_HEAD.match(head) or CREDIT_ZH_KW.search(head) or CREDIT_EN_KW.search(head):
+            return True
+    if CREDIT_BY_RE.match(s):
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------- 工具
@@ -134,7 +186,7 @@ def parse_lrc(text):
         body = clean_lyric_text(raw[pos:])
         if not tags:
             continue
-        if body and CREDIT_RE.match(body):
+        if body and is_credit_line(body):
             continue
         for mm in tags:
             t = int(mm.group(1)) * 60.0 + float(mm.group(2)) + offset
@@ -168,6 +220,10 @@ class LyricsCache:
                 try:
                     t, txt = float(r[0]), clean_lyric_text(str(r[1]))
                 except Exception:
+                    changed = True
+                    continue
+                if txt and is_credit_line(txt):
+                    # 旧缓存里混进来的制作名单行：统一过滤掉（新抓的歌词在 parse_lrc 里就滤了）
                     changed = True
                     continue
                 if txt != r[1] or len(r) != 2:

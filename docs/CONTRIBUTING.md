@@ -38,6 +38,8 @@ cd netease-radio-mod
 python tools\install_mod.py --find      :: 看它探测到的 VODKA 目录对不对
 ```
 
+> clone / pull 完**先通读 [`踩坑记录.md`](踩坑记录.md)**（每天遇到的问题：现象 → 根因 → 解决 → 教训，按日期倒序）。
+
 `--find` 没找到就手动指：
 
 ```bat
