@@ -18,10 +18,38 @@
 说一句「按这个文件帮我把网易云电台装好」，AI 会自行完成并告诉你进游戏怎么验证。
 
 【路径不用改】
-每台机器的游戏目录、VODKA 目录都可能不一样，这个包不假设固定路径：
-安装脚本会自动从 VODKA 启动器配置（%APPDATA%\app.skuza.vodka\launcher-config.json）、
-安装记录、所在目录附近、本机磁盘浅扫里找到 runner 目录并装进去。
-实在找不到，AI 会问你游戏/VODKA 装在哪个文件夹，用 --target 指定即可。
+每台机器的游戏目录、VODKA 目录都可能不一样，这个包不假设固定路径。
+安装脚本会按下面的优先级自动找 VODKA runner（判据只有一个：目录里要有 vodka.exe）：
+
+  1. 上次安装记录 tools\runner_paths.json
+  2. VODKA 启动器配置 %APPDATA%\app.skuza.vodka\launcher-config.json 里的 exe 路径
+     （你的 larpExe = D:\VODKA\vodka.exe，就是从这里读到的）
+  3. 解压后本目录及其父目录、同级目录
+  4. 已找到的 runner 旁边的其它 runner（装了两个 VODKA 会一起找到）
+  5. 兜底：本机所有固定磁盘浅层扫描（先扫 2 层，没找到再扫 3 层；
+     自动跳过 windows / program files / programdata / users / node_modules 等系统目录）
+
+注意：runner 目录指的是「里面有 vodka.exe 的那个文件夹」，
+不是游戏本体目录（游戏本体里是 game_scarlett_master.exe，不能往里面装）。
+
+实在找不到时手动指定：
+  python tools\install_mod.py --target "D:\你的VODKA目录" --yes
+游戏启动器找不到时，在 tools\launcher_path.txt 里写一行启动器目录（或 exe 全路径）。
+
+【六个 bat 分别做什么】
+
+  一键安装.bat            ← 新手只需要这个
+     自动执行 04 → 01 → 02 三步（02 内部已含 05 的歌词预生成）
+     不会自动做：03（启动游戏）、06（修歌词）
+
+  01-安装Mod.bat          部署 asi 插件和 Luau 脚本到 VODKA runner
+  02-同步歌单.bat         下载歌曲 + 自动预生成歌词
+  03-启动游戏+同步.bat    启动游戏（后台补同步 + 生成歌词，再拉起 VODKA）
+  04-安装Python依赖.bat   装 requests / mutagen / cryptography / pillow
+  05-预生成歌词.bat       单独重跑歌词预生成（换歌后想强制刷新时用）
+  06-重抓指定歌词.bat     某首歌歌词不对/缺失时，输入歌名单独重抓
+
+日常使用：装完一次后，以后只需双击 03-启动游戏+同步.bat。
 
 【这个 Mod 是什么】
 在 GTA6（VODKA 启动器）里，把电台轮盘中的一个电台变成「网易云电台」，

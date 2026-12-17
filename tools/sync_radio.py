@@ -83,8 +83,11 @@ def _run_lyrics_pregen(dirs, log):
         cmd += ["--runner", r]
     try:
         log.info("歌词预生成：开始")
+        # 子进程输出固定 UTF-8，避免继承了外层的 PYTHONIOENCODING=gbk:replace 后与这里的 utf-8 解码错位
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = "utf-8"
         r = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=1800)
+                           encoding="utf-8", errors="replace", timeout=1800, env=env)
         tail = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
         log.info("歌词预生成：%s", tail[-1] if tail else ("退出码 %s" % r.returncode))
         if r.returncode != 0 and (r.stderr or "").strip():
