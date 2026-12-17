@@ -1,18 +1,25 @@
 @echo off
-chcp 65001 >nul
+chcp 936 >nul
 cd /d "%~dp0"
 echo ============================================================
-echo  ç½‘æ˜“äº‘ç”µå° Mod v1.4 - å®‰è£…
+echo  ÍøÒ×ÔÆµçÌ¨ Mod v1.4 - °²×°
 echo ============================================================
 echo.
-python --version >nul 2>&1
-if errorlevel 1 (
-  echo [é”™è¯¯] æ²¡æœ‰æ‰¾åˆ° Pythonã€‚è¯·å…ˆå®‰è£… Python 3.8+ å¹¶å‹¾é€‰ Add to PATHã€‚
-  echo ä¸‹è½½: https://www.python.org/downloads/
-  echo.
-  pause
-  exit /b 1
-)
-python tools\install_mod.py --yes
+call "%~dp0tools\find_python.bat" /auto
+if errorlevel 1 goto NOPY
+set "PY=%PYEXE%"
+if not defined PY goto NOPY
+set PYTHONIOENCODING=gbk:replace
+"%PY%" tools\install_mod.py --yes
 echo.
 pause
+exit /b 0
+
+:NOPY
+echo.
+echo [´íÎó] Ã»ÓÐÕÒµ½ Python 3£¬×Ô¶¯ÏÂÔØ°²×°Ò²Ã»³É¹¦¡£
+echo   1) ¼ì²éÍøÂçºóÖØÐÂË«»÷±¾ÎÄ¼þ£¬½Å±¾»á×Ô¶¯ÏÂÔØ°²×°
+echo   2) »òÊÖ¶¯×°£ºhttps://www.python.org/downloads/windows/
+echo      °²×°Ê±Îñ±Ø¹´Ñ¡ "Add python.exe to PATH"
+pause
+exit /b 1
