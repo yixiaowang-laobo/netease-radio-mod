@@ -1,0 +1,51 @@
+name: 功能建议
+description: 想要某个新功能 / 现有行为想改
+title: "[feat] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提之前先扫一眼 `docs/工作流.md` 末尾的「待办」和 `docs/AGENTS.md`，
+        有些想法已经记在里面了（比如歌词用 ImGui 画中文是不可行的，有实测结论）。
+
+  - type: textarea
+    id: want
+    attributes:
+      label: 想要什么
+      placeholder: 想让轮盘里再显示「这首歌来自哪个歌单」。
+    validations:
+      required: true
+
+  - type: textarea
+    id: why
+    attributes:
+      label: 为什么需要
+      description: 解决什么实际问题。只写"感觉会更好"的优先级会很低。
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 涉及哪块
+      options:
+        - 歌词显示
+        - 电台 / 歌曲切换
+        - 歌单同步（sync_radio.py）
+        - 安装 / 部署（install_mod.py）
+        - 键鼠快捷键
+        - 音量条 / 设置项
+        - 发版 / 打包
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: risk
+    attributes:
+      label: 已知限制（可留空）
+      description: 如果你知道这事儿和现有机制冲突（比如要改 .asi、要动引擎设置项），写在这里
+      render: text
+    validations:
+      required: false
