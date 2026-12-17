@@ -40,6 +40,13 @@
 9. **不要碰 GitHub 登录态**：Edge cookie 是 App-Bound `v20` 加密，离线解不开。用仓库配好的 SSH / GCM。不要复制 Edge profile、不要开 `--remote-debugging-port`（会把 cookie 库清空，已踩过）。
 10. **中文绝对路径禁止从 bash 传给 Python**：`python -c "...r'K:\全部产物归档\...'"` 会因 argv 编码丢失而静默写到 `K:\k\全部产物归档\...`（多一层目录且不报错）。Python 里直接写原始字符串，生成后 `os.path.isfile()` 回查。
 
+### 发布包规则（给玩家的纯净版，2026-12-17 起长期有效）
+
+- **给玩家的发布包不带任何开发文档。** `tools/make_release.py` 的 `EXCLUDE_FILES`（`AGENTS.md`、`docs/AGENTS.md`、`docs/AI协作指南.md`、`docs/工作流.md`、`docs/踩坑记录.md`、`docs/CONTRIBUTING.md`、`docs/README.md`、`docs/CHANGELOG.md`）+ `EXCLUDE_PREFIXES`（`.github/`）+ `is_release_file(rel)` 过滤；**不要**用裸 `git ls-files` 全量打包。
+- **保留**：`README_必读.txt`、`AI安装指令.md`、`docs/*.png`（示意图）、`mod/docs/*`、`mod/licenses/*`、`SHA256SUMS.txt`、`mod/`、`tools/`、全部 bat。
+- **新增开发文档必须同步加进 `EXCLUDE_FILES`**；玩家文档（`README_必读.txt` / `AI安装指令.md`）不要引用被排除的文件。
+- 打包后必须校验：zip 条目 = 过滤后 `git ls-files`（缺/多 0）、`testzip` OK、包内哈希对 `SHA256SUMS` 0 失败、隐私/生成物残留 0、开发文档残留 0；并解压到临时目录冒烟（`py` 语法、工具 `--help`、`install_mod.py --find`）。详见 `工作流.md` §7。
+
 ## 2. 判断"当前行为什么这样"之前的必读清单
 
 改代码前先看这些文件的 docstring / 注释，里面写了大量"为什么不能那样做"的实测结论：
@@ -52,6 +59,7 @@
 | `tools/nr/client_cookie.py` | 读 `%LOCALAPPDATA%\Netease\CloudMusic\webapp91x64\Cookies` |
 | `tools/nr/discover.py` | runner 判定只认目录里有 `vodka.exe` |
 | `tools/nr/upgrade.py` | 版本记录写在 **runner** 目录（`.mod_install.json`），不写包目录；`profiles/` 绝不能当残留删（VISE 运行时必需）；新增迁移只往 `MIGRATIONS` 追加，不动老逻辑 |
+| `tools/make_release.py` | **发布包不带开发文档**：`EXCLUDE_FILES` / `EXCLUDE_PREFIXES` + `is_release_file()`；新增开发文档要同步加进排除表 |
 | `tools/install_mod.py` | `_skip_generated` 只在**目标已存在**时才跳过，否则全新安装会永久缺文件（v1.3 升级没歌词就是这个 bug）；`install_to` **只增不删** |
 | `mod/scripts/netease_lyrics.luau` | 歌词**不能**用 VISE 的 ImGui 画中文（无字形）→ 走 PIL 预渲染 PNG；**不要**定时调 `_FIND_ENTITY_RADIO_SONG_TEXT`（会让 HUD 收不起来）；**不要**用 `_TEXT_LABEL_TO_STRING`（传 hash 会崩） |
 | `tools/lyrics_pregen.py` | 输出 `<runner>\scripts\lyrics\*.png` + `lib\netease_lyrics_library.luau`；仓库里那份只是占位，`install_mod.py` 的 `GENERATED_REL` 会跳过不覆盖 |
@@ -87,6 +95,7 @@ python tools\check_repo.py
 - `git status` 干净，没有未跟踪的敏感文件
 - 改了 `mod/` 或 `tools/`：`python tools\install_mod.py --yes` 真跑过，游戏里验证过
 - 改了 `.asi`：`--build` 重新生成过
+- 要出玩家发布包：按 `工作流.md` §7 用 `make_release.py` 的过滤规则打包，确认「开发文档残留 0、缺/多 0、哈希 0 失败」
 - 汇报时说清：改了什么 / 为什么 / 怎么验证的 / **还在等用户验证，没有推送**
 
 ---
