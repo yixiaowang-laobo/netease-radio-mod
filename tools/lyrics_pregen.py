@@ -547,11 +547,40 @@ def scan_pool(root, quiet=False):
     return [songs[k] for k in sorted(songs.keys())]
 
 
-def pregen(runner_roots, quiet=False):
-    """对每个 runner 生成 lyrics PNG + netease_lyrics_library.luau。返回汇总 dict。"""
+def _clear_cache_entries(cache, keywords, quiet=False):
+    """按关键词清掉歌词缓存条目（关键词对「歌手|歌名」做规范化后的子串匹配）。
+    keywords 传 ["*"] 表示全部清空。返回被清掉的 (key, 是否全清)。"""
+    kws = [_norm(k) for k in keywords if k and k.strip()]
+    wipe_all = "*" in [k.strip() for k in keywords]
+    if not kws and not wipe_all:
+        return []
+    dropped = []
+    for k in list(cache.data.keys()):
+        if wipe_all or any(kw and kw in k for kw in kws):
+            dropped.append(k)
+            cache.data.pop(k, None)
+    if dropped:
+        cache.save()
+    if not quiet:
+        if dropped:
+            print("[缓存] 已清除 %d 条歌词缓存（将重新抓取）：" % len(dropped))
+            for k in dropped[:30]:
+                print("   - %s" % k)
+            if len(dropped) > 30:
+                print("   ... 共 %d 条" % len(dropped))
+        else:
+            print("[缓存] 没有匹配到要清除的条目（关键词：%s）" % ", ".join(keywords))
+    return dropped
+
+
+def pregen(runner_roots, quiet=False, refetch=None):
+    """对每个 runner 生成 lyrics PNG + netease_lyrics_library.luau。返回汇总 dict。
+    refetch: 关键词列表，命中这些关键词的歌会先清缓存再重新抓歌词；传 ["*"] 清全部。"""
     runner_roots = [os.path.abspath(r) for r in runner_roots]
     session = make_session()
     cache = LyricsCache()
+    if refetch:
+        _clear_cache_entries(cache, refetch, quiet=quiet)
     stats = {"rendered": 0, "reused": 0}
     summary = []
 
@@ -659,6 +688,8 @@ def main():
     ap = argparse.ArgumentParser(description="网易云电台歌词预生成（PNG 长条 + 打包成 Luau 库模块）")
     ap.add_argument("--runner", action="append", default=[], help="runner 目录（可多次）")
     ap.add_argument("--quiet", action="store_true", help="只输出最后一行汇总")
+    ap.add_argument("--refetch", action="append", default=[], metavar="关键词",
+                    help="强制重新抓取：按歌名/歌手关键词清缓存后重抓（可多次）；传 * 清空全部缓存")
     args = ap.parse_args()
 
     roots = [os.path.abspath(x.strip('"')) for x in args.runner if x.strip()]
@@ -670,7 +701,7 @@ def main():
     if Image is None:
         print("[警告] 没装 Pillow：歌词 PNG 无法渲染（pip install pillow）")
     t0 = time.time()
-    res = pregen(roots, quiet=args.quiet)
+    res = pregen(roots, quiet=args.quiet, refetch=args.refetch)
     tail = "预生成完成：%d 首歌（%d 首有歌词）；新渲染图片 %d 张，复用 %d 张；用时 %.1f 秒" % (
         res["songs"], res["with_lyrics"], res["rendered"], res["reused"], time.time() - t0)
     print(tail if args.quiet else ("\n" + tail))

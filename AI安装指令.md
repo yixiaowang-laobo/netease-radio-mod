@@ -176,6 +176,7 @@ python tools\sync_radio.py
 - 改数量/音质：`game_radio.pool_tracks`、`game_radio.quality`。
 - 一键启动：`03-启动游戏+同步.bat`（后台同步歌单 + 自动预生成歌词 + 自动找启动器；找不到时可用 `tools\launcher_path.txt` 指定）。
 - 歌词预生成：`05-预生成歌词.bat`（一次性运行 `python tools\lyrics_pregen.py`，几秒钟；同步歌单后也会自动跑）。换过歌 / 删过歌 / 想重拉歌词时双击一次即可；也可命令行 `python tools\lyrics_pregen.py --runner "D:\你的VODKA目录"`。
+- 单曲歌词不对 / 缺失：双击 `06-重抓指定歌词.bat`，输入歌名或歌手（支持中文，可输入 `*` 重抓全部），会清掉这几个关键词命中的缓存再重新抓。命令行等价写法：`python tools\lyrics_pregen.py --refetch "歌名或歌手"`（可多次 `--refetch`，`--refetch "*"` 清空全部缓存）。
 - 如果以后换了游戏/启动器目录：重新跑一次 `python tools\install_mod.py --yes` 即可重新探测并更新配置。
 
 ---
