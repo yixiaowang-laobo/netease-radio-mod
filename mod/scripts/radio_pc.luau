@@ -186,7 +186,18 @@ end
 -- 现在是不是停在网易云电台？
 -- 只用 _GET_PLAYER_RADIO_STATION_HASH：它在任何地方都能调，不需要玩家在车里；
 -- 而且插件自己也是靠这个 hash 让 Custom 出现在轮盘上（日志里的 F60CF1EA 就是它）。
-local function refresh_station()
+--
+-- ⚠ 不是每 tick 都查：native.call 有开销，而「当前在哪个台」这个状态变化很慢
+--   （玩家切台是手动动作）。0.5s 一次足够，切台后条最多慢半秒换基准值，看不出来。
+--   顺带避免在 UI 回调里调 native（那是被禁止的，会抛 pcall 错）。
+local STATION_POLL = 0.5
+local next_station_poll = 0.0
+
+local function refresh_station(now)
+    if now < next_station_poll then
+        return
+    end
+    next_station_poll = now + STATION_POLL
     local ok, hash = pcall(vise.native.call, "AUDIO::_GET_PLAYER_RADIO_STATION_HASH", "->u32")
     if ok and type(hash) == "number" then
         on_custom = (hash == CUSTOM_STATION_HASH)
@@ -215,8 +226,8 @@ end
 vise.on_tick(function()
     local now = vise.time.clock()
 
-    -- 每 tick 读一次当前电台：玩家可能在车上随手切台，音量条必须跟着换基准值
-    refresh_station()
+    -- 定期读一次当前电台：玩家可能在车上随手切台，音量条必须跟着换基准值
+    refresh_station(now)
 
     local up = is_down(CFG.keys.vol_up)
     local dn = is_down(CFG.keys.vol_down)
