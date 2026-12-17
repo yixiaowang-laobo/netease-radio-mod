@@ -1,0 +1,16 @@
+# Issue 入口配置
+# 关了空白 issue —— 强制走上面的表单，否则「跑不通」这种描述得来回问十轮。
+blank_issues_enabled: false
+
+contact_links:
+  - name: 先读一遍 AI安装指令.md（安装 / 排错 / 环境要求）
+    url: https://github.com/yixiaowang-laobo/netease-radio-mod/blob/main/AI%E5%AE%89%E8%A3%85%E6%8C%87%E4%BB%A4.md
+    about: 装不上、找不到 VODKA、bat 报错，八成这里已经有答案。
+
+  - name: 完整工作流与踩坑记录
+    url: https://github.com/yixiaowang-laobo/netease-radio-mod/blob/main/docs/%E5%B7%A5%E4%BD%9C%E6%B5%81.md
+    about: 双机同步、asi 补丁流程、发版步骤、历史上踩过的坑。
+
+  - name: 开发者 / AI 协作规则（完整十条铁律）
+    url: https://github.com/yixiaowang-laobo/netease-radio-mod/blob/main/docs/AGENTS.md
+    about: 想改代码或让 AI 接手，先读这个（硬规则十条）。根目录的 AGENTS.md 是精简入口。
