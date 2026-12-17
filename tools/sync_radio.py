@@ -1021,3 +1021,41 @@ if __name__ == "__main__":
         sys.exit(main())
     except KeyboardInterrupt:
         sys.exit(130)
+    except SystemExit:
+        raise
+    except Exception:
+        # 兜底：这是给普通玩家双击用的工具，崩了不能只甩一大段 traceback 给人看。
+        # 打印可读的原因 + 落在哪一行（写进日志便于排查），再给三条最常见的自救办法。
+        # 注意 SystemExit 要原样抛出（main 里用 return 1 表示失败，不是异常）。
+        import traceback
+        tb = traceback.format_exc()
+        try:
+            with open(os.path.join(HERE, "sync_radio.log"), "a", encoding="utf-8") as f:
+                f.write("\n===== 未捕获异常 =====\n" + tb + "\n")
+        except Exception:
+            pass
+        print()
+        print("=" * 60)
+        print(" 出错了，同步没有完成。")
+        print("=" * 60)
+        # 只打印最后两行（异常类型 + 消息）和出错位置，不糊满屏
+        lines = [l for l in tb.strip().splitlines() if l.strip()]
+        if lines:
+            print(" 原因：" + lines[-1].strip())
+            loc = [l.strip() for l in lines if l.strip().startswith("File ")]
+            if loc:
+                print(" 位置：" + loc[-1])
+        print()
+        print(" 常见原因和办法：")
+        print("   1) 网络不通 / 网易云接口暂时不可用 -> 稍后重试，或换网络环境")
+        print("   2) 网易云客户端没登录 / 登录失效   -> 打开客户端确认已登录，再双击 02-同步歌单.bat")
+        print("   3) 缺 Python 库                    -> 双击 04-安装Python依赖.bat")
+        print()
+        print(" 详细信息已写入 tools\\sync_radio.log")
+        print("=" * 60)
+        print()
+        try:
+            input(" 按回车键关闭...")
+        except Exception:
+            pass
+        sys.exit(1)

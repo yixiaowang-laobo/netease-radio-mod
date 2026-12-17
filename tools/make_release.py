@@ -32,10 +32,10 @@ def git_files():
 
 def main():
     today = date.today().isoformat()
-    outdir = os.path.join(ARCHIVE_ROOT, today, "其他_未分类")
-    # 统一归档中心规范：按日期 + 分类；没有就建
-    fallback = os.path.join(ARCHIVE_ROOT, today)
-    target_dir = fallback if os.path.isdir(fallback) else outdir
+    # 归档中心规范：K:\全部产物归档\YYYY-MM-DD\<分类>\ —— 必须落在分类子目录里，
+    # 不要直接扔在日期根（根目录只放当日索引/临时物）。
+    # 发布包属于「其他_未分类」（固定 7 类之一），与 README 里写的路径保持一致。
+    target_dir = os.path.join(ARCHIVE_ROOT, today, "其他_未分类")
     os.makedirs(target_dir, exist_ok=True)
     zpath = os.path.join(target_dir, "NetEaseRadio_v%s.zip" % VERSION)
 

@@ -743,3 +743,40 @@ if __name__ == "__main__":
         sys.exit(main())
     except KeyboardInterrupt:
         sys.exit(130)
+    except SystemExit:
+        raise
+    except Exception:
+        # 兜底：玩家双击 05/06 时崩了，不该只看到一屏 traceback。
+        # 打可读原因 + 三条最常见自救办法，完整堆栈写进日志便于排查。
+        import traceback
+        tb = traceback.format_exc()
+        try:
+            with open(os.path.join(HERE, "lyrics_pregen.log"), "a", encoding="utf-8") as f:
+                f.write("\n===== 未捕获异常 =====\n" + tb + "\n")
+        except Exception:
+            pass
+        print()
+        print("=" * 60)
+        print(" 生成歌词时出错了。")
+        print("=" * 60)
+        lines = [l for l in tb.strip().splitlines() if l.strip()]
+        if lines:
+            print(" 原因：" + lines[-1].strip())
+            loc = [l.strip() for l in lines if l.strip().startswith("File ")]
+            if loc:
+                print(" 位置：" + loc[-1])
+        print()
+        print(" 常见原因和办法：")
+        print("   1) 网络不通 / 网易云接口暂时不可用 -> 稍后重试")
+        print("   2) 缺 Python 库（pillow 等）      -> 双击 04-安装Python依赖.bat")
+        print("   3) 歌曲文件被占用 / 磁盘满        -> 关掉播放器再试")
+        print()
+        print(" 详细信息已写入 tools\\lyrics_pregen.log")
+        print(" 歌词没生成不影响电台播放，只是游戏里看不到歌词。")
+        print("=" * 60)
+        print()
+        try:
+            input(" 按回车键关闭...")
+        except Exception:
+            pass
+        sys.exit(1)
