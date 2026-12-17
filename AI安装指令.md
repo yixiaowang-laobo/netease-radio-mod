@@ -32,6 +32,42 @@ python tools\sync_radio.py            # 读取本机网易云客户端登录态�
 - 依赖同下方第 1 步：`requests` `mutagen` `cryptography` `pillow`（pillow 用来渲染歌词长条图）
 - 进游戏验证：电台轮盘 → 「网易云电台」（按键 X/B=下一首、十字键上=音量加、十字键下=音量减）
 
+### VODKA 路径是自动探测的（不用手填）
+
+runner 判据只有一条：**目录里有 `vodka.exe`**。探测按优先级依次尝试：
+
+| 优先级 | 来源 | 说明 |
+|---|---|---|
+| 1 | `tools\runner_paths.json` | 上次安装写下的记录 |
+| 2 | `%APPDATA%\app.skuza.vodka\launcher-config.json` | 读启动器配置里所有存在的 `.exe` 路径（`larpExe` 由此得到） |
+| 3 | 解压目录 / 父目录 / 同级目录 | 包放在哪就就近找 |
+| 4 | 已找到 runner 的同级目录 | 装了两个 VODKA 会一起找到 |
+| 5 | 所有固定磁盘浅层扫描 | `GetDriveTypeW == 3` 只扫本地盘；先 2 层，没找到再 3 层；上限 3 万目录 |
+
+跳过目录：`windows`、`program files`、`program files (x86)`、`programdata`、`users`、`$recycle.bin`、`nvidia`、`amd`、`node_modules` 等。
+
+**runner ≠ 游戏本体**：游戏本体目录里是 `game_scarlett_master.exe`，不能往里装；mod 只装进 runner（`vodka.exe` 所在目录）。
+
+探测失败时手动指定：
+
+```bash
+python tools\install_mod.py --target "D:\你的VODKA目录" --yes
+```
+
+启动器找不到时，在 `tools\launcher_path.txt` 写一行启动器目录或 `vodka-launcher.exe` 全路径，`03-启动游戏+同步.bat` 会优先读它。
+
+### 六个 bat 的分工
+
+| 文件 | 作用 | 一键安装会跑吗 |
+|---|---|---|
+| `一键安装.bat` | 依次执行 04 → 01 → 02 | 本体 |
+| `01-安装Mod.bat` | 部署 asi + Luau 脚本到 runner | ✅ 第 2 步 |
+| `02-同步歌单.bat` | 下歌 + **自动**预生成歌词（内含 05） | ✅ 第 3 步 |
+| `03-启动游戏+同步.bat` | 拉起游戏；后台补同步+生成歌词 | ❌ 需自行双击 |
+| `04-安装Python依赖.bat` | 装 4 个 Python 库 | ✅ 第 1 步 |
+| `05-预生成歌词.bat` | 单独重跑歌词预生成 | ⚠️ 由 02 内部调用 |
+| `06-重抓指定歌词.bat` | 修单曲歌词（需交互输入） | ❌ 按需使用 |
+
 ---
 
 ## 0. 一句话目标
