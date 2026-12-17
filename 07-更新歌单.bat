@@ -17,6 +17,11 @@ echo.
 call "%~dp0tools\find_python.bat" /auto
 if errorlevel 1 goto NOPY
 set "PY=%PYEXE%"
+call "%~dp0tools\ensure_deps.bat"
+if errorlevel 1 (
+  pause
+  exit /b 1
+)
 if not defined PY goto NOPY
 
 if not exist "tools\sync_radio.py" (
