@@ -19,9 +19,13 @@
 路径不用改：安装器会自动找 VODKA（判据是目录里有 vodka.exe）。
 找不到时手动指定：python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 
+以前装过别的 VISE / 整合包不用手动卸载：安装器会把 VISE 整套覆盖成 0.5.2，
+旧的 vise-menu / vise-mnk / vise-console / hello 插件会自动改名加 .off（原文件保留），
+你原来的 vise.ini 备份在 <你的VODKA目录>\.mod_backup\<时间戳>\。
 
-【九个 bat】
-  一键安装.bat            新手只要这个（= 04 + 01 + 02）
+
+【十个 bat】
+  一键安装.bat            新手只要这个（= 04 + 01 + 02 + 09）
   01-安装Mod.bat          部署插件到 VODKA
   02-同步歌单.bat         下歌 + 自动生成歌词
   03-启动游戏+同步.bat    ★日常就用这个（启动游戏，后台补同步）
