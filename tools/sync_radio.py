@@ -39,6 +39,10 @@ STATE_PATH = os.path.join(C.APP_DIR, "sync_state.json")
 AUDIO_EXTS = (".mp3", ".flac", ".m4a", ".ogg", ".wav", ".mp4", ".aac", ".wma")
 _BAD = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 
+# --no-lyrics 的全局开关。_run_lyrics_pregen 里统一判断（它有 6 个调用点，
+# 在调用点各写 if 一定漏）。main() 解析参数后置位。
+NO_LYRICS = False
+
 
 # ---------------------------------------------------------------------- 日志
 def setup_log(quiet=False):
@@ -69,7 +73,15 @@ def _runner_from_music_dir(d):
 
 def _run_lyrics_pregen(dirs, log):
     """歌池变动后重新预生成歌词（PNG 长条 + scripts\\lib\\netease_lyrics_library.luau）。
-    游戏脚本直接 require 歌词库，不再需要后台服务；失败只记日志，不影响电台播放。"""
+    游戏脚本直接 require 歌词库，不再需要后台服务；失败只记日志，不影响电台播放。
+
+    ⚠ 加了 NO_LYRICS 开关（--no-lyrics）：这里统一拦截，而不是在每个调用点
+      各写一个 if —— 那个函数有 6 个调用点（缩池/换血/无新歌/正常结束/未登录/restore），
+      漏一个就出现「明明说了不抓歌词，某个分支还是抓了」。
+    """
+    if NO_LYRICS:
+        log.info("歌词预生成：已跳过（--no-lyrics）")
+        return
     script = os.path.join(HERE, "lyrics_pregen.py")
     if not os.path.exists(script):
         return
@@ -201,10 +213,17 @@ def adopt_existing_files(st, music_dir, log=None):
       1. 缩池判断 len(tracks) > pool_target 失效，池子能无限膨胀；
       2. want = pool_target - len(tracks) 偏大，把已有歌曲再下一遍（重复下载）。
     典型成因：--restore 用 shutil.move 移回文件（保留原 mtime）但没写 state；
-             或 state 文件被删/上次运行被强杀。
+             或 state 文件被删/上次运行被强杀；**或玩家自己往 music 里拖了歌**。
 
     已有登记的一律不动（按 file 字段比对），只补缺的。
     返回补进来的条数。
+
+    ⚠ 关键：本地补登记的歌用 `ts = 现在`，**不是文件 mtime**。
+      原因见 retire_tracks 的注释：缩池/换血按 ts 从旧到新退歌。玩家从别处
+      拷进来的老歌 mtime 可能是好几年前的，用 mtime 会让它排到最前面，
+      下次换血第一个就被搬进 removed-music —— 玩家自己放进去的歌被脚本删掉，
+      这是最不能接受的 bug。用「发现它的时刻」当 ts，等价于「它是最新的」，
+      要退也只会在网易云自己下的那批里退。
     """
     tracks = st.setdefault("tracks", {})
     if not music_dir or not os.path.isdir(music_dir):
@@ -212,6 +231,7 @@ def adopt_existing_files(st, music_dir, log=None):
 
     known_files = set(it.get("file", "") for it in tracks.values())
     adopted = 0
+    now = time.time()
     for fn in sorted(os.listdir(music_dir)):
         if os.path.splitext(fn)[1].lower() not in AUDIO_EXTS:
             continue
@@ -219,30 +239,28 @@ def adopt_existing_files(st, music_dir, log=None):
         if not os.path.isfile(p):
             continue
         stem = os.path.splitext(fn)[0]
-        if " - " in stem:
-            title, artists = stem.rsplit(" - ", 1)
-        else:
-            title, artists = stem, ""
+        # 文件名拆分交给 split_song_name（能吃掉「01. 」序号、「(1)」副本后缀、
+        # 「歌名_歌手」「歌手-歌名」这些玩家自己命名的常见写法）
+        title, artists = split_song_name(stem)
         key = "file:" + fn          # 合成 key：不冒充真实 song id
         if key in tracks or fn in known_files:
             continue
-        try:
-            mtime = os.path.getmtime(p)
-        except Exception:
-            mtime = time.time()
         tracks[key] = {
             "file": fn,
             "title": title.strip(),
             "artists": artists.strip(),
             "ext": os.path.splitext(fn)[1].lstrip(".").lower(),
             "br": 0,
-            "ts": mtime,
+            # ⚠ 用 now 不用 mtime：玩家的老文件 mtime 可能很早，
+            #   用 mtime 会让它变成「最旧的歌」而被换血优先退掉。
+            "ts": now,
             "adopted": True,        # 标记：来自本地扫描，非本次下载
         }
         adopted += 1
     if adopted and log:
-        log.info("[修复] 有 %d 首歌只在磁盘上、没进同步状态，已补登记（不会重复下载）", adopted)
+        log.info("[修复] 有 %d 首歌只在磁盘上、没进同步状态，已补登记（不会重复下载，也不会被换血优先退掉）", adopted)
     return adopted
+
 
 
 def save_state(st):
@@ -257,6 +275,49 @@ def safe_name(text):
     s = _BAD.sub(" ", str(text or ""))
     s = re.sub(r"\s+", " ", s).strip().strip(".")
     return s.strip()
+
+
+# 玩家自己拖进来的文件名五花八门，这里能处理这些常见写法：
+#   「歌名 - 歌手」      → (歌名, 歌手)          ← 我们自己的格式，最优先
+#   「歌手 - 歌名」      → 判不出方向，按「歌名 - 歌手」处理（查歌词时两边都会试）
+#   「01. 歌名 - 歌手」  → 去掉音轨号
+#   「01 歌名」          → 去掉音轨号
+#   「歌名(1)」          → 去掉副本后缀
+#   「歌名_歌手」        → 下划线也当分隔符
+#   「歌名」             → (歌名, "")
+_LEAD_TRACK_NO = re.compile(r"^\s*(?:track\s*)?\d{1,3}\s*[-.)、_]?\s+", re.IGNORECASE)
+# 「01、稻香」这种：数字+顿号/点号紧贴歌名、后面没有空格，上一条匹配不到。
+# 单独补一条，要求分隔符必须是顿号/点/右括号这类不会出现在歌名开头的字符。
+_LEAD_TRACK_NO_TIGHT = re.compile(r"^\s*\d{1,3}\s*[、.．)）]\s*(?=\S)")
+_COPY_SUFFIX = re.compile(r"\s*[\(（\[【]\s*(?:副本|copy|\d+)\s*[\)）\]】]\s*$", re.IGNORECASE)
+
+
+def split_song_name(stem):
+    """把文件名主干拆成 (歌名, 歌手)。拆不出歌手就返回 ("", 由调用方当歌名用)。
+
+    为什么要单独写：玩家自己加的歌常常是「01. 晴天.mp3」「晴天(1).mp3」
+    「晴天_周杰伦.mp3」这种。原来只认 ` - `，剩下的一律当归歌名，
+    结果查歌词时拿「01. 晴天」去搜，永远搜不到。
+    """
+    s = str(stem or "").strip()
+    if not s:
+        return "", ""
+    # 1. 去掉副本后缀（Windows「复制」产生的 (1)）
+    s = _COPY_SUFFIX.sub("", s)
+    # 2. 去掉音轨号前缀（01. / 01 - / 01_ / track 01 / 01、）
+    s = _LEAD_TRACK_NO.sub("", s)
+    s = _LEAD_TRACK_NO_TIGHT.sub("", s)
+    # 3. 主分隔符 ` - `（两边都允许有空格变体）
+    m = re.split(r"\s+[-–—]\s+", s, maxsplit=1)
+    if len(m) == 2 and m[0].strip() and m[1].strip():
+        return m[0].strip(), m[1].strip()
+    # 4. 下划线：只在恰好一个下划线时当分隔符（多个下划线通常是歌名本身带的）
+    if s.count("_") == 1:
+        a, b = s.split("_", 1)
+        if a.strip() and b.strip():
+            return a.strip(), b.strip()
+    # 5. 拆不出来：整串当歌名
+    return s.strip(), ""
 
 
 def track_filename(meta, ext):
@@ -397,11 +458,30 @@ def retire_tracks(state, tracks, dirs, n_remove, log, dry_run=False):
 
     返回实际退掉的数量。--rotate 换血和「池子超额自动缩池」都走这里，
     保证两条路径的文件搬移行为完全一致（不会一边删一边留）。
+
+    ⚠ 两条硬保护，都是为了不碰玩家自己放进去的歌：
+      1. `adopted=True` 的歌**永远不退**。这类是玩家手动拖进 music 的，
+         脚本没权替他决定去留 —— 哪怕池子超了也不动它。
+         （sync_radio 自己下的歌没有 adopted 标记，正常参与换血。）
+      2. 排序用 ts 从旧到新，而 adopt_existing_files 给补登记的歌写的是
+         「发现时刻」而不是文件 mtime，所以玩家的老文件不会被误判成最旧。
     """
     if n_remove <= 0 or not tracks:
         return 0
-    items = sorted(tracks.items(), key=lambda kv: kv[1].get("ts", 0))
+
+    # 只从「脚本自己下的」里挑要退的歌；玩家的歌（adopted）直接排除
+    candidates = [(sid, it) for sid, it in tracks.items() if not it.get("adopted")]
+    skipped_player = len(tracks) - len(candidates)
+    if skipped_player and log:
+        log.info("跳过 %d 首玩家自己添加的歌（不参与退池）", skipped_player)
+
+    items = sorted(candidates, key=lambda kv: kv[1].get("ts", 0))
     n_remove = min(n_remove, len(items))
+    if n_remove <= 0:
+        if skipped_player and log:
+            log.info("[注意] 池子里只剩玩家自己的歌了，没有可退的网易云歌曲。")
+        return 0
+
     tray = os.path.join(os.path.dirname(dirs[0]), "removed-music",
                         "tray-" + time.strftime("%Y%m%d-%H%M%S"))
     removed = 0
@@ -446,8 +526,21 @@ def main():
                     help="换血时从哪里找歌：fav（我喜欢的音乐）/ daily / all_mine / 歌单ID，"
                          "多个用逗号分隔。不填 = 用 config 里的 playlists")
     ap.add_argument("--yes", action="store_true", help="不询问，直接执行")
+    ap.add_argument("--no-lyrics", action="store_true",
+                    help="不同步/不预生成歌词（只维护歌曲文件）")
+    ap.add_argument("--lyrics-only", action="store_true",
+                    help="只按 music 目录里现有的文件重跑歌词预生成，不下载、不动歌单、"
+                         "不需要登录。玩家自己往 music 里加了歌就用这个")
+    ap.add_argument("--unadopt", action="store_true",
+                    help="维护用：把「早期版本误标成 adopted 的网易云歌曲」清掉 adopted 标记，"
+                         "让它们重新参与换血。老版本（state 里还没有真实 song id 时）会把脚本"
+                         "自己下的歌也标成 adopted，导致可退候选变少。新装用户用不到这个。")
     args = ap.parse_args()
     log = setup_log(args.quiet)
+
+    # 置位 --no-lyrics（_run_lyrics_pregen 里统一拦截，见那里的注释）
+    global NO_LYRICS
+    NO_LYRICS = bool(args.no_lyrics)
 
     cfg = C.load_config()
     gr = cfg.get("game_radio") or {}
@@ -460,6 +553,71 @@ def main():
     primary, extra_dirs = dirs[0], dirs[1:]
     state = load_state()
     tracks = state["tracks"]
+
+    # ---- --lyrics-only：只按现有文件重抓歌词（玩家自己加歌的主路径）
+    # 不下载、不碰 song pool、不需要网易云登录。adopt 仍要跑，这样新加的歌
+    # 既会进 state（不会被当无主文件），又能被歌词预生成扫到。
+    if args.lyrics_only:
+        adopted = adopt_existing_files(state, primary, log)
+        if adopted:
+            save_state(state)
+        log.info("只重抓歌词：按 %s 里现有的 %d 个音频文件跑一遍",
+                 primary, len([f for f in os.listdir(primary)
+                              if f.lower().endswith(AUDIO_EXTS)]))
+        _run_lyrics_pregen(dirs, log)
+        return 0
+
+    # ---- --unadopt：维护用。清掉早期版本「把脚本自己下的歌也标成 adopted」留下的标记。
+    #
+    # 为什么需要：adopted 的歌被 retire_tracks 硬保护（永不退池）。老版本的 state 里
+    # 没有真实 song id，adopt_existing_files 只能用 "file:"+文件名 合成 key，于是
+    # 连脚本自己下载的歌也变成了 adopted，可退候选就少了一大截。
+    #
+    # 判据（两条同时满足才清）：
+    #   1. 文件名严格等于 `歌名 - 歌手` 或 `歌名`（track_filename 的产出格式）。
+    #      玩家拖进来的文件很少正好长这样 —— 常见的是「01. 歌名」「歌名(1)」「歌名_歌手」。
+    #   2. ts 与池子里其他 adopted 的 ts 间隔 <= 30 秒（脚本连续下载的节奏）。
+    #      玩家手动拖歌不会有这种密集节奏。
+    # 建议先加 --dry-run 看一眼会清哪些。
+    if args.unadopt:
+        mine = [(k, it) for k, it in tracks.items() if it.get("adopted")]
+        if not mine:
+            log.info("没有 adopted 标记的歌，不需要处理")
+            return 0
+        times = sorted(it.get("ts", 0) for _, it in mine)
+
+        def _in_burst(ts):
+            # 和相邻 adopted 的时间差在 30s 内 -> 视为脚本批量写入
+            for t2 in times:
+                if t2 != ts and 0 < abs(t2 - ts) <= 30:
+                    return True
+            return False
+
+        targets = []
+        for k, it in mine:
+            fn = it.get("file", "")
+            stem = os.path.splitext(fn)[0]
+            title = (it.get("title") or "").strip()
+            artists = (it.get("artists") or "").strip()
+            expect = ("%s - %s" % (title, artists)) if artists else title
+            if stem != expect:
+                continue          # 文件名不是我们的格式 -> 大概率是玩家自己命名的，保留
+            if not _in_burst(it.get("ts", 0)):
+                continue          # 时间上孤立 -> 可能确实是玩家单独放的，保留
+            targets.append(k)
+        log.info("adopted 共 %d 首，其中判定为「脚本自己下的、被误标」的有 %d 首",
+                 len(mine), len(targets))
+        if args.dry_run:
+            for k in targets:
+                log.info("  [dry-run] 将清标记: %s", tracks[k].get("file"))
+            log.info("dry-run：没有实际修改。去掉 --dry-run 才会写盘。")
+            return 0
+        for k in targets:
+            tracks[k].pop("adopted", None)
+        save_state(state)
+        log.info("已清掉 %d 首的 adopted 标记，它们重新参与换血"
+                 "（下次换歌可能会被退到 removed-music）", len(targets))
+        return 0
 
     # 把「磁盘上有、state 没登记」的歌补进 tracks（--restore 恢复过的、state 被删过的都属这类），
     # 否则 want 会按 0 基数算，把已经存在的歌再下一遍。
@@ -479,7 +637,11 @@ def main():
             except Exception:
                 pass
         print("  当前位置：%s" % primary)
-        print("  歌曲数量：%d 首（配置上限 %d 首）" % (len(tracks), cap))
+        # 只标出「自己加的」有多少，配额仍按总量算（否则 want 会算错，见缩池注释）
+        n_mine_s = sum(1 for it in tracks.values() if it.get("adopted"))
+        print("  歌曲数量：%d 首（上限 %d 首）" % (len(tracks), cap))
+        if n_mine_s:
+            print("  其中 %d 首是补登记/你自己加的（换血时不会被退掉）" % n_mine_s)
         print("  占用空间：%.0f MB" % total_mb)
         if items:
             first = items[0][1].get("file", "")
@@ -597,6 +759,15 @@ def main():
             log.info("读取客户端登录态失败: %r", e)
     if not acc:
         log.info("未登录/登录失效：请先在本机登录网易云音乐 PC 客户端，再重新运行本脚本")
+        # ⚠ 关键：不能直接返回。玩家自己往 music 里拖的歌不需要登录也能抓歌词
+        #   （歌词走的是公开搜索接口，不用账号）。这里是「启动游戏」那条路最常走进来的
+        #   分支 —— 很多人根本不登录客户端，就在手动管理音乐文件夹。直接 return
+        #   会让他们的歌永远没有歌词，而脚本却什么都不说。
+        if args.no_lyrics:
+            return 1
+        log.info("先给音乐文件夹里现有的歌跑一遍歌词预生成（不需要登录）...")
+        _run_lyrics_pregen(dirs, log)
+        log.info("歌词已按现有文件更新。想从网易云歌单补新歌，才需要登录客户端。")
         return 1
     uid = acc["uid"]
 
@@ -627,11 +798,29 @@ def main():
             log.info("写回 pool_tracks 失败（不影响本次同步）: %r", e)
 
     # ---- 先缩池（多了把最旧的移到 removed-music，不硬删，可用 --restore 找回）
+    #
+    # ⚠ 这里用 len(tracks)（总量）而不是「只数网易云的」，是刻意的：
+    #   游戏里能播的总量就是 pool_target，玩家自己加的歌**要算在总量里**。
+    #   如果让 adopted 的歌不占配额，want 会变成 (pool_target - 少数几首)，
+    #   脚本就会去下载一大批新歌把池子撑爆 —— 试过一次，40 首网易云 + 61 首
+    #   补登记，want 算成 60，差点下 60 首。
+    #
+    #   所以：总量按 pool_target 控制不变；但 retire_tracks 内部只从「非 adopted」
+    #   里挑退的歌，玩家的歌永远不动。玩家加 5 首 → 总量 105 → 退 5 首网易云的旧歌
+    #   → 总量回到 100。这个行为是合理的（游戏总共就播 100 首），而且退掉的都能找回。
+    n_mine = sum(1 for it in tracks.values() if it.get("adopted"))
+    if n_mine:
+        log.info("池子构成：%d 首自网易云下载 + %d 首补登记/你自己加的（后者不会被退）",
+                 len(tracks) - n_mine, n_mine)
     if len(tracks) > pool_target:
         n_remove = len(tracks) - pool_target
-        log.info("歌曲池超出 %d 首，把最旧的 %d 首移到 removed-music（可用 --restore 找回）",
+        log.info("歌曲超过上限 %d 首，把最旧的 %d 首移到 removed-music（可用 --restore 找回）",
                  pool_target, n_remove)
-        retire_tracks(state, tracks, dirs, n_remove, log, dry_run=args.dry_run)
+        retired = retire_tracks(state, tracks, dirs, n_remove, log, dry_run=args.dry_run)
+        if retired < n_remove and not args.dry_run:
+            log.info("[注意] 实际只退了 %d 首：剩下 %d 首里没有可退的了"
+                     "（你自己加的歌不参与退池）。想缩到 %d 首就自己从 music 里移走几首。",
+                     retired, n_remove - retired, pool_target)
 
     # ---- 先把候选池算出来（换血要先知道「有没有新歌可补」，不能先退旧歌再发现补不回来）
     seen = set(state.get("seen") or [])
@@ -647,7 +836,7 @@ def main():
         # 情况 A：歌单里的歌全都已经在池里了 —— 这时候清空 seen 也拿不到新歌，
         # 旧版会打印「清空已播记录重新随机」但其实什么也加不进去，容易让人以为脚本坏了。
         if len(in_pool) >= len(all_ids):
-            log.info("歌单里共 %d 首，全部都已经在歌曲池里了（池子 %d/%d 首），没有新歌可加。",
+            log.info("歌单里共 %d 首，全部都已经在池里了（池子 %d/%d 首），没有新歌可加。",
                      len(all_ids), len(tracks), pool_target)
             _warn_if_pool_short(len(tracks), pool_target, len(all_ids), log)
             state["seen"] = []
@@ -691,11 +880,13 @@ def main():
             save_state(state)
 
     # ---- 计算还要加几首
+    # ⚠ 用 len(tracks)（总量），和上面缩池一致。别改成只数非 adopted ——
+    #   那样 want 会偏大，脚本会下载一大批新歌把池子撑爆（见缩池处的注释）。
     want = (pool_target - (len(tracks) - dry_retired)) if args.count is None else max(0, args.count)
     if want <= 0:
-        log.info("歌曲池已满（%d/%d 首）。想换一批歌就双击 07-更新歌单.bat；"
+        log.info("歌曲已满 %d 首。想换一批歌就双击 07-更新歌单.bat；"
                  "想扩容就把 tools\\config.json 的 game_radio.pool_tracks 改大"
-                 "（或命令行 --pool 新数量）后再双击 02-同步歌单.bat", len(tracks), pool_target)
+                 "（或命令行 --pool 新数量）后再双击 02-同步歌单.bat", pool_target)
         save_state(state)
         _run_lyrics_pregen(dirs, log)
         return 0
@@ -813,8 +1004,11 @@ def main():
             total_mb += os.path.getsize(os.path.join(primary, it.get("file", ""))) / 1048576.0
         except Exception:
             pass
-    log.info("完成：新增 %d 首，跳过/失败 %d 首；当前歌曲池 %d/%d 首，占 %.0f MB",
-             added, failed, len(tracks), pool_target, total_mb)
+    # 统计里额外提一句「自己加的」有多少，方便玩家理解自己的歌在哪
+    n_mine_end = sum(1 for it in tracks.values() if it.get("adopted"))
+    extra = ("（其中 %d 首是你自己加的）" % n_mine_end) if n_mine_end else ""
+    log.info("完成：新增 %d 首，跳过/失败 %d 首；当前歌曲池 %d/%d 首%s，占 %.0f MB",
+             added, failed, len(tracks), pool_target, extra, total_mb)
     # 池子还是没满 —— 说明可选歌曲不够（或大量被跳过），给出补救办法
     _warn_if_pool_short(len(tracks), pool_target, len(all_ids), log)
     _run_lyrics_pregen(dirs, log)

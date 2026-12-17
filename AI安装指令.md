@@ -67,7 +67,7 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 | `02-同步歌单.bat` | 下歌 + **自动**预生成歌词（内含 05） | ✅ 第 3 步 |
 | `03-启动游戏+同步.bat` | 拉起游戏；后台补同步+生成歌词 | ❌ 需自行双击 |
 | `04-安装Python依赖.bat` | 装 4 个 Python 库 | ✅ 第 1 步 |
-| `05-预生成歌词.bat` | 单独重跑歌词预生成 | ⚠️ 由 02 内部调用 |
+| `05-预生成歌词.bat` | 重抓歌词：先补登记你自己拖进 `music` 的歌，再抓歌词（`--lyrics-only`） | ⚠️ 由 02 内部调用 |
 | `06-重抓指定歌词.bat` | 修单曲歌词（需交互输入） | ❌ 按需使用 |
 | `07-更新歌单.bat` | 换一批新歌（旧歌移到 `removed-music`） | ❌ 按需使用 |
 | `08-找回换掉的歌.bat` | 把 07 移走的歌搬回来 | ❌ 按需使用 |
@@ -286,7 +286,40 @@ python tools\sync_radio.py --restore           # 全部找回（池子会变大�
 - 改歌单来源：编辑 `tools\config.json` 的 `game_radio.playlists`（`fav` / `daily` / `all_mine` / 歌单数字 id）。
 - 改数量/音质：`game_radio.pool_tracks`、`game_radio.quality`。
 - 一键启动：`03-启动游戏+同步.bat`（后台同步歌单 + 自动预生成歌词 + 自动找启动器；找不到时可用 `tools\launcher_path.txt` 指定）。
-- 歌词预生成：`05-预生成歌词.bat`（一次性运行 `python tools\lyrics_pregen.py`，几秒钟；同步歌单后也会自动跑）。换过歌 / 删过歌 / 想重拉歌词时双击一次即可；也可命令行 `python tools\lyrics_pregen.py --runner "D:\你的VODKA目录"`。
+- 歌词预生成：双击 `05-预生成歌词.bat`（实际执行 `python tools\sync_radio.py --lyrics-only`，几秒钟；同步歌单/启动游戏后也会自动跑）。换过歌 / 删过歌 / 想重拉歌词时双击一次即可。
+
+  > **为什么是 `--lyrics-only` 而不是直接跑 `lyrics_pregen.py`**：`--lyrics-only` 会先调
+  > `adopt_existing_files` 把「磁盘上有、state 里没登记」的音频补登记进 `tracks`，再抓歌词。
+  > 直接跑 `lyrics_pregen.py` 只抓歌词、不补登记，玩家自己拖进来的歌会一直处于"无主"状态，
+  > 下次换血时可能被误判。想指定 runner 时用 `python tools\lyrics_pregen.py --runner "D:\你的VODKA目录"`。
+
+- **玩家自己往 music 目录加歌（不需要网易云账号）**：直接把音频文件拖进
+  `<VODKA>\plugins\gta6-custom-radio\music\`，然后双击 `03-启动游戏+同步.bat` 或 `05-预生成歌词.bat`。
+  脚本会自动识别新文件并抓歌词，命令行等价写法：
+
+  ```
+  python tools\sync_radio.py --lyrics-only      # 补登记 + 抓歌词，不下载、不动歌单、不需要登录
+  python tools\sync_radio.py --no-lyrics        # 只维护歌曲文件，完全不碰歌词
+  ```
+
+  三条硬保证：
+
+  1. **玩家加的歌不会被退池**。`adopt_existing_files` 给补登记的歌打 `adopted: True`，
+     `retire_tracks` 里 `candidates` 明确排除 `adopted` —— 哪怕池子超了也只退网易云自己下的那些。
+  2. **老文件不会被误判成"最旧"**。补登记的 `ts` 写的是「发现时刻」（`time.time()`）而不是
+     文件 `mtime`；玩家从别处拷进来的老歌 `mtime` 可能是几年前的，用 `mtime` 会让它第一个被换血退掉。
+  3. **文件名拆分兜住各种写法**。`split_song_name()` 能处理 `歌名 - 歌手` / `01. 歌名 - 歌手` /
+     `歌名_歌手` / `歌名(1)` / `歌名（副本）` / `稻香 [1]` / `01、稻香` / `track 05 - ...`，
+     拆不出歌手就整串当歌名（仍然会去搜）。回归测试：`python tools\test_split_song_name.py`（21 例）。
+
+  > ⚠ `split_song_name` 在 `sync_radio.py` 和 `lyrics_pregen.py` 里各有一份，**逻辑必须完全一致**。
+  > 拆错一边，`sync_radio` 登记的歌名和歌词库的查表键就对不上，表现为「歌在池里但没歌词」。
+  > 改一边必须同步改另一边，然后跑一次对照（22 个用例应当逐字相同）。
+
+  > **维护开关**：`python tools\sync_radio.py --unadopt --dry-run`。老版本的 state 里没有真实
+  > song id，会把脚本自己下载的歌也标成 `adopted`，导致可退候选变少。这个开关按「文件名符合
+  > `track_filename` 格式 + `ts` 呈批量写入节奏」两条判据，把误标的标记清掉。新装用户用不到。
+
 - 单曲歌词不对 / 缺失：双击 `06-重抓指定歌词.bat`，输入歌名或歌手（支持中文，可输入 `*` 重抓全部），会清掉这几个关键词命中的缓存再重新抓。命令行等价写法：`python tools\lyrics_pregen.py --refetch "歌名或歌手"`（可多次 `--refetch`，`--refetch "*"` 清空全部缓存）。
 - 如果以后换了游戏/启动器目录：重新跑一次 `python tools\install_mod.py --yes` 即可重新探测并更新配置。
 
