@@ -41,8 +41,44 @@ def _dpapi_unprotect(blob):
 
 
 def default_client_dir():
+    """定位网易云客户端的内嵌浏览器数据目录。
+
+    默认是 %LOCALAPPDATA%\\Netease\\CloudMusic\\webapp91x64，
+    但客户端版本 / 32 位系统下目录名可能是 webapp91x32 等，
+    所以这里做一次兜底：扫 CloudMusic 下的 webapp*，取真正同时含
+    Cookies + LocalPrefs.json 的那个（优先 64 位、优先数字大的版本）。
+    """
     la = os.environ.get("LOCALAPPDATA") or os.path.expandvars(r"%LOCALAPPDATA%")
-    return os.path.join(la, "Netease", "CloudMusic", "webapp91x64")
+    root = os.path.join(la, "Netease", "CloudMusic")
+
+    # 1) 优先按常规名找
+    for name in ("webapp91x64", "webapp91x32"):
+        d = os.path.join(root, name)
+        if _is_client_data_dir(d):
+            return d
+
+    # 2) 兜底：扫 webapp*，按 "64 位优先 + 名字倒序" 挑第一个有效的
+    try:
+        cands = [n for n in os.listdir(root) if n.lower().startswith("webapp")]
+    except OSError:
+        cands = []
+    cands.sort(key=lambda n: ("x64" in n.lower(), n), reverse=True)
+    for n in cands:
+        d = os.path.join(root, n)
+        if _is_client_data_dir(d):
+            return d
+
+    # 3) 都没找到：仍返回常规路径，让调用方抛出带路径的原始错误
+    return os.path.join(root, "webapp91x64")
+
+
+def _is_client_data_dir(d):
+    """该目录是否是有效的客户端数据目录（Cookies 与 LocalPrefs.json 都在）。"""
+    try:
+        return (os.path.exists(os.path.join(d, "Cookies"))
+                and os.path.exists(os.path.join(d, "LocalPrefs.json")))
+    except OSError:
+        return False
 
 
 def read_client_cookies(client_dir=None):

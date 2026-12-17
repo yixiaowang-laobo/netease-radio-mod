@@ -105,7 +105,30 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 
 ---
 
-## 2. 包里有什么
+## 2. 使用者的机器上除了这个包还需要什么
+
+**先确认这几项，缺一项就跑不通**（对应 README_必读.txt 的【开始前需要】）：
+
+| 必须有 | 判据 / 说明 |
+|---|---|
+| GTA6 游戏本体 | 能正常进游戏，**build 1.0.2.1**。`vise-bundle.json` 里 `target_build: "1.0.2.1"`，版本不符插件不加载 |
+| VODKA 启动器 | 目录里有 **`vodka.exe`** 才算 runner（`install_mod.py` 唯一判据）。runner ≠ 游戏本体目录（游戏本体是 `game_scarlett_master.exe`） |
+| 网易云音乐 PC 客户端，**已登录** | 脚本读 `%LOCALAPPDATA%\Netease\CloudMusic\webapp*\Cookies` 里的 `MUSIC_U`，复用登录态、不用扫码。包里无歌曲、无账号 |
+| Windows 10/11 **64 位** | VISE bundle 是 `windows-x64`；登录态解密用 Windows DPAPI（`CryptUnprotectData`）+ AES-256-GCM |
+| 磁盘空间 ~1.1 GB | 歌曲池 100 首，落在 `<runner>\plugins\gta6-custom-radio\music` |
+
+**不需要操心**：
+
+- **Python 3.8+**：没装也行，`tools\find_python.bat /auto` 会从华为云 / npmmirror / python.org 三源下载 3.12.10 并静默安装（`/quiet InstallAllUsers=0 PrependPath=1`，免管理员）。
+- **pip 依赖** `requests` / `mutagen` / `cryptography` / `pillow`：`04` 或一键安装自动装（腾讯云源 → 清华源兜底），装完用 `import` 实跑验证。
+- **VISE**：已打包在 `mod\`（`vise_core.dll` 0.5.2、`xinput1_4.dll` entry_proxy、`ViceHook.dll`、`vise-luau.asi`、`vise-vfs.asi`），不用另外下载安装。
+- **ffmpeg / 解码器 / 管理员权限 / 黑胶 VIP**：都不需要。非 VIP 也能用，只是部分歌会被跳过（`play_trial: false` 不播试听片段）。
+
+> 排错提示：如果同步脚本报「未找到网易云客户端数据目录」，让使用者**先打开网易云客户端并确认已登录**；客户端版本不同，数据目录名可能是 `webapp91x64` 或 `webapp91x32`，`client_cookie.default_client_dir()` 会自动扫 `webapp*` 找同时含 `Cookies` + `LocalPrefs.json` 的那个。
+
+---
+
+## 3. 包里有什么
 
 ```
 网易云电台Mod_v1.4/
@@ -130,7 +153,7 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 
 ---
 
-## 3. 你要执行的步骤（按顺序，逐步验证）
+## 4. 你要执行的步骤（按顺序，逐步验证）
 
 ### 第 1 步：确认 Python 环境
 
@@ -224,7 +247,7 @@ python tools\sync_radio.py
 
 ---
 
-## 4. 卸载
+## 5. 卸载
 
 删掉 runner 目录里这些文件/目录即可（其它数据不动）：
 
@@ -240,7 +263,7 @@ profiles\, scripts\, tools\, mods\, licenses\
 
 ---
 
-## 5. 注意事项
+## 6. 注意事项
 
 - **账号安全**：`tools\config.json` 含使用者自己的 cookie，不要发给别人或上传；分享时只发原始压缩包。
 - **只在本机运行**：客户端 cookie 解密依赖 Windows DPAPI，只能在使用者自己的 Windows 用户会话下成功。
@@ -249,7 +272,7 @@ profiles\, scripts\, tools\, mods\, licenses\
 
 ---
 
-## 6. 给 AI 的执行清单
+## 7. 给 AI 的执行清单
 
 - [ ] 确认 Python 与四个依赖可用（`requests` / `mutagen` / `cryptography` / `PIL`；注意包名是 `pillow`，模块名是 `PIL`）
 - [ ] `python tools\install_mod.py --find` 看探测结果（路径因机器而异）
