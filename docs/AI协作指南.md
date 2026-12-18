@@ -21,8 +21,9 @@ GTA6（Xbox 1.0.2.1 经 **VODKA** 兼容层在 Windows 运行）里的**网易�
 - 技术栈：Python 3.8+（`requests` / `mutagen` / `cryptography` / `pillow`）、Windows bat、VISE Luau 脚本、asi 补丁
 - 仓库：`yixiaowang-laobo/netease-radio-mod`（Private，分支 `main`）
 - 工作目录记为 `<repo>`（例：`K:\gta6\NetEaseRadio`）；runner 目录是含 `vodka.exe` 的目录（例：`D:\VODKA`）
-- 当前内部版本：**v1.5.1**（2026-12-18 · 小版本：补丁 14 自行车/头盔电台兼容、歌词底边 0.78；版本号三段规则：补丁/修 bug/小更新只升第三位）
-- 玩家发布包（纯净版）：**不带任何开发文档** —— `tools/make_release.py` 的 `is_release_file()` 过滤 `EXCLUDE_FILES`（`AGENTS.md`、`docs/` 下 7 份开发文档）与 `.github/`；保留 `README_必读.txt`、`AI安装指令.md`、`docs/*.png`、`mod/docs`、`mod/licenses`、`SHA256SUMS.txt`。新增开发文档要同步加进排除表；玩家文档不要引用被排除文件（详见 `工作流.md` §7）
+- 当前内部版本：**v1.5.4**（2026-12-18 · 小版本：玩家设置迁 runner 侧 `.radio_prefs.json`、缩池确认、removed-music 保留最近 10 批、部署不再装开发目录、更新说明入库 `release-notes/`、回归测试进 CI；版本号三段规则：补丁/修 bug/小更新只升第三位）
+- **玩家外发包（纯净版）→ `tools/make_clean_pkg.py`**：只留玩家双击就能用的最小集（根 11 个 bat、`README_必读.txt`、`AI安装指令.md`、`更新说明.txt`、`mod/licenses`、`mod/plugins`、`mod/profiles`、`mod/scripts`、`tools/` 运行脚本与 `nr/*`、`docs/` 两张效果图、包内重写 `SHA256SUMS.txt`）；排掉开发文档、开发脚本、`mod/docs`、`mod/sdk`、`mod/tools`、`mod/scripts/examples`、`mod/mods`、`.github/`、`release-notes/`。⚠ `mod/profiles/` 绝不能排（VISE 运行时必需）。前缀规则与 `install_mod.py` 部署共用 `tools/nr/layout.py`。规则全文见 `工作流.md` §7 与脚本 docstring。
+- **开发快照 → `tools/make_release.py`**：完整仓库快照，只排 8 个开发文档 + `.github/`（给开发者/备份，不是外发包）。
 
 ## 1. 上手前必读（按顺序）
 

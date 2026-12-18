@@ -23,8 +23,9 @@ import zipfile
 from datetime import date
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VERSION = "1.5.3"
+VERSION = "1.5.4"
 ARCHIVE_ROOT = r"K:\全部产物归档"
+RELEASE_NOTES_DIR = os.path.join(ROOT, "release-notes")
 
 # 发布包（给玩家的安装包）**不带开发文档**：
 #   · 根 AGENTS.md / docs 下的 AGENTS、AI协作指南、工作流、踩坑记录、CONTRIBUTING、README、CHANGELOG
@@ -41,7 +42,9 @@ EXCLUDE_FILES = {
     "docs/README.md",
     "docs/CHANGELOG.md",
 }
-EXCLUDE_PREFIXES = (".github/",)
+# release-notes/：更新说明的仓库副本（开发侧），只以纯净版包内 更新说明.txt 的形式对外；
+# 完整快照也不带它（两份更新说明会让人不知道看哪份）。
+EXCLUDE_PREFIXES = (".github/", "release-notes/")
 
 SUMS_NAME = "SHA256SUMS.txt"
 
@@ -172,12 +175,13 @@ def main():
         return 1
 
     # ---- 隐私检查：确认没有不该进包的文件 ----
-    forbidden = ("config.json", "runner_paths.json", "sync_state.json",
+    # 忽略前导点：实际状态文件叫 .radio_state.json（带点），以前写 "radio_state.json" 漏匹配
+    forbidden = {"config.json", "runner_paths.json", "sync_state.json",
                  "lyrics_cache.json", "sync_radio.log", "launcher_path.txt",
-                 "radio_state.json")
+                 "radio_state.json"}
     with zipfile.ZipFile(zpath) as zf:
         leaked = [n for n in zf.namelist()
-                  if os.path.basename(n) in forbidden]
+                  if os.path.basename(n).lstrip(".").lower() in forbidden]
         music = [n for n in zf.namelist() if "/music/" in n]
     if leaked:
         print("[错误] 隐私文件泄漏进包:", leaked)

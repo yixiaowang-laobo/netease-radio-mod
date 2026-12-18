@@ -24,10 +24,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 from nr import discover  # noqa: E402
+from nr import layout  # noqa: E402
+from nr import prefs  # noqa: E402
 from nr import upgrade  # noqa: E402
 
 MOD_DIR = os.path.join(os.path.dirname(HERE), "mod")
-VERSION = "1.5.3"
+VERSION = "1.5.4"
 
 # 这些是「运行时由 tools\ 下的脚本预生成」的文件：仓库里只放占位（给校验器/打包用），
 # 安装时不能拿占位覆盖 runner 里已经生成好的真数据。
@@ -142,15 +144,29 @@ def _skip_generated(dirpath, names):
     return skipped
 
 
+def _ignore_for_install(dirpath, names):
+    """copytree 的 ignore 回调：开发侧目录（layout.MOD_DEV_DIRS）+ 已存在的生成文件。"""
+    skip = set(layout.mod_ignore(dirpath, MOD_DIR, names))
+    skip |= set(_skip_generated(dirpath, names))
+    return skip
+
+
 def install_to(d):
-    """把 mod\\ 部署到 runner 目录 d。幂等，只增不删。"""
+    """把 mod\\ 部署到 runner 目录 d。幂等，只增不删。
+
+    2026-12-18 起与打包共用同一份排除表（nr/layout.py）：
+    开发侧目录（mod\\docs、sdk、tools、mods、scripts\\examples）不再部署进 runner ——
+    以前玩家装完 runner 里会多出 80 个 VISE 示例/文档文件，升级也从不提示清理。
+    """
     _CURRENT_DST[0] = d
     try:
         for name in os.listdir(MOD_DIR):
             src = os.path.join(MOD_DIR, name)
             dst = os.path.join(d, name)
             if os.path.isdir(src):
-                shutil.copytree(src, dst, dirs_exist_ok=True, ignore=_skip_generated)
+                if layout.is_dev_mod_path(name):
+                    continue
+                shutil.copytree(src, dst, dirs_exist_ok=True, ignore=_ignore_for_install)
             else:
                 shutil.copy2(src, dst)
     finally:
@@ -191,6 +207,23 @@ def sync_config_paths(runners):
     gr["music_dir"] = primary
     gr["extra_music_dirs"] = extras
     gr["follow_launcher"] = True
+
+    # 玩家设置跟 runner 走（2026-12-18）：pool_tracks 的真源是 <runner>\.radio_prefs.json。
+    #   · 升级上来（prefs 还没有）：把当前 config.json 的 game_radio.pool_tracks 迁进 prefs，
+    #     这样以后再换包/重装/换目录也不会回到 30；
+    #   · 换新目录/新 runner（prefs 已有）：用 prefs 的值回填 config.json，config 只是缓存。
+    for d in runners:
+        try:
+            pr = prefs.load_prefs(d)
+            if pr.get("pool_tracks"):
+                gr["pool_tracks"] = int(pr["pool_tracks"])
+            elif gr.get("pool_tracks"):
+                pr = dict(pr)
+                pr["pool_tracks"] = int(gr["pool_tracks"])
+                prefs.save_prefs(d, pr)
+        except Exception as e:
+            print("[配置] 迁移 runner 设置失败（不影响安装）:", e)
+
     with open(cfg_path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
 

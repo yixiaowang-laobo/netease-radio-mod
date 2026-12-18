@@ -33,6 +33,11 @@ if not exist "tools\sync_radio.py" (
   exit /b 1
 )
 
+rem ---------- 先看当前池子与 removed-music 占用 ----------
+echo [当前状态]
+"%PY%" tools\sync_radio.py --summary
+echo.
+
 echo ------------------------------------------------------------
 set "CH="
 set /p "CH=请选择 [1=最近一批 / 2=全部 / 直接回车取消]: "

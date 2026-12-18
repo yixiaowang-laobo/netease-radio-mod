@@ -6,8 +6,6 @@ import os
 
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
-CACHE_DIR = os.path.join(APP_DIR, "cache")
-STATE_PATH = os.path.join(APP_DIR, "radio_state.json")
 
 DEFAULTS = {
     "account": {"cookie": "", "uid": 0, "nickname": "", "vip": False, "vip_label": ""},
@@ -17,23 +15,6 @@ DEFAULTS = {
     "playlists": ["fav", "daily"],
     "quality": "exhigh",          # standard / higher / exhigh / lossless
     "volume": 0.85,
-    "duck": {
-        "enabled": True,
-        "level": 0.10,            # 电台播放时把游戏音量压到 10%
-        "processes": ["vodka.exe", "game_scarlett_master.exe"],
-    },
-    "hotkeys": {
-        "toggle": "ctrl+alt+r",
-        "next": "ctrl+alt+n",
-        "pause": "ctrl+alt+p",
-        "mute": "ctrl+alt+b",
-        "vol_down": "ctrl+alt+down",
-        "vol_up": "ctrl+alt+up",
-    },
-    "overlay": {"pos": "bottom-right", "scale": 1.0, "margin": 34},
-    "autostart": True,            # 启动电台程序后立即开始播放
-    "play_trial": False,          # 非黑胶账号是否播放试听片段
-    "cache_max_mb": 800,
 
     # 游戏内网易云电台（VISE + GTA6 Custom Radio）：把随机歌曲同步进游戏电台的 music 文件夹
     # 注意：这里只放通用默认值，不写任何本机绝对路径（别人机器上也能直接用）。
@@ -44,10 +25,15 @@ DEFAULTS = {
         "follow_launcher": True,     # 跟随 VODKA 启动器配置里的 larpExe 所在 runner 目录
         "extra_music_dirs": [],      # 其它也装了电台的 runner 目录（一起同步，可选）
         "playlists": ["fav", "daily"],   # 同上方 playlists 写法；留空则沿用 "playlists"
-        "pool_tracks": 30,      # 歌曲池保持多少首（多了自动删最旧的）
+        "pool_tracks": 30,      # 歌曲池保持多少首（多了自动删最旧的）。⚠ 玩家实际值存在 runner 下的 .radio_prefs.json（nr/prefs.py），这里只是新装的初始值
         "quality": "exhigh",    # standard / higher / exhigh / lossless
     },
 }
+
+# 2026-12-18 清理：这些字段属于早期「外挂 HUD 版电台」的遗留，全仓库没有任何代码读它们
+# （play_trial 已硬编码 False，见 sync_radio.py 的 song_url 调用），
+# 留在 config 里只会让人以为改它们有用。load_config 时顺手从旧 config.json 里摘掉。
+ZOMBIE_KEYS = ("duck", "hotkeys", "overlay", "autostart", "play_trial", "cache_max_mb")
 
 
 def _merge(base, over):
@@ -68,6 +54,9 @@ def load_config():
                 data = json.load(f)
         except Exception:
             data = {}
+    if isinstance(data, dict):
+        for k in ZOMBIE_KEYS:
+            data.pop(k, None)
     return _merge(DEFAULTS, data)
 
 

@@ -9,27 +9,6 @@
   "playlists": ["fav", "daily"],
   "quality": "exhigh",
   "volume": 0.85,
-  "duck": {
-    "enabled": true,
-    "level": 0.1,
-    "processes": ["vodka.exe", "game_scarlett_master.exe"]
-  },
-  "hotkeys": {
-    "toggle": "ctrl+alt+r",
-    "next": "ctrl+alt+n",
-    "pause": "ctrl+alt+p",
-    "mute": "ctrl+alt+b",
-    "vol_down": "ctrl+alt+down",
-    "vol_up": "ctrl+alt+up"
-  },
-  "overlay": {
-    "pos": "bottom-right",
-    "scale": 1.0,
-    "margin": 34
-  },
-  "autostart": true,
-  "play_trial": false,
-  "cache_max_mb": 800,
   "game_radio": {
     "music_dir": "",
     "follow_launcher": true,

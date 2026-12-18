@@ -28,7 +28,7 @@
 2. **⛔ 本地改完别自己 PR / 别推 main。** 改动只留在工作区或本地分支，等用户验证完并**明确说「进行PR」或「提交」**才走推送流程。
    - 「提交」= 「进行PR」= 授权执行完整推送流程（commit + push + 开 PR），**不是「只 commit 不 push」**。
    - 没说这两个词 → 停在「本地已改、已自测」，主动汇报改了什么、怎么验证。
-3. **绝不入库**：`tools/config.json`（含本机网易云 cookie）、`tools/sync_state.json`、`tools/runner_paths.json`、`tools/*.log`、`__pycache__/`、`music/` 歌池、`*.part`。已在 `.gitignore`，**不要 `git add -f`**。
+3. **绝不入库**：`tools/config.json`（含本机网易云 cookie）、`tools/sync_state.json`、`tools/runner_paths.json`、`tools/*.log`、`__pycache__/`、`music/` 歌池、`*.part`；以及 **runner 侧状态文件** `.radio_state.json` / `.radio_prefs.json`（不进仓库，落在 `<runner>` 下）。已在 `.gitignore`，**不要 `git add -f`**。
 4. **不直接改 `<runner>` 里的产物**。要改就改 `<repo>\mod\...` 的源，然后 `python tools\install_mod.py --yes` 重新部署。
 5. **改 `.asi` 必须走生成流程**：改 `tools/localize_custom_radio.py` → `python tools\localize_custom_radio.py --build`（从 `.asi.orig` 重建）→ 提交脚本 + 生成物。禁止用十六进制编辑器直接改 `.asi`。
 6. **不要改换行**：`.gitattributes` 是 `* -text`（保留原始字节），改了换行 `SHA256SUMS.txt` 全部对不上。仓库文件有增删改后必须 `python tools\make_sums.py` 重算。
@@ -40,13 +40,16 @@
 9. **不要碰 GitHub 登录态**：Edge cookie 是 App-Bound `v20` 加密，离线解不开。用仓库配好的 SSH / GCM。不要复制 Edge profile、不要开 `--remote-debugging-port`（会把 cookie 库清空，已踩过）。
 10. **中文绝对路径禁止从 bash 传给 Python**：`python -c "...r'K:\全部产物归档\...'"` 会因 argv 编码丢失而静默写到 `K:\k\全部产物归档\...`（多一层目录且不报错）。Python 里直接写原始字符串，生成后 `os.path.isfile()` 回查。
 
-### 发布包规则（给玩家的纯净版，2026-12-17 起长期有效）
+### 发布包规则（两种包；外发用「纯净版」，2026-12-17 起长期有效，2026-12-18 补齐入库）
 
-- **给玩家的发布包不带任何开发文档。** `tools/make_release.py` 的 `EXCLUDE_FILES`（`AGENTS.md`、`docs/AGENTS.md`、`docs/AI协作指南.md`、`docs/工作流.md`、`docs/踩坑记录.md`、`docs/CONTRIBUTING.md`、`docs/README.md`、`docs/CHANGELOG.md`）+ `EXCLUDE_PREFIXES`（`.github/`）+ `is_release_file(rel)` 过滤；**不要**用裸 `git ls-files` 全量打包。
-- **保留**：`README_必读.txt`、`AI安装指令.md`、`docs/*.png`（示意图）、`mod/docs/*`、`mod/licenses/*`、`SHA256SUMS.txt`、`mod/`、`tools/`、全部 bat。
-- **新增开发文档必须同步加进 `EXCLUDE_FILES`**；玩家文档（`README_必读.txt` / `AI安装指令.md`）不要引用被排除的文件。
-- **版本号用三段 `vX.Y.Z`**（用户 2026-12-18 要求）：新功能 / 大改动升次版本（v1.5 → v1.6），**补丁 / 修 bug / 小更新只升第三位**（v1.5 → v1.5.1）；改完版本号六处一起改（`tools/install_mod.py`、`tools/make_release.py`、`01-安装Mod.bat`、`一键安装.bat`、`README_必读.txt`、`AI安装指令.md`），`check_repo.py` 会校验；CHANGELOG 按版本加条目。
-- 打包后必须校验：zip 条目 = 过滤后 `git ls-files`（缺/多 0）、`testzip` OK、包内哈希对 `SHA256SUMS` 0 失败（**包内 `SHA256SUMS.txt` 由 `make_release.py` 按发布包实际文件重写，不拷仓库那份**）、隐私/生成物残留 0、开发文档残留 0；并解压到临时目录冒烟（`py` 语法、工具 `--help`、`install_mod.py --find`）。详见 `工作流.md` §7。
+- **⚠ 两种包别混**（以前文档把 `make_release.py` 的窄排除误叫「纯净版」，真正外发的最小集规则只活在仓库外的 `build_clean_pkg.py` → 已作废，2026-12-18 迁入仓库）：
+  - **外发纯净版 = `tools/make_clean_pkg.py`**（玩家外发，唯一权威）：排除前缀 `.github/`、`docs/`（只放行 `KEEP_FILES` 两张图 `docs/install-steps.png`、`docs/preview.png`）、`mod/docs/`、`mod/sdk/`、`mod/tools/`、`mod/scripts/examples/`、`mod/mods/`；排除文件名 = 开发文档 / 开发脚本（`check_repo` `make_sums` `make_release` `make_clean_pkg` `localize_custom_radio` `diagnose_npc_voice` `make_bat_09` `test_split_song_name`）/ `.gitattributes` `.gitignore` / 仓库版 `SHA256SUMS.txt` / `radio_pc_config.luau` 占位 / 隐私文件；排除 `.pyc .pyo .log .part .tmp` 与 `__pycache__ music removed-music cache`。**前缀规则与 `install_mod.py` 部署共用同一份**（`tools/nr/layout.py` 的 `MOD_DEV_DIRS` / `REPO_DEV_PREFIXES` / `KEEP_FILES`）。**包内额外拼入** `更新说明.txt`（优先取仓库内 `release-notes/更新说明_v<版本>.txt`，其次仓库根、归档）+ 按纯净版实际文件重写的 `SHA256SUMS.txt`；版本号读 `install_mod.VERSION`，不另维护。
+  - **开发快照 = `tools/make_release.py`**：完整仓库快照，只排 `EXCLUDE_FILES` 8 个开发文档 + `.github/`；给开发者 / 备份，**不是外发包**。
+- **⚠ 纯净版绝不能排（排了玩家直接用不了，脚本有正向断言）**：`mod/profiles/`（VISE 运行时配置：hook RVA + 字节签名 + natives 映射表，**不是文档**；少了进游戏不生效）、`mod/scripts/lib/` 全部（少一个白屏）、`mod/scripts/lib/netease_lyrics_library.luau` 占位（一键安装不跑 `lyrics_pregen.py`）、`tools/ensure_deps.bat`（02/03/05/06/07/08/10 都 `call` 它）、根 11 个 bat、`tools/` 运行脚本与 `tools/nr/*`。
+- **保留**：`README_必读.txt`、`AI安装指令.md`、`docs/` 两张示意图、`mod/licenses/*`、`mod/plugins/*`、`mod/profiles/*`、`mod/scripts/*`、`mod/*.dll`、`tools/config.example.json`、`tools/find_python.bat`、`tools/gen_radio_pc_config.py`、`tools/install_mod.py`、`tools/lyrics_pregen.py`、`tools/start_game.py`、`tools/sync_radio.py`、`tools/nr/*`。
+- **新增开发文档 / 开发脚本必须同步加进 `make_clean_pkg.py` 的排除表**；玩家文档（`README_必读.txt` / `AI安装指令.md`）不要引用纯净版里没有的文件。
+- **版本号用三段 `vX.Y.Z`**（用户 2026-12-18 要求）：新功能 / 大改动升次版本（v1.5 → v1.6），**补丁 / 修 bug / 小更新只升第三位**（v1.5 → v1.5.1）；改完版本号六处一起改（`tools/install_mod.py`、`tools/make_release.py`、`01-安装Mod.bat`、`一键安装.bat`、`README_必读.txt`、`AI安装指令.md`），`check_repo.py` 会校验；`make_clean_pkg.py` 直接读 `install_mod.VERSION`；CHANGELOG 按版本加条目。
+- 打包后必须校验（脚本内置自检，任一不过返回 1）：`testzip` OK；中文名全带 0x800；无隐私文件/无歌曲；无开发目录残留（`docs/` 只许两张图）；无 pyc；无开发文档/开发脚本；根 bat 11 个；`mod/profiles/` ≥2；歌词库占位在；必需文件齐；包内 `SHA256SUMS.txt` 与包内文件 缺 0 / 多 0 / 不符 0；顶层目录唯一。并解压到临时目录冒烟（`py` 语法、bat GBK+CRLF+chcp 936、工具 `--help`、`install_mod.py --find`）。详见 `工作流.md` §7。
 
 ## 2. 判断"当前行为什么这样"之前的必读清单
 
@@ -56,12 +59,16 @@
 |---|---|
 | `docs/踩坑记录.md` | **按日期倒序的真实问题 / 事故**（现象 → 根因 → 解决 → 教训）—— 新电脑 clone / pull 后**先通读一遍**；解决新问题后在顶部追加一条 |
 | `tools/nr/api.py` | 元数据必须走批量 `POST /api/v3/song/detail`（60 首/批），逐首 GET 会被风控 405 |
-| `tools/sync_radio.py` | 只有「不存在/下架/无版权/不可播放/VIP/试听」才拉黑；CDN 403 是可重试的；**歌曲池状态写 runner 下 `.radio_state.json`**（不写 `tools\`，否则换版本必丢、换血永久失效）；`--summary`/`--dry-run` 靠 `READ_ONLY` 收口到 `save_state()` 拦截，别在分支里各写判断 |
+| `tools/sync_radio.py` | 只有「不存在/下架/无版权/不可播放/VIP/试听」才拉黑；CDN 403 是可重试的；**歌曲池状态写 runner 下 `.radio_state.json`**（`schema: nr.radio_state.v2`，不写 `tools\`，否则换版本必丢、换血永久失效）；**玩家设置（`pool_tracks` 等）写 runner 下 `.radio_prefs.json`**（`nr/prefs.py`，读取优先级 `--pool` > prefs > `config.json` 的 `game_radio.*`；`--show-pool` 只读输出当前上限）；缩池护栏：`len(tracks) > pool_target` 时交互式先问 `确认缩池？[y/N]`（默认 N），非交互（`--quiet`/管道）不缩只记日志，`--yes`/`--dry-run` 直接执行；`removed-music` 只保留最近 `KEEP_TRAYS=10` 批（`--keep-trays K`，0=不清理）；`--summary`/`--dry-run`/`--show-pool` 靠 `READ_ONLY` 收口到 `save_state()` 拦截，别在分支里各写判断 |
 | `tools/nr/client_cookie.py` | 读 `%LOCALAPPDATA%\Netease\CloudMusic\webapp91x64\Cookies` |
 | `tools/nr/discover.py` | runner 判定只认目录里有 `vodka.exe` |
 | `tools/nr/upgrade.py` | 版本记录写在 **runner** 目录（`.mod_install.json`），不写包目录；`profiles/` 绝不能当残留删（VISE 运行时必需）；新增迁移只往 `MIGRATIONS` 追加，不动老逻辑 |
-| `tools/make_release.py` | **发布包不带开发文档**：`EXCLUDE_FILES` / `EXCLUDE_PREFIXES` + `is_release_file()`；新增开发文档要同步加进排除表 |
-| `tools/install_mod.py` | `_skip_generated` 只在**目标已存在**时才跳过，否则全新安装会永久缺文件（v1.3 升级没歌词就是这个 bug）；`install_to` **只增不删** |
+| `tools/make_clean_pkg.py` | **外发纯净版唯一权威**：排除前缀 / 文件名 / 扩展名 + `KEEP_FILES` 两张图；额外拼 `更新说明.txt` + 包内重写 `SHA256SUMS.txt`；正向断言 `mod/profiles` / 歌词库占位 / `ensure_deps.bat` / 根 bat 11 个；新增开发文档或开发脚本要同步加进排除表 |
+| `tools/make_release.py` | **开发快照（非外发）**：`EXCLUDE_FILES` / `EXCLUDE_PREFIXES` + `is_release_file()`，只排 8 个开发文档 + `.github/` |
+| `tools/install_mod.py` | `_skip_generated` 只在**目标已存在**时才跳过，否则全新安装会永久缺文件（v1.3 升级没歌词就是这个 bug）；`install_to` **只增不删**；部署顶层跳过 `layout.is_dev_mod_path`（`tools/ mods/ docs/ sdk/ scripts/examples/` 不再往游戏目录塞），`copytree` 用 `layout.mod_ignore` + `_skip_generated`；`sync_config_paths` 在升级时把 `config.json` 的 `pool_tracks` 迁入 runner 的 `.radio_prefs.json`（prefs 已有则以 prefs 为准回填 config） |
+| `tools/nr/layout.py` | **开发侧目录唯一真源**：`MOD_DEV_DIRS` / `REPO_DEV_PREFIXES` / `KEEP_FILES` / `is_dev_mod_path()` / `mod_ignore()`；`install_mod.py`（部署跳过）与 `make_clean_pkg.py`（打包排除）共用，改规则只改这里 |
+| `tools/nr/prefs.py` | 玩家设置文件 `.radio_prefs.json`（`PREF_SCHEMA=nr.radio_prefs.v1`，`load_prefs`/`save_prefs` 原子写）；换包/重装不丢 |
+| `tools/nr/song_name.py` | `split_song_name` 唯一真源（`sync_radio.py` / `lyrics_pregen.py` 都 import 它）；改完跑 `python tools\test_split_song_name.py`（21 例，`check_repo` 第 6 项 + CI 都会跑） |
 | `mod/scripts/netease_lyrics.luau` | 歌词**不能**用 VISE 的 ImGui 画中文（无字形）→ 走 PIL 预渲染 PNG；**不要**定时调 `_FIND_ENTITY_RADIO_SONG_TEXT`（会让 HUD 收不起来）；**不要**用 `_TEXT_LABEL_TO_STRING`（传 hash 会崩） |
 | `tools/lyrics_pregen.py` | 输出 `<runner>\scripts\lyrics\*.png` + `lib\netease_lyrics_library.luau`；仓库里那份只是占位，`install_mod.py` 的 `GENERATED_REL` 会跳过不覆盖 |
 | `mod/plugins/gta6-custom-radio/radio.ini` | 大量游戏内行为参数，改之前先读 `AI协作指南.md` §6 |
@@ -76,7 +83,7 @@ git status -sb                                           :: 看本地是否领�
 git log --oneline -5
 ```
 
-- **Local deploy hook**：本机 `.git/hooks/` 下装了 `post-merge`/`post-rewrite`/`post-checkout` + `netease_deploy.py`（**不入库**，新机器没有）。作用：`git pull` 后自动部署到 runner，**只在 main 分支**生效。日志 `.git/hooks/netease-deploy.log`。临时跳过：`NETEASE_SKIP_DEPLOY=1 git pull`。
+- **Local deploy hook**：本机 `.git/hooks/` 下装了 `post-merge`/`post-rewrite`/`post-checkout` + `netease_deploy.py`（**不入库**，新机器没有）。作用：`git pull` 后自动部署到 runner，**只在 main 分支**生效。日志 `.git/hooks/netease-deploy.log`。临时跳过：`NETEASE_SKIP_DEPLOY=1 git pull`。部署锁 `LOCK_STALE_SECONDS=3600`：锁 mtime 超 1 小时视为残留自动清理；`finally` 只删自己 pid 写的锁。
 - 看别人的 PR 不用等合并：`git diff main...origin/pr/<N>`（`remote.origin.fetch` 已配好 PR 引用）。
 
 ## 4. 收工自检
@@ -87,7 +94,7 @@ git log --oneline -5
 python tools\check_repo.py
 ```
 
-它查 5 项：`SHA256SUMS.txt` 是否过期、所有 `.py` 能否编译、`.bat` 是否合规（GBK + CRLF + `chcp 936` + 无控制字符）、隐私文件是否误入库、版本号是否一致（六处，支持 `vX.Y.Z` 小版本号）。全过才输出「全部通过」。
+它查 6 项：`SHA256SUMS.txt` 是否过期、所有 `.py` 能否编译、`.bat` 是否合规（GBK + CRLF + `chcp 936` + 无控制字符）、隐私文件是否误入库、版本号是否一致（六处，支持 `vX.Y.Z` 小版本号）、回归测试（`tools/test_*.py`，目前是 `test_split_song_name.py` 21 例）。全过才输出「全部通过」。
 > 本地和 CI 跑的是同一份脚本（`.github/workflows/ci.yml`）。**别在 yml 里另写一套检查逻辑** —— 两套必然漂移。
 > `--fast` 跳过 `SHA256SUMS` 重算（只读，不改工作区）。
 
@@ -96,7 +103,7 @@ python tools\check_repo.py
 - `git status` 干净，没有未跟踪的敏感文件
 - 改了 `mod/` 或 `tools/`：`python tools\install_mod.py --yes` 真跑过，游戏里验证过
 - 改了 `.asi`：`--build` 重新生成过
-- 要出玩家发布包：按 `工作流.md` §7 用 `make_release.py` 的过滤规则打包，确认「开发文档残留 0、缺/多 0、哈希 0 失败」
+- 要出玩家外发包：按 `工作流.md` §7 跑 `python tools\make_clean_pkg.py`（纯净版），确认自检全过「无开发文档/开发脚本、无隐私、profiles 与歌词库占位齐、根 bat 11 个、包内 SHA256SUMS 缺/多/不符 0」
 - 汇报时说清：改了什么 / 为什么 / 怎么验证的 / **还在等用户验证，没有推送**
 
 ---

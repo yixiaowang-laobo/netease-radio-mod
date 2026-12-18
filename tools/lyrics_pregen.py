@@ -384,34 +384,11 @@ def read_song_duration(path):
     return v if v > 0 else 0.0
 
 
-# 玩家自己拖进 music 的文件名写法很杂，这里和 sync_radio.split_song_name 保持一致：
-#   「歌名 - 歌手」/「01. 歌名 - 歌手」/「01 歌名」/「歌名(1)」/「歌名_歌手」/「歌名」
-# ⚠ 两处逻辑必须同步 —— 这里拆错，sync_radio 登记的歌名和歌词库的查表键就对不上，
-#   结果是「歌在池里但没歌词」。改一边就要改另一边。
-_LEAD_TRACK_NO = re.compile(r"^\s*(?:track\s*)?\d{1,3}\s*[-.)、_]?\s+", re.IGNORECASE)
-_LEAD_TRACK_NO_TIGHT = re.compile(r"^\s*\d{1,3}\s*[、.．)）]\s*(?=\S)")
-_COPY_SUFFIX = re.compile(r"\s*[\(（\[【]\s*(?:副本|copy|\d+)\s*[\)）\]】]\s*$", re.IGNORECASE)
-
-
-def split_song_name(stem):
-    """把文件名主干拆成 (歌名, 歌手)。拆不出歌手返回 (歌名, "")。
-
-    与 sync_radio.split_song_name 的行为必须完全一致（那里有 21 个用例的测试）。
-    """
-    s = str(stem or "").strip()
-    if not s:
-        return "", ""
-    s = _COPY_SUFFIX.sub("", s)
-    s = _LEAD_TRACK_NO.sub("", s)
-    s = _LEAD_TRACK_NO_TIGHT.sub("", s)
-    m = re.split(r"\s+[-–—]\s+", s, maxsplit=1)
-    if len(m) == 2 and m[0].strip() and m[1].strip():
-        return m[0].strip(), m[1].strip()
-    if s.count("_") == 1:
-        a, b = s.split("_", 1)
-        if a.strip() and b.strip():
-            return a.strip(), b.strip()
-    return s.strip(), ""
+# 文件名拆分（歌名/歌手）只有一份真源：tools/nr/song_name.py。
+# 以前这里和 sync_radio.py 各拷一份、靠注释提醒「必须逐字一致」；现在两边都 import 它，
+# 回归测试 tools/test_split_song_name.py 进 CI —— 不会再漂移。
+# 这里拆错会导致 sync_radio 登记的歌名和歌词库的查表键对不上（「歌在池里但没歌词」）。
+from nr.song_name import split_song_name  # noqa: E402
 
 
 def read_song_meta(path, fname):
