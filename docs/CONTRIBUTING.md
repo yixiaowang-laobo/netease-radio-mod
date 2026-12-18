@@ -75,7 +75,7 @@ git status -sb
 
 1. `tools/install_mod.py` 的 `VERSION`
 2. `tools/make_release.py` 的 `VERSION`
-3. `网易云电台.bat` 的标题行（v1.6.0 起根目录唯一入口 bat）
+3. `网易云电台.bat` 的标题行（v1.6.0 起备用入口 bat；主入口是 `GTA6云电台.exe`）
 4. `tools/panel.py` 的 `VERSION`
 5. `README_必读.txt` 首行
 6. `AI安装指令.md` 首行（及示例目录名 `网易云电台Mod_vX.Y[.Z]/`）
@@ -112,7 +112,8 @@ git status -sb
 ├─ AGENTS.md              ← 精简入口：3 条最要命的规则 + 指向 docs/AGENTS.md
 ├─ README_必读.txt         ← 给玩家的最短说明
 ├─ AI安装指令.md           ← 给 AI 执行的完整部署步骤（压缩包版也用它）
-├─ 网易云电台.bat          ← 唯一入口 bat，必须留在根目录（靠 %~dp0 定位 tools\，启动 tools/panel.py）
+├─ GTA6云电台.exe          ← 根目录入口：无控制台启动器（tools/launcher.py 打包，tools/build_exe.py 重打）
+├─ 网易云电台.bat          ← 备用入口 bat，必须留在根目录（靠 %~dp0 定位 tools\，用 pythonw 启 tools/panel.py）
 ├─ tools/panel.py         ← 本地面板（5 个页签，原来 01~10 + 一键安装 共 11 个 bat 都收进这里）
 ├─ SHA256SUMS.txt         ← 所有入库文件的校验和（make_sums.py 生成）
 ├─ .github/               ← CI、PR 模板、issue 表单、dependabot

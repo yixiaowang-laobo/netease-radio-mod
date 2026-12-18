@@ -102,10 +102,11 @@ def test_qq():
           ("0", "https://ptlogin2.qq.com/check_sig?x=1", "登录成功！"))
     check("parse_ptui 乱码", qq.parse_ptui("garbage"), ("", "", ""))
     check("parse_ptui None", qq.parse_ptui(None), ("", "", ""))
-    # 前缀链必须包含兜底
+    # 前缀链必须包含兜底；且不能有 ogg（游戏内 Custom Radio 解码不了 ogg）
     for q, chain in qq.PREFIX_CHAIN.items():
         exts = [e for _, e in chain]
         check_true("QQ 前缀链 %s 有 mp3 兜底" % q, "mp3" in exts)
+        check_true("QQ 前缀链 %s 不含 ogg" % q, "ogg" not in exts)
     # cookie 往返
     ck = "uin=123; qqmusic_key=W_X123; tmeLoginType=1"
     d = qq._cookie_dict(ck)
@@ -318,6 +319,154 @@ def test_lyrics_parse():
         check_true("%s 有 download_headers()" % p, callable(getattr(s, "download_headers", None)))
 
 
+# ---------------------------------------------------------------- 9. 状态与磁盘对账（幽灵记录）
+def test_state_reconcile():
+    """state 里文件已不在的记录要清掉、磁盘上多出来的要补登记（v1.6.0 修）。"""
+    import sync_radio as S
+    tmp = tempfile.mkdtemp(prefix="nr_reconcile_")
+    try:
+        m = os.path.join(tmp, "music")
+        os.makedirs(m)
+        for fn in ("存在 - A.mp3", "在盘上 - B.flac"):
+            with open(os.path.join(m, fn), "wb") as f:
+                f.write(b"0" * 10)
+        state = {"tracks": {
+            "1": {"file": "存在 - A.mp3", "ts": 1},
+            "2": {"file": "早没了 - C.mp3", "ts": 2},
+            "3": {"file": "..\\逃出去 - D.mp3", "ts": 3},
+        }, "seen": []}
+        dropped = S.prune_missing_tracks(state, m)
+        check("prune_missing_tracks 清掉幽灵/越界记录", dropped, 2)
+        check("prune_missing_tracks 保留盘上还在的", sorted(state["tracks"].keys()), ["1"])
+        added = S.adopt_existing_files(state, m)
+        check("adopt 补登记磁盘多出来的", added, 1)
+        check("对账后数量 == 盘上文件数", len(state["tracks"]), 2)
+        check("补登记的不冒充原记录", state["tracks"]["file:在盘上 - B.flac"].get("adopted"), True)
+        check("prune 目录不存在时安全返回 0", S.prune_missing_tracks({"tracks": {}}, os.path.join(tmp, "nope")), 0)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_remove_tracks():
+    """单曲 / 批量删除：直接删本地文件（不再留 removed-music）、pop tracks、记 seen。"""
+    import sync_radio as S
+    tmp = tempfile.mkdtemp(prefix="nr_remove_")
+    try:
+        runner = os.path.join(tmp, "runner")
+        m = os.path.join(runner, "plugins", "gta6-custom-radio", "music")
+        os.makedirs(m)
+        for fn in ("留下 - A.mp3", "删掉 - B.mp3"):
+            with open(os.path.join(m, fn), "wb") as f:
+                f.write(b"1" * 10)
+
+        class _Log:
+            def info(self, *a, **k):
+                pass
+
+        state = {"tracks": {
+            "keep": {"file": "留下 - A.mp3", "title": "留下", "artists": "A", "ts": 1},
+            "qq:gone": {"file": "删掉 - B.mp3", "title": "删掉", "artists": "B", "ts": 2},
+        }, "seen": []}
+        n = S.remove_tracks(state, ["qq:gone"], [m], _Log())
+        check("remove_tracks 删掉 1 首", n, 1)
+        check("remove_tracks 从 tracks 删掉", sorted(state["tracks"].keys()), ["keep"])
+        check("remove_tracks 记进 seen（同步不再抽回）", state["seen"], ["qq:gone"])
+        check_true("remove_tracks 文件已不在 music", not os.path.exists(os.path.join(m, "删掉 - B.mp3")))
+        check_true("remove_tracks 留下另一首", os.path.exists(os.path.join(m, "留下 - A.mp3")))
+        rm = os.path.join(runner, "plugins", "gta6-custom-radio", "removed-music")
+        check_true("remove_tracks 不再建 removed-music 目录", not os.path.exists(rm))
+        # 不存在的 key：安全返回 0，不动任何东西
+        check("remove_tracks 不存在的 key 返回 0", S.remove_tracks(state, ["nope"], [m], _Log()), 0)
+        # 越界文件名不跟着删（安全）
+        state2 = {"tracks": {"bad": {"file": "..\\逃.mp3", "ts": 3}}, "seen": []}
+        check("remove_tracks 拒绝越界路径", S.remove_tracks(state2, ["bad"], [m], _Log()), 0)
+        # 批量（面板「批量删除」）：一次传多个 key 全部删掉
+        for fn in ("批1 - A.mp3", "批2 - B.mp3"):
+            with open(os.path.join(m, fn), "wb") as f:
+                f.write(b"2" * 10)
+        state3 = {"tracks": {
+            "qq:p1": {"file": "批1 - A.mp3", "title": "批1", "ts": 4},
+            "qq:p2": {"file": "批2 - B.mp3", "title": "批2", "ts": 5},
+            "keep3": {"file": "留下 - A.mp3", "title": "留下", "ts": 6},
+        }, "seen": []}
+        check("remove_tracks 批量删掉 2 首", S.remove_tracks(state3, ["qq:p1", "qq:p2"], [m], _Log()), 2)
+        check("remove_tracks 批量后只剩未选中的", sorted(state3["tracks"].keys()), ["keep3"])
+        check_true("remove_tracks 批量文件已删", not os.path.exists(os.path.join(m, "批1 - A.mp3")) and not os.path.exists(os.path.join(m, "批2 - B.mp3")))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_wipe_pool():
+    """清空歌曲池：直接删 music 里的全部音频（不再留 removed-music），清空 tracks/seen，非音频不动。"""
+    import sync_radio as S
+    tmp = tempfile.mkdtemp(prefix="nr_wipe_")
+    try:
+        m = os.path.join(tmp, "music")
+        os.makedirs(m)
+        for fn in ("a.mp3", "b.ogg", "c.flac"):
+            with open(os.path.join(m, fn), "wb") as f:
+                f.write(b"x" * 100)
+        with open(os.path.join(m, "readme.txt"), "w") as f:
+            f.write("keep")
+        state = {"tracks": {"1": {"file": "a.mp3"}, "qq:x": {"file": "b.ogg"}}, "seen": ["1"]}
+        n = S.wipe_pool(state, [m], None)
+        check("wipe_pool 删掉 3 个音频", n, 3)
+        check("wipe_pool 只剩非音频", sorted(os.listdir(m)), ["readme.txt"])
+        check("wipe_pool 清空 tracks", state["tracks"], {})
+        check("wipe_pool 清空 seen", state["seen"], [])
+        check_true("wipe_pool 不建 removed-music", not os.path.exists(os.path.join(tmp, "removed-music")))
+        # dry_run 只数不删
+        with open(os.path.join(m, "d.mp3"), "wb") as f:
+            f.write(b"y" * 10)
+        check("wipe_pool dry_run 计数", S.wipe_pool({"tracks": {}, "seen": []}, [m], None, dry_run=True), 1)
+        check_true("wipe_pool dry_run 不删文件", os.path.exists(os.path.join(m, "d.mp3")))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_plan_all_expand():
+    """--all：所选歌单的歌全部加入；装不下时自动扩容上限（只增不减）。"""
+    import sync_radio as S
+    # 现有 10 首，可加 15 首 → 需要 25 首 > 上限 20 → 扩到 25
+    check("--all 需要扩容", S.plan_all_expand(20, {str(i): {} for i in range(10)}, ["x%d" % i for i in range(15)], set()), (25, True, 15))
+    # 上限 30 够装 → 不扩
+    check("--all 上限够用不扩", S.plan_all_expand(30, {str(i): {} for i in range(10)}, ["x%d" % i for i in range(15)], set()), (30, False, 15))
+    # --all 不看 seen：之前删掉 / 跳过的歌也重新尝试（能下的重新进池）
+    check("--all 不看 seen", S.plan_all_expand(20, {str(i): {} for i in range(10)}, ["x%d" % i for i in range(15)], set("x%d" % i for i in range(10))), (25, True, 15))
+    # 没有新歌 → 原上限不动
+    check("--all 没有新歌", S.plan_all_expand(20, {str(i): {} for i in range(10)}, [str(i) for i in range(10)], set()), (20, False, 0))
+
+
+def test_provider_of_key():
+    import sync_radio as S
+    check("_provider_of_key qq", S._provider_of_key("qq:abc"), "qq")
+    check("_provider_of_key kg", S._provider_of_key("kg:abc"), "kugou")
+    check("_provider_of_key 网易云数字", S._provider_of_key("123456"), "netease")
+
+
+def test_skip_label():
+    """跳过日志带歌名：有 meta 写「歌名 - 歌手 [id]」，取不到退回只写 id（v1.6.0 加）。"""
+    import sync_radio as S
+
+    class _Src:
+        def song_meta(self, sid):
+            return {"name": "何者", "artists": "谭晶 / HOYO-MiX"}
+
+    check("_skip_label 带歌名歌手", S._skip_label(_Src(), "qq:abc"), "何者 - 谭晶 / HOYO-MiX [qq:abc]")
+
+    class _NoArtist:
+        def song_meta(self, sid):
+            return {"name": "纯音乐", "artists": ""}
+
+    check("_skip_label 无歌手只写歌名", S._skip_label(_NoArtist(), "1"), "纯音乐 [1]")
+
+    class _Bad:
+        def song_meta(self, sid):
+            raise RuntimeError("boom")
+
+    check("_skip_label 取不到退回 id", S._skip_label(_Bad(), "qq:abc"), "qq:abc")
+
+
 def _kind_of(fn):
     """调用 fn，返回它抛出的 SourceError.kind（没抛返回 None）。"""
     from nr.sources.base import err_kind
@@ -337,6 +486,12 @@ def main():
     test_accounts()
     test_pool_resolution()
     test_lyrics_parse()
+    test_state_reconcile()
+    test_remove_tracks()
+    test_wipe_pool()
+    test_plan_all_expand()
+    test_provider_of_key()
+    test_skip_label()
     print()
     if FAILS:
         print("%d 项失败：" % len(FAILS))

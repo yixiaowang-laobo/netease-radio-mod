@@ -8,8 +8,10 @@
 三家都走 tools/nr/sources/ 的统一接口（Source）；VIP/付费歌跳过并提示，不做跨平台找源。
 
 游戏内电台 = VISE + GTA6 Custom Radio 插件（<runner>\\plugins\\gta6-custom-radio\\music）。
-本脚本负责把账号歌单里随机挑的歌下载成 mp3/flac/ogg，写成「歌名 - 歌手.ext」并补齐 ID3/标签，
+本脚本负责把账号歌单里随机挑的歌下载成 mp3/flac/m4a，写成「歌名 - 歌手.ext」并补齐 ID3/标签，
 游戏开着时它会几秒内自动发现新歌（不打断正在播的歌）。
+（⚠ 游戏解码不了 ogg，QQ 音源的取流链已去掉 ogg，见 nr/sources/qq.py；池里遗留的 .ogg
+  会在同步时自动重下成 mp3/m4a，见 repair_bad_format_tracks。）
 
 状态 key：网易云保持纯数字（老 state 零迁移）；QQ 为 `qq:<songmid>`；酷狗为 `kg:<hash 小写>`。
 这样同一个 state 文件里三家互不冲突，seen 也天然按源隔离。
@@ -21,13 +23,13 @@ paths.larpExe 所在目录）+ config.json 的 game_radio.music_dir；两个 run
 用法:
     python sync_radio.py                # 补满歌曲池（默认 30 首）
     python sync_radio.py --count 5      # 只新增 5 首
+    python sync_radio.py --all          # 把所选歌单里的歌全部加入（不随机；上限不够自动扩容）
     python sync_radio.py --quiet        # 不输出到控制台（只写 sync_radio.log）
     python sync_radio.py --dry-run      # 只看会下载什么，不落盘
     python sync_radio.py --list         # 查看当前歌曲池
-    python sync_radio.py --restore NAME # 把 removed-music 里被游戏内移除的歌移回（NAME 可省略=全部）
     python sync_radio.py --provider qq  # 切换音源（netease / qq / kugou）
     python sync_radio.py --login qq     # 扫码登录某个音源（不带值 = 当前 provider）
-    python sync_radio.py --wipe         # 清空歌曲池（移到 removed-music，可 --restore 找回）
+    python sync_radio.py --wipe         # 清空歌曲池（直接删本地音频文件，不保留 removed-music）
 """
 import argparse
 import json
@@ -60,15 +62,11 @@ from nr.sources import (  # noqa: E402
 STATE_NAME = ".radio_state.json"
 STATE_SCHEMA = "nr.radio_state.v2"
 
-# removed-music 保留最近多少批 tray-*（--keep-trays 可改，0 = 不自动清理）。
-# 每批 = 一次换血/缩池移走的那批歌，通常 30 首 ≈ 200~300 MB；不设上限会无限涨。
-# 清理只删最旧的批次，最近 KEEP_TRAYS 批永远能 --restore 找回。
-KEEP_TRAYS = 10
+# 2026-12-19：removed-music 设定整体取消 —— 删歌 / 清空歌曲池 / 缩池 / 换血都是直接删本地文件。
 
-# 每次退池时，被退歌曲的完整记录（sid -> {file,title,artists,ts,...}）写进 tray 目录的
-# 这个文件里。--restore 靠它把状态**原样**还原，而不是让 adopt_existing_files
-# 把找回来的歌当「玩家新加的」重新登记（那会打上永不退池的 adopted 标记、ts 也变成现在）。
-RETIRED_MANIFEST = "_retired.json"
+# 游戏内 Custom Radio 解码不了 ogg（插件 radio.log：skipped unreadable file ...ogg），
+# 池子里遗留的 .ogg 在同步时自动重下成 mp3 / m4a / flac。
+BAD_EXTS = (".ogg",)
 
 # 状态文件的位置策略（踩过的坑，见 docs/工作流.md「歌曲池状态」一节）：
 #   老做法把 sync_state.json 写在 tools\ 里（跟着**包**走）。
@@ -124,6 +122,29 @@ def _runner_from_music_dir(d):
     return None
 
 
+def _skip_song_name(src, sid):
+    """跳过日志用：尽量拿到「歌名 - 歌手」（song_url 失败时没有 meta，单独查一次）。
+
+    三家 song_meta 都有缓存，且 song_url 内部先取过 meta —— 跳过时调这里通常命中缓存、
+    不额外发请求；真取不到（未登录 / 歌曲不存在 / 网络错）就返回 ""，调用方退回只写 id。
+    """
+    try:
+        m = src.song_meta(sid) or {}
+        name = str(m.get("name") or "").strip()
+        if not name:
+            return ""
+        artists = str(m.get("artists") or "").strip()
+        return ("%s - %s" % (name, artists)) if artists else name
+    except Exception:
+        return ""
+
+
+def _skip_label(src, sid):
+    """跳过日志的「歌名 + id」：拿得到名字写 `歌名 - 歌手 [id]`，拿不到就只写 id。"""
+    nm = _skip_song_name(src, sid)
+    return ("%s [%s]" % (nm, sid)) if nm else str(sid)
+
+
 def _run_lyrics_pregen(dirs, log):
     """歌池变动后重新预生成歌词（PNG 长条 + scripts\\lib\\netease_lyrics_library.luau）。
     游戏脚本直接 require 歌词库，不再需要后台服务；失败只记日志，不影响电台播放。
@@ -133,7 +154,7 @@ def _run_lyrics_pregen(dirs, log):
       漏一个就出现「明明说了不抓歌词，某个分支还是抓了」。
     """
     if NO_LYRICS:
-        log.info("歌词预生成：已跳过（--no-lyrics）")
+        log.info("歌词预生成：已跳过（这次不抓歌词）")
         return
     script = os.path.join(HERE, "lyrics_pregen.py")
     if not os.path.exists(script):
@@ -334,56 +355,109 @@ def _try_netease_client(src, log):
 
 
 # ---------------------------------------------------------------------- 状态
-def _restore_from_manifest(tray_dir, st, log=None):
-    """按 tray 目录里的退池清单，把状态**原样**还原回去。
+def _provider_of_key(key):
+    """按 state key 判断来自哪家音源（修复格式时要用对应音源重新取流）。"""
+    k = str(key or "")
+    if k.startswith("qq:"):
+        return "qq"
+    if k.startswith("kg:"):
+        return "kugou"
+    return "netease"
 
-    为什么需要：retire_tracks 退一首歌就把 tracks 里的记录 pop 掉了。--restore
-    只把文件搬回来、不管 state，于是这些歌在状态里查不到 → 走 adopt_existing_files
-    补登记成 adopted=True（永不退池 + ts 变成「现在」+ title/artists 重算）。
-    表现就是「找回来的歌再也换不掉，而且排序全乱」。
 
-    现在退池时把记录写成 tray\\_retired.json；恢复时照着它还原 sid、ts、title、
-    artists 等全部字段，文件和状态都回到退池前的那一刻。
+def repair_bad_format_tracks(state, dirs, log, quality="exhigh", dry_run=False):
+    """把池子里游戏播不了的格式（.ogg）重下成可播格式（mp3 / m4a / flac）并替换。
 
-    没有清单（老版本退的批次）时静默跳过 —— 那种情况仍走补登记兜底，
-    至少不会重复下载。返回还原条数。
+    为什么需要：游戏内 GTA6 Custom Radio 解码不了 ogg（radio.log 里全是
+    "skipped unreadable file ...ogg"）；早期 QQ 音源 exhigh 首选 O801 ogg，下进池后
+    游戏里直接跳过。现在 qq.py 已去掉 ogg，这里负责把已经下成 .ogg 的存量修好。
+    返回修复成功的首数；修不好的保留原文件并提示。
     """
-    p = os.path.join(tray_dir, RETIRED_MANIFEST)
-    if not os.path.isfile(p):
+    tracks = state.get("tracks") or {}
+    primary = dirs[0] if dirs else ""
+    extra_dirs = dirs[1:] if len(dirs) > 1 else []
+    bad = []
+    for sid, it in list(tracks.items()):
+        ext = ("." + str(it.get("ext") or "").lower().lstrip(".")) if it.get("ext") else ""
+        fn_ext = os.path.splitext(str(it.get("file") or ""))[1].lower()
+        if ext in BAD_EXTS or fn_ext in BAD_EXTS:
+            bad.append((sid, it))
+    if not bad:
         return 0
-    try:
-        with open(p, "r", encoding="utf-8") as f:
-            recs = json.load(f)
-    except Exception:
-        return 0
-    if not isinstance(recs, dict):
-        return 0
-
-    tracks = st.setdefault("tracks", {})
-    n = 0
-    for sid, it in recs.items():
-        if not isinstance(it, dict):
-            continue
-        fn = it.get("file", "")
-        if not fn:
-            continue
-        old = tracks.get(sid)
-        # 已在状态里、且不是补登记来的 -> 以现有为准（这份清单可能是老的，
-        # 别拿过期记录盖掉玩家后来重新下载的同一首）
-        if isinstance(old, dict) and not old.get("adopted"):
-            continue
-        # ⚠ 关键：如果这条是被 adopt_existing_files **抢先**补登记成 adopted=True 的，
-        #   必须用清单记录覆盖它 —— 清单才是退池前的真实记录（原 ts、原歌名、
-        #   没有 adopted 标记）。
-        #   踩过的坑：adopt_existing_files 在 --restore 分支之前就跑了（见 main 里
-        #   那段注释），把刚搬回来的文件当「无主文件」补登记；而这里原来写的是
-        #   `if sid in tracks: continue`，于是清单永远盖不过那份假记录，
-        #   玩家看到「还原了 70 首」但实际 tracks 里躺着 70 条 adopted=True。
-        tracks[sid] = it
-        n += 1
-    if n and log:
-        log.info("[还原] 按退池清单恢复了 %d 首歌的状态记录（ts/歌名原样，不标 adopted）", n)
-    return n
+    log.info("发现 %d 首游戏播不了的格式（ogg），自动重下为 mp3 / m4a：", len(bad))
+    fixed = 0
+    src_cache = {}
+    for sid, it in bad:
+        old_fn = str(it.get("file") or "")
+        old_path = os.path.join(primary, old_fn) if old_fn else ""
+        part = ""
+        try:
+            prov = _provider_of_key(sid)
+            src = src_cache.get(prov)
+            if src is None:
+                src = src_cache[prov] = _make_source(prov)
+            meta, url = src.song_url(sid, quality=quality, play_trial=False)
+            ext = (meta.get("ext") or "mp3").lower()
+            if ("." + ext) in BAD_EXTS:
+                log.info("  跳过 %s：音源只提供 ogg（游戏播不了）", old_fn)
+                continue
+            fname = track_filename(meta, ext)
+            # 新文件名（不同扩展名）如果被别的歌占了，加 sid 后缀避免覆盖
+            if (fname != old_fn and os.path.exists(os.path.join(primary, fname))
+                    and _stem_key(fname) != _stem_key(old_fn)):
+                fname = "%s (%s).%s" % (os.path.splitext(fname)[0][:66], str(sid)[-4:], ext)
+            if dry_run:
+                log.info("  [dry-run] %s → %s", old_fn, fname)
+                fixed += 1
+                continue
+            dest = os.path.join(primary, fname)
+            part = dest + ".part"
+            import requests as _requests
+            with _requests.get(url, stream=True, timeout=40, headers=src.download_headers()) as r:
+                r.raise_for_status()
+                with open(part, "wb") as f:
+                    for chunk in r.iter_content(64 * 1024):
+                        if chunk:
+                            f.write(chunk)
+            if os.path.getsize(part) < 32 * 1024:
+                raise IOError("文件过小")
+            write_tags(part, ext, meta)
+            os.replace(part, dest)
+            part = ""
+            if old_fn and old_fn != fname:
+                try:
+                    os.remove(old_path)
+                except Exception:
+                    pass
+                for d in extra_dirs:
+                    try:
+                        old_extra = os.path.join(d, old_fn)
+                        if os.path.exists(old_extra):
+                            os.remove(old_extra)
+                    except Exception:
+                        pass
+            for d in extra_dirs:
+                try:
+                    link_or_copy(dest, os.path.join(d, fname))
+                except Exception as e:
+                    log.info("  [警告] 复制到 %s 失败: %r", d, e)
+            it.update({"file": fname, "ext": ext, "br": meta.get("br", 0),
+                       "title": meta.get("name", it.get("title", "")),
+                       "artists": meta.get("artists", it.get("artists", ""))})
+            fixed += 1
+            log.info("  修复：%s → %s（%s）", old_fn, fname, ext)
+        except Exception as e:
+            if part:
+                try:
+                    if os.path.exists(part):
+                        os.remove(part)
+                except Exception:
+                    pass
+            log.info("  修复失败 %s：%r（保留原文件，游戏里可能播不了）", old_fn, e)
+    if fixed and not dry_run:
+        save_state(state)
+    log.info("格式修复完成：%d / %d 首", fixed, len(bad))
+    return fixed
 
 
 def set_state_dir(music_dir):
@@ -433,6 +507,34 @@ def load_state():
         except Exception:
             pass
     return {"schema": STATE_SCHEMA, "tracks": {}, "seen": []}
+
+
+def prune_missing_tracks(state, music_dir, log=None):
+    """把 state 里「文件已经不在 music 目录」的记录清掉（状态与磁盘对账）。
+
+    为什么必须清：状态文件自 v1.5.2 起放在 runner 下，换包 / 重装不丢（这是好事），
+    但玩家手动删歌、整个替换 music 目录、或旧状态残留时，tracks 里会留下「幽灵记录」——
+    文件早就不在盘上了，却还算在池子里。后果：
+      1. 面板 / --summary 的「歌曲数量」虚高（实测 state 100 首、磁盘只有 30 首）；
+      2. `want = pool_target - len(tracks)` 算成 0，同步以为池子已满，永远不会补歌；
+      3. 缩池 / 换血的 len(tracks) 判断全部失真。
+    只清「文件不在」的条目（不碰磁盘上的文件）；返回清掉的条数。
+    """
+    tracks = state.get("tracks") or {}
+    if not music_dir or not os.path.isdir(music_dir):
+        return 0
+    gone = []
+    for sid, it in list(tracks.items()):
+        fn = (it or {}).get("file", "")
+        # 只认纯文件名：被改过的路径（..\\ 之类）绝不去 music 目录外找文件
+        ok = bool(fn) and os.path.basename(fn) == fn and os.path.isfile(os.path.join(music_dir, fn))
+        if not ok:
+            gone.append(sid)
+    for sid in gone:
+        tracks.pop(sid, None)
+    if gone and log:
+        log.info("[修复] 有 %d 条状态记录的文件已不在 music 目录，已清理（磁盘上的文件不动）", len(gone))
+    return len(gone)
 
 
 def adopt_existing_files(st, music_dir, log=None):
@@ -585,6 +687,21 @@ def write_tags(path, ext, meta):
 
 
 # ---------------------------------------------------------------------- 歌单候选
+def plan_all_expand(pool_target, tracks, all_ids, seen=None):
+    """--all 用：算出「把所选歌单里的歌全部加进来」要不要自动扩容上限。
+
+    返回 (new_pool_target, auto_expanded, n_fresh)：
+      · fresh = 还没进池的歌（⚠ --all 是玩家在「歌单来源」点「保存」的明确意图，**不看 seen**：
+        之前删掉 / 跳过没版权的歌也重新尝试 —— 能下的重新进池，VIP / 无版权会再次跳过）；
+      · 需要装下的总量 = 现有池子 + fresh；超过当前上限就扩到刚好装下（只增不减，不缩池）。
+    """
+    fresh = [i for i in all_ids if i not in tracks]
+    need = len(tracks) + len(fresh)
+    if need > pool_target:
+        return need, True, len(fresh)
+    return pool_target, False, len(fresh)
+
+
 def _warn_if_pool_short(now_count, pool_target, source_total, log):
     """歌曲池填不满时，给出可以直接照做的三条补救办法。
 
@@ -597,17 +714,12 @@ def _warn_if_pool_short(now_count, pool_target, source_total, log):
     log.info("=" * 62)
     log.info("歌曲池没填满：%d/%d 首（你的歌单里一共只有 %d 首可选）",
              now_count, pool_target, source_total)
-    log.info("想凑够数量，任选一种（改完再双击 %s → 歌曲池 → 同步歌单）：", ENTRY_BAT)
-    log.info("  1) 扩大歌单来源 —— 在面板「歌单来源」里多勾几个歌单，")
-    log.info("     或把 tools\\config.json 里 game_radio.playlists 改成：")
-    log.info('       ["fav", "daily", "all_mine"]')
-    log.info("     fav=我喜欢的音乐  daily=每日推荐(~30 首，每天刷新，跑几次就攒够)")
-    log.info("     all_mine=你自己建的全部歌单（不含收藏别人的）")
-    log.info("  2) 想用收藏的别人的歌单 —— 把它的歌单 ID 加进同一个列表，例如：")
-    log.info('       ["fav", "daily", "123456789"]')
-    log.info("     （歌单 ID 是歌单链接里 id= 后面那串；QQ / 酷狗 可在面板「歌单来源」直接勾选）")
-    log.info("  3) 或者把数量改小到和你歌单匹配 —— 在面板「歌曲池」把上限填小（等价 --pool N）")
-    log.info("     当前上限是 %d，歌单里只有 %d 首，可以改成 %d",
+    log.info("想凑够数量，任选一种（改完重新运行本脚本）：")
+    log.info("  1) 多选几个歌单 —— 在面板「歌单来源」里多勾几个（自己的、收藏的都可以）；")
+    log.info("     「每日推荐」每天刷新，多同步几次就能攒够")
+    log.info("  2) 想用收藏的别人的歌单 —— 编辑 tools\\config.json 的 game_radio.playlists，填歌单链接里的数字 ID")
+    log.info("  3) 或者把歌曲池上限改小到和歌单匹配 —— 在面板「歌曲池 → 更多操作」填个数，点「保存上限」")
+    log.info("     当前上限 %d 首，歌单里只有 %d 首，可以改成 %d",
              pool_target, source_total, max(1, min(source_total, pool_target)))
     log.info("=" * 62)
 
@@ -701,10 +813,9 @@ def resolve_pool(args_pool, prefs, gr, default=30):
 
 
 def retire_tracks(state, tracks, dirs, n_remove, log, dry_run=False):
-    """把最旧的 n_remove 首歌从池里退掉（移到 removed-music，不硬删，可用 --restore 找回）。
+    """把最旧的 n_remove 首歌从池里退掉：直接从 music 目录删除本地文件（不再留 removed-music）。
 
-    返回实际退掉的数量。--rotate 换血和「池子超额自动缩池」都走这里，
-    保证两条路径的文件搬移行为完全一致（不会一边删一边留）。
+    返回实际退掉的数量。--rotate 换血和「池子超额自动缩池」都走这里。
 
     ⚠ 两条硬保护，都是为了不碰玩家自己放进去的歌：
       1. `adopted=True` 的歌**永远不退**。这类是玩家手动拖进 music 的，
@@ -729,145 +840,78 @@ def retire_tracks(state, tracks, dirs, n_remove, log, dry_run=False):
             log.info("[注意] 池子里只剩玩家自己的歌了，没有可退的网易云歌曲。")
         return 0
 
-    removed_root = os.path.join(os.path.dirname(dirs[0]), "removed-music")
-    tray = os.path.join(removed_root, "tray-" + time.strftime("%Y%m%d-%H%M%S"))
-    # 同一秒内退两批（先缩池再换血）会撞名：第二批的 _retired.json 会盖掉第一批的清单。
-    # 撞名时加序号，--restore-latest 按名字排序仍能拿到最新那批。
-    if os.path.isdir(tray):
-        i = 2
-        while os.path.isdir("%s-%d" % (tray, i)):
-            i += 1
-        tray = "%s-%d" % (tray, i)
     removed = 0
-    retired_records = {}
     for sid, it in items[:n_remove]:
         if not dry_run:
             fn = it.get("file", "")
-            # 只接受纯文件名：state 里若是被改过的路径（..\\ 之类），绝不跟着它移/删 music 目录之外的文件
+            # 只接受纯文件名：state 里若是被改过的路径（..\\ 之类），绝不跟着它删 music 目录之外的文件
             if not fn or os.path.basename(fn) != fn:
                 continue
             for d in dirs:
                 src = os.path.join(d, fn)
-                if not os.path.exists(src):
-                    continue
-                try:
-                    os.makedirs(tray, exist_ok=True)
-                    shutil.move(src, os.path.join(tray, os.path.basename(src)))
-                except Exception:
+                if os.path.exists(src):
                     try:
                         os.remove(src)
                     except Exception:
                         pass
-            # ⚠ 退池前把整条记录存进 tray 里的清单，别让它跟着 tracks.pop 一起消失。
-            #   原实现是直接 pop，于是 --restore 找回文件后 state 里查不到任何信息，
-            #   只能走 adopt_existing_files 补登记成 adopted=True —— 找回来的歌立刻被
-            #   打上「玩家自己加的、永不退池」的标记，换血候选凭空少一批，而且
-            #   原来的 ts / title / artists 全丢了（ts 变成「现在」，排序也乱了）。
-            retired_records[sid] = it
             tracks.pop(sid, None)
         removed += 1
-    # 清单落在 tray 目录里：跟被退的歌放一起，--restore 时对着它还原
-    if retired_records and not dry_run:
-        try:
-            os.makedirs(tray, exist_ok=True)
-            with open(os.path.join(tray, RETIRED_MANIFEST), "w", encoding="utf-8") as f:
-                json.dump(retired_records, f, ensure_ascii=False, indent=1)
-        except Exception:
-            pass
-    if removed and not dry_run:
-        log.info("已把最旧的 %d 首移到 removed-music（可用 --restore 找回）", removed)
+    if removed and not dry_run and log:
+        log.info("已把最旧的 %d 首从歌曲池删除（本地文件一并删除）", removed)
     return removed
 
 
-def prune_trays(removed_root, log=None, keep=None):
-    """只保留最近 keep 批 tray-*，更旧的整批删掉。返回 (删掉的批数, 删掉的字节数)。
+def remove_tracks(state, keys, dirs, log, dry_run=False):
+    """把玩家点名的歌从歌曲池删掉：直接从 music 目录删除本地文件（不再移到 removed-music）。
 
-    removed-music 不设上限会无限涨（本机实测 10 批 = 3.2 GB）。清理只删最旧的批次，
-    最近 keep 批永远能 --restore 找回；keep<=0 表示不清理（--keep-trays 0）。
+    和 retire_tracks（按最旧 N 首退池）的区别：
+      · 这是**玩家点名删的某一首**，不看 adopted（玩家自己放进去的歌也能删）；
+      · 删掉的 id 记进 seen —— 之后「同步歌单（补满）」不会再把它抽回来
+        （除非清空已播放记录重新随机）。
+    返回实际删掉的数量。
     """
-    if keep is None:
-        keep = KEEP_TRAYS
-    if keep is None or keep <= 0 or not os.path.isdir(removed_root):
-        return 0, 0
-    trays = sorted(n for n in os.listdir(removed_root)
-                   if n.startswith("tray-") and os.path.isdir(os.path.join(removed_root, n)))
-    # 名字是 tray-YYYYmmdd-HHMMSS（+ 可选 -序号），字典序 = 时间序
-    old = trays[:-keep] if len(trays) > keep else []
-    n_del, bytes_del = 0, 0
-    for name in old:
-        p = os.path.join(removed_root, name)
-        try:
-            for root, _d, files in os.walk(p):
-                for f in files:
-                    try:
-                        bytes_del += os.path.getsize(os.path.join(root, f))
-                    except Exception:
-                        pass
-            shutil.rmtree(p)
-            n_del += 1
-        except Exception:
-            pass
-    if n_del and log:
-        log.info("removed-music 清理：删掉最旧的 %d 批（释放 %.0f MB），保留最近 %d 批",
-                 n_del, bytes_del / 1048576.0, keep)
-    return n_del, bytes_del
-
-
-def removed_stats(removed_root, audio_exts=AUDIO_EXTS):
-    """统计 removed-music 占用：返回 (tray 批数, 音频首数, 总字节数)。"""
-    if not os.path.isdir(removed_root):
-        return 0, 0, 0
-    n_tray, n_audio, total = 0, 0, 0
-    try:
-        for name in os.listdir(removed_root):
-            p = os.path.join(removed_root, name)
-            if os.path.isdir(p) and name.startswith("tray-"):
-                n_tray += 1
-        for root, _d, files in os.walk(removed_root):
-            for f in files:
+    tracks = state.get("tracks") or {}
+    keys = [str(k) for k in (keys or []) if str(k)]
+    picked = [(k, tracks[k]) for k in keys if k in tracks]
+    if not picked:
+        return 0
+    removed = 0
+    for sid, it in picked:
+        fn = it.get("file", "")
+        # 只接受纯文件名：state 里若是被改过的路径（..\\ 之类），绝不跟着它删 music 目录之外的文件
+        if not fn or os.path.basename(fn) != fn:
+            continue
+        if dry_run:
+            removed += 1
+            continue
+        for d in dirs:
+            src = os.path.join(d, fn)
+            if os.path.exists(src):
                 try:
-                    total += os.path.getsize(os.path.join(root, f))
+                    os.remove(src)
                 except Exception:
                     pass
-                if f.lower().endswith(audio_exts):
-                    n_audio += 1
-    except Exception:
-        pass
-    return n_tray, n_audio, total
+        tracks.pop(sid, None)
+        if sid not in (state.get("seen") or []):
+            state.setdefault("seen", []).append(sid)
+        removed += 1
+    if removed and not dry_run:
+        log.info("已删除 %d 首歌（本地文件一并删除；同步时不会再抽到它们）", removed)
+    return removed
 
 
 # ---------------------------------------------------------------------- 主流程
 # 根目录唯一入口 bat 的名字（玩家双击它打开本地面板；提示文案里统一引用这里）
-ENTRY_BAT = "网易云电台.bat"
 
 
 def wipe_pool(state, dirs, log, dry_run=False):
-    """清空歌曲池：把 music 目录里的音频移到 removed-music/tray-<时间>，清空 tracks/seen。
+    """清空歌曲池：直接把 music 目录里的音频文件删掉（不再移到 removed-music），清空 tracks/seen。
 
-    不硬删：被移走的文件 + 它们原来的状态记录（_retired.json）都留在 tray 里，
-    之后 --restore / --restore-latest 能原样找回（ts / 歌名 / 不标 adopted）。
-    pool_tracks（池子上限）不动 —— 清空只是把池子腾空，上限是玩家自己的设置。
-    返回被移走的音频数（dry_run 时返回「会移走多少」）。
+    删除后不可恢复；pool_tracks（池子上限）不动 —— 清空只是把池子腾空，上限是玩家自己的设置。
+    返回被删掉的音频数（dry_run 时返回「会删掉多少」）。
     """
     tracks = state.setdefault("tracks", {})
-    primary = dirs[0]
-    removed_root = os.path.join(os.path.dirname(primary), "removed-music")
-    tray = os.path.join(removed_root, "tray-" + time.strftime("%Y%m%d-%H%M%S"))
-    if os.path.isdir(tray):
-        i = 2
-        while os.path.isdir("%s-%d" % (tray, i)):
-            i += 1
-        tray = "%s-%d" % (tray, i)
-
-    # state 里登记的 sid -> file（只接受纯文件名，防被改过的路径带出 music 目录）
-    by_file = {}
-    for sid, it in tracks.items():
-        fn = it.get("file", "")
-        if fn and os.path.basename(fn) == fn:
-            by_file.setdefault(fn, []).append(sid)
-
-    moved_files = set()
-    moved = 0
+    deleted = 0
     for idx, d in enumerate(dirs):
         try:
             names = sorted(os.listdir(d))
@@ -881,53 +925,32 @@ def wipe_pool(state, dirs, log, dry_run=False):
                 continue
             if dry_run:
                 if idx == 0:
-                    moved_files.add(fn)
-                    moved += 1
+                    deleted += 1
                 continue
             try:
-                os.makedirs(tray, exist_ok=True)
-                dst = os.path.join(tray, fn)
-                if os.path.exists(dst):
-                    # 副目录里的同名文件（硬链接 / 副本）：tray 里已经有一份，删掉这份即可
-                    os.remove(src)
-                else:
-                    shutil.move(src, dst)
+                os.remove(src)
                 if idx == 0:
-                    moved_files.add(fn)
-                    moved += 1
+                    deleted += 1
             except Exception as e:
-                log.info("  清理失败 %s: %r", fn, e)
+                log.info("  删除失败 %s: %r", fn, e)
     if dry_run:
-        return moved
-
-    records = {}
-    for fn in moved_files:
-        for sid in by_file.get(fn, []):
-            records[sid] = tracks[sid]
-    if records:
-        try:
-            os.makedirs(tray, exist_ok=True)
-            with open(os.path.join(tray, RETIRED_MANIFEST), "w", encoding="utf-8") as f:
-                json.dump(records, f, ensure_ascii=False, indent=1)
-        except Exception:
-            pass
+        return deleted
     tracks.clear()
     state["seen"] = []
-    return moved
+    return deleted
 
 
 def main():
     ap = argparse.ArgumentParser(
         description="同步账号歌单到游戏内「网易云电台」（支持 网易云音乐 / QQ 音乐 / 酷狗音乐）")
     ap.add_argument("--count", type=int, default=None, help="最多新增多少首（默认补满歌曲池）")
+    ap.add_argument("--all", action="store_true",
+                    help="把所选歌单里的歌全部加入歌曲池（不随机；现有上限装不下时自动扩容）")
     ap.add_argument("--quiet", action="store_true", help="不往控制台输出")
     ap.add_argument("--dry-run", action="store_true", help="只看会下载什么，不写文件")
     ap.add_argument("--list", action="store_true", help="列出当前歌曲池")
     ap.add_argument("--summary", action="store_true",
                     help="只看歌曲池概况（数量/占用/最旧最新几首），不逐首列出")
-    ap.add_argument("--restore", nargs="?", const="*", default=None, help="把 removed-music 里的歌移回 music")
-    ap.add_argument("--restore-latest", action="store_true",
-                    help="只找回最近一次换掉/退掉的那一批歌（推荐，不会把池子撑爆）")
     ap.add_argument("--pool", type=int, default=None,
                     help="覆盖歌曲池数量（写进 runner 下的 .radio_prefs.json，换包/重装不丢；config.json 同步一份）")
     ap.add_argument("--show-pool", action="store_true",
@@ -937,9 +960,10 @@ def main():
     ap.add_argument("--login", nargs="?", const="", default=None, metavar="P",
                     help="扫码登录某个音源（不带值 = 当前 provider）；不需要 music 目录")
     ap.add_argument("--wipe", action="store_true",
-                    help="清空歌曲池：把 music 里的音频移到 removed-music（可 --restore 找回），清空状态")
-    ap.add_argument("--keep-trays", type=int, default=None, metavar="K",
-                    help="removed-music 只保留最近 K 批 tray（默认 %d，0=不自动清理）" % KEEP_TRAYS)
+                    help="清空歌曲池：直接删除 music 里的音频文件（不可恢复），清空状态")
+    ap.add_argument("--remove", default=None, metavar="KEY",
+                    help="把指定歌曲从歌曲池删掉（直接删本地文件；多个用逗号分隔）。"
+                         "面板「歌曲池 → 删除」走这个")
     ap.add_argument("--rotate", type=int, nargs="?", const=-1, default=None, metavar="N",
                     help="换血：退掉最旧的 N 首，再从歌单补同样多的新歌（只取和现有池子不重复的）。"
                          "不带数字 = 用当前 pool_tracks 的数量（面板「换一批」就是这么调的）")
@@ -1000,7 +1024,7 @@ def main():
             return 0
         log.info("找不到游戏电台 music 目录（follow_launcher=%s，配置=%s）",
                  gr.get("follow_launcher", True), gr.get("music_dir"))
-        log.info("请确认 VISE + GTA6 Custom Radio 已安装，或检查 config.json 的 game_radio.music_dir")
+        log.info("请确认 VISE + GTA6 Custom Radio 已装好（面板「工具」→「一键安装 / 更新」）")
         return 1
     primary, extra_dirs = dirs[0], dirs[1:]
     # 状态文件跟着 runner 走（必须在 load_state() 之前定位，否则读的还是老位置）
@@ -1015,7 +1039,6 @@ def main():
     if runner and not os.path.isdir(runner):
         runner = None
     prefs = P.load_prefs(runner) if runner else {}
-    keep_trays = args.keep_trays if args.keep_trays is not None else KEEP_TRAYS
 
     def _eff_pool():
         # 必须走 resolve_pool：--pool 0 不能被 `or` 吞掉（v1.6.0 修）
@@ -1030,7 +1053,7 @@ def main():
                 prefs["provider"] = provider
                 P.save_prefs(runner, prefs)
             except Exception as e:
-                log.info("写入 runner 音源设置失败（不影响本次同步）: %r", e)
+                log.info("保存音源设置失败（不影响本次同步）: %r", e)
         if args.provider is not None:
             try:
                 if cfg.get("provider") != provider:
@@ -1038,7 +1061,7 @@ def main():
                     C.save_config(cfg)
                 log.info("音源已切换为：%s（%s）", provider_name(provider), provider)
             except Exception as e:
-                log.info("写入 config.json 音源设置失败（不影响本次同步）: %r", e)
+                log.info("保存音源设置失败（不影响本次同步）: %r", e)
 
     if args.show_pool:
         # 给面板的「默认值」：沿用现有池子。
@@ -1122,23 +1145,54 @@ def main():
         if args.dry_run:
             for k in targets:
                 log.info("  [dry-run] 将清标记: %s", tracks[k].get("file"))
-            log.info("dry-run：没有实际修改。去掉 --dry-run 才会写盘。")
+            log.info("预览模式：没有实际修改。")
             return 0
         for k in targets:
             tracks[k].pop("adopted", None)
         save_state(state)
         log.info("已清掉 %d 首的 adopted 标记，它们重新参与换血"
-                 "（下次换歌可能会被退到 removed-music）", len(targets))
+                 "（下次换歌可能会被删掉）", len(targets))
         return 0
 
-    # ---- --wipe：清空歌曲池（不硬删：移到 removed-music，可 --restore 找回）
+    # ---- --remove：把点名的歌从歌曲池删掉（直接删本地文件，不再留 removed-music）
+    # 面板「歌曲池 → 删除」直接调 remove_tracks()，命令行这个入口给脚本/测试用。
+    # 和 --wipe 一样：非交互没 --yes 不执行；--dry-run 只预览。
+    if args.remove:
+        keys = [t.strip() for t in str(args.remove).split(",") if t.strip()]
+        if not keys:
+            log.info("[错误] --remove 需要歌曲 key（多个用逗号分隔）")
+            return 2
+        if not args.dry_run and not args.yes:
+            if sys.stdin is not None and hasattr(sys.stdin, "isatty") and sys.stdin.isatty():
+                log.info("将把 %d 首歌从歌曲池删除（本地文件一并删除，不可恢复）", len(keys))
+                try:
+                    ans = input("  确认删除？[y/N] ").strip().lower()
+                except Exception:
+                    ans = ""
+                if ans not in ("y", "yes"):
+                    log.info("已取消删除")
+                    return 0
+            else:
+                log.info("[注意] --remove 是非交互运行：需要加 --yes 才会真的删除（--dry-run 只预览）")
+                return 1
+        n = remove_tracks(state, keys, dirs, log, dry_run=args.dry_run)
+        if args.dry_run:
+            log.info("[dry-run] 将删除 %d 首，没有实际修改", n)
+            return 0
+        if not n:
+            log.info("歌曲池里没有这些歌：%s", ", ".join(keys))
+            return 1
+        save_state(state)
+        return 0
+
+    # ---- --wipe：清空歌曲池（直接删本地音频文件，不再留 removed-music）
     # 和缩池一样：把歌移出池子必须有玩家明确的同意 —— 交互式会问一句 y/N（默认 N），
     # 非交互（后台/管道）没 --yes 不执行；--dry-run 只预览。
     if args.wipe:
         n_before = len(tracks)
         if not args.dry_run and not args.yes:
             if sys.stdin is not None and hasattr(sys.stdin, "isatty") and sys.stdin.isatty():
-                log.info("将清空歌曲池：把 %s 里的音频（状态里登记 %d 首）移到 removed-music（可用 --restore 找回）",
+                log.info("将清空歌曲池：直接删除 %s 里的音频（%d 首，不可恢复）",
                          primary, n_before)
                 try:
                     ans = input("  确认清空？[y/N] ").strip().lower()
@@ -1152,41 +1206,44 @@ def main():
                 return 1
         moved = wipe_pool(state, dirs, log, dry_run=args.dry_run)
         if args.dry_run:
-            log.info("[dry-run] 会清空 %d 首音频 + 清空状态记录（seen 也清空），没有实际修改", moved)
+            log.info("预览：会清空 %d 首音频和播放记录，没有实际修改", moved)
             return 0
         save_state(state)
-        prune_trays(os.path.join(os.path.dirname(primary), "removed-music"), log, keep_trays)
-        log.info("歌曲池已清空：%d 首移到 removed-music（可 --restore 找回）；池子上限仍是 %d 首",
-                 moved, _eff_pool())
-        log.info("想重新补歌：再同步一次即可（面板 → 歌曲池 → 同步歌单）")
+        log.info("歌曲池已清空：删除了 %d 首歌的本地文件；池子上限仍是 %d 首", moved, _eff_pool())
+        log.info("想重新补歌：在命令行再运行一次本脚本即可（python tools\\sync_radio.py）")
         _run_lyrics_pregen(dirs, log)
         return 0
 
-    # 把「磁盘上有、state 没登记」的歌补进 tracks（--restore 恢复过的、state 被删过的都属这类），
+    # 把「磁盘上有、state 没登记」的歌补进 tracks（state 被删过的、手动拖进来的都属这类），
     # 否则 want 会按 0 基数算，把已经存在的歌再下一遍。
     #
     # ⚠ 注意这段会对 --summary / --dry-run 也生效（补登记到内存，summary 才能算对数量），
     #   但落盘由 save_state() 里的 READ_ONLY 开关统一拦住 —— 只读模式一个字节都不写。
     #   踩过的坑见 save_state() 与 READ_ONLY 的注释。
-    #
-    # ⚠ --restore 时**跳过**补登记，交给 restore 分支自己处理（按 tray 里的退池清单还原）。
-    #   为什么：补登记会抢先把刚搬回来/还没搬的文件标成 adopted=True，而 adopted 是
-    #   「玩家自己加的、永不退池」的硬保护标记 —— 找回来的歌立刻变成退不掉的，
-    #   换血候选凭空少一批。清单还原能拿到原 ts / 原歌名，语义正确得多。
-    if dirs and not (args.restore is not None or args.restore_latest):
-        if adopt_existing_files(state, dirs[0], log):
+    if dirs:
+        # 先清掉文件已不在的幽灵记录（否则数量虚高、want 算成 0 永不补歌），
+        # 再把磁盘上多出来的文件补登记；落盘由 save_state() 的 READ_ONLY 开关统一拦住。
+        pruned = prune_missing_tracks(state, dirs[0], log)
+        adopted = adopt_existing_files(state, dirs[0], log)
+        if pruned or adopted:
             save_state(state)
 
     # ---- --summary（给面板「歌曲池」页用：只说结论，不刷屏）
     if args.summary:
         cap = _eff_pool()
         items = sorted(tracks.items(), key=lambda kv: kv[1].get("ts", 0))
+        # 占用空间按磁盘上实际存在的音频文件算（和面板「歌曲池概况」同一口径）；
+        # 只累加 state 里还在盘上的文件，state 与磁盘不一致时会少算（实测 305MB 显示成 11MB）。
         total_mb = 0.0
-        for _sid, it in items:
-            try:
-                total_mb += os.path.getsize(os.path.join(primary, it.get("file", ""))) / 1048576.0
-            except Exception:
-                pass
+        try:
+            for fn in os.listdir(primary):
+                if fn.lower().endswith(AUDIO_EXTS):
+                    try:
+                        total_mb += os.path.getsize(os.path.join(primary, fn)) / 1048576.0
+                    except Exception:
+                        pass
+        except Exception:
+            pass
         print("  当前位置：%s" % primary)
         # 只标出「自己加的」有多少，配额仍按总量算（否则 want 会算错，见缩池注释）
         n_mine_s = sum(1 for it in tracks.values() if it.get("adopted"))
@@ -1199,13 +1256,6 @@ def main():
             last = items[-1][1].get("file", "")
             print("  最旧的一首：%s" % first)
             print("  最新的一首：%s" % last)
-        # removed-music 占用（不设上限会无限涨：每批换血 ≈ 200~300 MB）
-        rm = os.path.join(os.path.dirname(primary), "removed-music")
-        n_tray, n_removed, rm_bytes = removed_stats(rm)
-        print("  removed-music 里可找回：%d 首（%d 批，共 %.0f MB）" % (n_removed, n_tray, rm_bytes / 1048576.0))
-        if n_tray > keep_trays:
-            print("    ⚠ 已超过保留上限 %d 批；下次换血/缩池会自动清理最旧的 %d 批"
-                  "（也可手动删最旧的 tray-* 目录）" % (keep_trays, n_tray - keep_trays))
         return 0
 
     # ---- --list
@@ -1225,63 +1275,7 @@ def main():
             print("  %s  %s  [%s]" % (time.strftime("%m-%d %H:%M", time.localtime(it.get("ts", 0))), fn, ",".join(flags)))
         return 0
 
-    # ---- --restore（每个电台目录各自恢复）
-    if args.restore is not None or args.restore_latest:
-        # 找回会让池子变大，先算清楚会超出多少，并提示（除非明确 --yes）
-        pool_cap = _eff_pool()
-        total = 0
-        for d in dirs:
-            removed_dir = os.path.join(os.path.dirname(d), "removed-music")
-            if not os.path.isdir(removed_dir):
-                continue
-            # --restore-latest：只找回「最近一次」换掉/退掉的那一批（tray-YYYYmmdd-HHMMSS 目录里最新的）
-            if args.restore_latest:
-                trays = sorted(
-                    (os.path.join(removed_dir, n) for n in os.listdir(removed_dir)
-                     if n.startswith("tray-") and os.path.isdir(os.path.join(removed_dir, n))),
-                    reverse=True)
-                if not trays:
-                    log.info("removed-music 里没有可找回的批次")
-                    continue
-                roots = [(trays[0], [], sorted(os.listdir(trays[0])))]
-                log.info("找回最近一批：%s", os.path.basename(trays[0]))
-            else:
-                roots = os.walk(removed_dir)
-            for root, _dirs, files in roots:
-                for fn in files:
-                    if not fn.lower().endswith(AUDIO_EXTS):
-                        continue
-                    if args.restore not in (None, "*") and args.restore.lower() not in fn.lower():
-                        continue
-                    dst = os.path.join(d, fn)
-                    if not os.path.exists(dst):
-                        try:
-                            shutil.move(os.path.join(root, fn), dst)
-                            total += 1
-                            log.info("恢复: %s", fn)
-                        except Exception as e:
-                            log.info("  恢复失败 %s: %r", fn, e)
-                # 文件搬完之后再还原状态：清单里的记录只对「文件确实回到 music」的歌生效，
-                # 顺序反过来会写出「状态有、文件没有」的鬼记录（下次又被清掉）。
-                _restore_from_manifest(root, state, log)
-        log.info("恢复了 %d 个文件到 music", total)
-        # 恢复完把磁盘上多出来的文件补登记进 state，避免下次又当「无主文件」重复下载。
-        # ⚠ 这里必须无条件 save_state()：清单还原出来的记录（_restore_from_manifest）
-        #   不走 adopt_existing_files（那些文件已经登记在案），adopt 返回 0 时若
-        #   只在 `if adopted:` 里保存，刚还原的 70 条记录就丢了 —— 实测踩到过：
-        #   清单提示「还原了 70 首」，tracks 却仍是 30。
-        adopted_now = adopt_existing_files(state, primary, log)
-        save_state(state)
-        if adopted_now:
-            log.info("（其中 %d 首是清单里没有的新文件，已补登记）", adopted_now)
-        if total and len(tracks) > pool_cap:
-            log.info("[注意] 现在池子里有 %d 首，超过配置的 %d 首。"
-                     "下次同步会自动把最旧的 %d 首再移回 removed-music（面板 → 歌曲池 → 同步歌单）。",
-                     len(tracks), pool_cap, len(tracks) - pool_cap)
-        _run_lyrics_pregen(dirs, log)
-        return 0
-
-    # ---- 清理状态里已不存在的文件（比如游戏内移除到 removed-music 的）
+    # ---- 清理状态里已不存在的文件（比如在游戏里把歌删了 / 手动从 music 移走了）
     for sid in list(tracks):
         fn = tracks[sid].get("file", "")
         if not fn or not os.path.exists(os.path.join(primary, fn)):
@@ -1305,6 +1299,25 @@ def main():
     if fixed:
         log.info("副目录补齐 %d 个文件", fixed)
 
+    # ---- 格式修复：池里遗留的 .ogg（游戏解码不了，插件会 skipped unreadable）重下成 mp3 / m4a。
+    #      放在「歌曲已满跳过同步」之前：池子满员时点同步也能把坏格式修好。
+    if not args.summary and not args.list and not args.show_pool:
+        try:
+            _q = prefs.get("quality") or gr.get("quality") or cfg.get("quality") or "exhigh"
+            repair_bad_format_tracks(state, dirs, log, quality=_q, dry_run=args.dry_run)
+        except Exception as e:
+            log.info("格式修复跳过（出错）：%r", e)
+
+    # ---- 「缺啥补啥」：池子已经正好满员、又没要求换血 / 改上限 / 预览 —— 直接跳过，
+    #      不联网、不拉歌单（一键安装里重复跑的时候就是秒过，只顺手补一下歌词）。
+    if (args.rotate is None and args.count is None and args.pool is None and not args.all
+            and not args.dry_run and len(tracks) == _eff_pool()):
+        log.info("歌曲已满 %d 首（上限 %d 首），没有要补的歌，跳过同步。",
+                 len(tracks), _eff_pool())
+        save_state(state)
+        _run_lyrics_pregen(dirs, log)
+        return 0
+
     # ---- 登录态（按音源：netease / qq / kugou）
     pname = provider_name(provider)
     src = _make_source(provider)
@@ -1322,11 +1335,9 @@ def main():
     if not acc:
         if provider == "netease":
             log.info("未登录/登录失效：请先在本机登录网易云音乐 PC 客户端，"
-                     "或在面板里扫码登录（双击 %s → 账号与音源；命令行：sync_radio.py --login netease）",
-                     ENTRY_BAT)
+                     "或在面板「账号与音源」里扫码登录")
         else:
-            log.info("未登录/登录失效：%s 需要扫码登录（双击 %s → 账号与音源；命令行：sync_radio.py --login %s）",
-                     pname, ENTRY_BAT, provider)
+            log.info("未登录/登录失效：%s 需要扫码登录（在面板「账号与音源」里扫码）", pname)
         # ⚠ 关键：不能直接返回。玩家自己往 music 里拖的歌不需要登录也能抓歌词
         #   （歌词走的是公开搜索接口，不用账号）。这里是「启动游戏」那条路最常走进来的
         #   分支 —— 很多人根本不登录客户端，就在手动管理音乐文件夹。直接 return
@@ -1349,8 +1360,7 @@ def main():
         all_ids, labels = collect_candidates(src, uid, playlists, log)
     except SourceError as e:
         if e.kind == KIND_AUTH:
-            log.info("登录已失效（%s）：请在面板里重新扫码登录，或命令行：sync_radio.py --login %s",
-                     pname, provider)
+            log.info("登录已失效（%s）：请在面板「账号与音源」里重新扫码登录", pname)
             return 1
         raise
     if not all_ids:
@@ -1361,6 +1371,19 @@ def main():
     pool_target = _eff_pool()
     quality = prefs.get("quality") or gr.get("quality") or cfg.get("quality") or "exhigh"
 
+    # ---- --all：把所选歌单里的歌全部加入歌曲池；现有上限装不下时自动扩容
+    auto_expanded = False
+    if args.all:
+        _new_target, auto_expanded, _n_fresh = plan_all_expand(
+            pool_target, tracks, all_ids, set(state.get("seen") or []))
+        if auto_expanded:
+            log.info("自动扩容：歌曲池上限 %d → %d 首（要装下所选歌单里全部 %d 首可加的新歌）",
+                     pool_target, _new_target, _n_fresh)
+            pool_target = _new_target
+        else:
+            log.info("所选歌单可加的新歌 %d 首，现有上限 %d 首够用（现有 %d 首）",
+                     _n_fresh, pool_target, len(tracks))
+
     # 迁移落盘：runner 下还没有 prefs（首次升级上来）或没有 pool_tracks 字段时，
     # 把本次沿用的上限写进 .radio_prefs.json —— 以后换包/重装/换目录都不会再回到 30。
     # （READ_ONLY 时不写：--summary/--dry-run/--show-pool 一个字节都不动。）
@@ -1370,11 +1393,11 @@ def main():
             prefs["pool_tracks"] = pool_target
             P.save_prefs(runner, prefs)
         except Exception as e:
-            log.info("写入 runner 设置失败（不影响本次同步）: %r", e)
+            log.info("保存设置失败（不影响本次同步）: %r", e)
 
     # 命令行明确给了 --pool：写回 runner 的 .radio_prefs.json（真源）并同步一份到 config.json
     # （老版本 / 文档里仍看 config.json 的 game_radio.pool_tracks）。
-    if args.pool is not None:
+    if args.pool is not None or (auto_expanded and not READ_ONLY):
         try:
             if int(prefs.get("pool_tracks") or 0) != pool_target:
                 prefs = dict(prefs)
@@ -1385,11 +1408,14 @@ def main():
                 gr["pool_tracks"] = pool_target
                 cfg["game_radio"] = gr
                 C.save_config(cfg)
-            log.info("歌曲池上限已保存：%d 首（runner 下 .radio_prefs.json，换包/重装不丢）", pool_target)
+            if auto_expanded:
+                log.info("歌曲池上限已自动扩容并保存：%d 首（换包 / 重装不丢）", pool_target)
+            else:
+                log.info("歌曲池上限已保存：%d 首（换包 / 重装不丢）", pool_target)
         except Exception as e:
             log.info("保存 pool_tracks 失败（不影响本次同步）: %r", e)
 
-    # ---- 先缩池（多了把最旧的移到 removed-music，不硬删，可用 --restore 找回）
+    # ---- 先缩池（多了把最旧的从歌曲池删掉：本地文件一并删除）
     #
     # ⚠ 这里用 len(tracks)（总量）而不是「只数下载的」，是刻意的：
     #   游戏里能播的总量就是 pool_target，玩家自己加的歌**要算在总量里**。
@@ -1414,7 +1440,7 @@ def main():
         ok_shrink = bool(args.dry_run or args.yes)
         if not ok_shrink:
             if sys.stdin is not None and hasattr(sys.stdin, "isatty") and sys.stdin.isatty():
-                log.info("歌曲数量 %d 首超过上限 %d 首：将把最旧的 %d 首移到 removed-music（可 --restore 找回）。",
+                log.info("歌曲数量 %d 首超过上限 %d 首：将把最旧的 %d 首从歌曲池删除（本地文件一并删除）。",
                          len(tracks), pool_target, n_remove)
                 try:
                     ans = input("  确认缩池？[y/N] ").strip().lower()
@@ -1423,19 +1449,16 @@ def main():
                 ok_shrink = ans in ("y", "yes")
             else:
                 log.info("[注意] 歌曲数量 %d 首超过上限 %d 首，但当前是非交互运行：不自动缩池。"
-                         "（交互运行会先询问；想缩就在面板里点「同步歌单」或加 --yes）",
+                         "（交互运行会先询问；想缩就加 --yes）",
                          len(tracks), pool_target)
         if ok_shrink:
-            log.info("歌曲超过上限 %d 首，把最旧的 %d 首移到 removed-music（可用 --restore 找回）",
+            log.info("歌曲超过上限 %d 首，把最旧的 %d 首从歌曲池删除（本地文件一并删除）",
                      pool_target, n_remove)
             retired = retire_tracks(state, tracks, dirs, n_remove, log, dry_run=args.dry_run)
             if retired < n_remove and not args.dry_run:
                 log.info("[注意] 实际只退了 %d 首：剩下 %d 首里没有可退的了"
                          "（你自己加的歌不参与退池）。想缩到 %d 首就自己从 music 里移走几首。",
                          retired, n_remove - retired, pool_target)
-            if not args.dry_run:
-                prune_trays(os.path.join(os.path.dirname(primary), "removed-music"), log,
-                            args.keep_trays if args.keep_trays is not None else KEEP_TRAYS)
         else:
             log.info("已取消缩池：保留现有 %d 首，本次不缩池（上限仍是 %d 首）", len(tracks), pool_target)
             pool_target = len(tracks)
@@ -1450,13 +1473,18 @@ def main():
             pool_files.add(fn)
             pool_stems.add(_stem_key(fn))
     fresh = [i for i in all_ids if i not in seen and i not in in_pool]
+    if args.all:
+        # --all（歌单来源点「保存」）：所选歌单里的歌全部加入 —— 不看 seen，
+        # 之前删掉 / 跳过没版权的也重新尝试（能下的重新进池，VIP 会再次跳过）
+        fresh = [i for i in all_ids if i not in in_pool]
     if not fresh:
         # 情况 A：歌单里的歌全都已经在池里了 —— 这时候清空 seen 也拿不到新歌，
         # 旧版会打印「清空已播记录重新随机」但其实什么也加不进去，容易让人以为脚本坏了。
         if len(in_pool) >= len(all_ids):
             log.info("歌单里共 %d 首，全部都已经在池里了（池子 %d/%d 首），没有新歌可加。",
                      len(all_ids), len(tracks), pool_target)
-            _warn_if_pool_short(len(tracks), pool_target, len(all_ids), log)
+            if not args.all:
+                _warn_if_pool_short(len(tracks), pool_target, len(all_ids), log)
             state["seen"] = []
             save_state(state)
             _run_lyrics_pregen(dirs, log)
@@ -1493,21 +1521,24 @@ def main():
             # 让下面的 want 计算和真实执行时一致，否则会误报「池子已满」。
             dry_retired = n_rotate
         else:
-            log.info("换血：退掉最旧的 %d 首（移到 removed-music，可 --restore 找回）", n_rotate)
+            log.info("换血：退掉最旧的 %d 首（从歌曲池删除，本地文件一并删除）", n_rotate)
             retire_tracks(state, tracks, dirs, n_rotate, log)
             save_state(state)
-            prune_trays(os.path.join(os.path.dirname(primary), "removed-music"), log,
-                        args.keep_trays if args.keep_trays is not None else KEEP_TRAYS)
 
     # ---- 计算还要加几首
     # ⚠ 用 len(tracks)（总量），和上面缩池一致。别改成只数非 adopted ——
     #   那样 want 会偏大，脚本会下载一大批新歌把池子撑爆（见缩池处的注释）。
-    want = (pool_target - (len(tracks) - dry_retired)) if args.count is None else max(0, args.count)
+    if args.all:
+        want = len(fresh)
+    elif args.count is None:
+        want = pool_target - (len(tracks) - dry_retired)
+    else:
+        want = max(0, args.count)
     if want <= 0:
-        log.info("歌曲已满 %d 首。想换一批歌就在面板里点「换一批」；"
-                 "想扩容就改歌曲池上限（或加 --pool 新数量；上限存在 runner 下的 "
-                 ".radio_prefs.json，tools\\config.json 的 game_radio.pool_tracks 只是新装默认值）",
-                 pool_target)
+        log.info("歌曲已满 %d 首（上限 %d 首），没有要补的歌。"
+                 "想换歌：在面板「歌曲池」删掉不想要的，再重新运行本脚本补新歌；"
+                 "想扩容：先在面板「歌曲池 → 更多操作」改上限，再重新运行本脚本。",
+                 pool_target, pool_target)
         save_state(state)
         _run_lyrics_pregen(dirs, log)
         return 0
@@ -1553,7 +1584,7 @@ def main():
             skip_counts[k] = skip_counts.get(k, 0) + 1
             label = KIND_LABEL.get(k, "不可播放")
             detail = str(e)
-            log.info("  跳过 %s（%s%s）", sid, label,
+            log.info("  跳过 %s（%s%s）", _skip_label(src, sid), label,
                      ("：" + detail) if detail and detail != label else "")
             # 只有永久不可用（VIP / 无版权 / 不存在）才记进 seen；限流/网络/风控/未登录不能拉黑
             if e.permanent and sid not in seen:
@@ -1572,7 +1603,7 @@ def main():
         except Exception as e:
             failed += 1
             skip_counts[KIND_OTHER] = skip_counts.get(KIND_OTHER, 0) + 1
-            log.info("  跳过 %s（取流异常: %r）", sid, e)
+            log.info("  跳过 %s（取流异常: %r）", _skip_label(src, sid), e)
             continue
         auth_streak = 0
         time.sleep(0.12)  # 轻微节流，降低取流接口被限流的概率
@@ -1597,7 +1628,11 @@ def main():
             continue
         part = dest + ".part"
         try:
-            with src.http.get(url, stream=True, timeout=40, headers=src.download_headers()) as r:
+            # ⚠ 下载用全新的 requests.get（**不带** src.http 的 Cookie）：酷狗 CDN 收到带 token/userid 的
+            #   Cookie 会直接 502 Bad Gateway（实测带 Cookie 502、干净请求 200）；
+            #   网易云 / QQ 的直链也不需要 cookie，只靠 download_headers 里的 UA / Referer。
+            import requests as _requests
+            with _requests.get(url, stream=True, timeout=40, headers=src.download_headers()) as r:
                 r.raise_for_status()
                 with open(part, "wb") as f:
                     for chunk in r.iter_content(64 * 1024):
@@ -1652,13 +1687,9 @@ def main():
         log.info("跳过原因：%s", "；".join(parts))
         if skip_counts.get(KIND_VIP):
             log.info("  （VIP / 付费歌不做跨平台找源，直接跳过；想听可以在对应平台客户端里听）")
-    # 池子还是没满 —— 说明可选歌曲不够（或大量被跳过），给出补救办法
-    _warn_if_pool_short(len(tracks), pool_target, len(all_ids), log)
-    # 结尾再提一句 removed-music 占用（超上限时提醒下次会自动清最旧的）
-    _n_tray, _n_rm, _rm_bytes = removed_stats(os.path.join(os.path.dirname(primary), "removed-music"))
-    if _n_tray:
-        log.info("removed-music：%d 批 / %d 首 / %.0f MB（保留最近 %d 批，可用 --restore 找回）",
-                 _n_tray, _n_rm, _rm_bytes / 1048576.0, keep_trays)
+    # 池子还是没满 —— 说明可选歌曲不够（或大量被跳过），给出补救办法（--all 时不是按上限填，不提示）
+    if not args.all:
+        _warn_if_pool_short(len(tracks), pool_target, len(all_ids), log)
     _run_lyrics_pregen(dirs, log)
     log.info("游戏里：上车打开电台轮选「网易云电台」；暂停菜单 → Custom Radio Settings 可改音量等")
     return 0
@@ -1696,8 +1727,8 @@ if __name__ == "__main__":
         print()
         print(" 常见原因和办法：")
         print("   1) 网络不通 / 音源接口暂时不可用 -> 稍后重试，或换网络环境")
-        print("   2) 没登录 / 登录失效              -> 双击 %s 打开面板，在「账号与音源」里扫码登录" % ENTRY_BAT)
-        print("   3) 缺 Python 库                  -> 双击 %s 打开面板，在「工具」里修复依赖" % ENTRY_BAT)
+        print("   2) 没登录 / 登录失效              -> 双击 GTA6云电台.exe 打开面板，在「账号与音源」里扫码登录")
+        print("   3) 缺 Python 库                  -> 双击 GTA6云电台.exe 打开面板，在「工具」里修复依赖")
         print()
         print(" 详细信息已写入 tools\\sync_radio.log")
         print("=" * 60)

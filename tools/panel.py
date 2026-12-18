@@ -1,13 +1,15 @@
 # -*- coding: utf-8 -*-
-"""网易云电台 Mod 本地面板（v1.6.0）：所有操作收进一个网页，根目录只留 1 个总入口 bat。
+"""GTA6云电台 Mod 本地面板（v1.6.0）：所有操作收进一个独立桌面窗口（+ 托盘），根目录只留 1 个总入口 bat。
 
-为什么做成网页面板（2026-12-18 用户决定，方案 C）：
+为什么做成桌面面板（2026-12-18 用户决定，参考 Foundation Sunshine 的布局）：
   · 以前根目录 11 个 bat（01~10 + 一键安装），玩家要记住「哪个是干嘛的」，还要在 cmd 里
     敲数字选菜单；歌词/歌单/找回/扩容各自一个窗口，互相看不到状态。
-  · 现在只留 `网易云电台.bat` → 启动本文件 → 浏览器打开 http://127.0.0.1:<随机端口>/，
-    5 个页签：账号与音源 / 歌单来源 / 歌曲池 / 歌词 / 工具。
-  · 只用 Python 标准库（http.server）—— 不引入 Flask 之类的依赖；页面内联在下面 HTML 里，
-    完全离线可用（不引 CDN）。
+  · 现在只留 `网易云电台.bat` → 启动本文件 → 弹出独立窗口（pywebview / 系统自带 WebView2，
+    无边框 + 自绘顶栏），右下角托盘图标（关窗收进托盘，双击 bat 再唤起）；界面是 Apple 浅色风：
+    左侧栏 + 顶栏搜索 + 卡片式设置行，5 个页签：账号与音源 / 歌单来源 / 歌曲池 / 歌词 / 工具。
+  · 页面逻辑仍是内联 HTML/CSS/JS（不引 CDN、离线可用），由本地 http.server（只绑 127.0.0.1）提供；
+    WebView2 / pywebview 不可用时自动回退浏览器打开（`--browser` 强制浏览器，`--no-browser` 只起服务）。
+  · 依赖：标准库 + pywebview / pystray（首次启动自动 pip 安装，腾讯云 → 清华源；约几 MB）。
 
 安全：
   · 只监听 127.0.0.1（外网访问不到）；
@@ -15,8 +17,9 @@
   · 真正的动作都是白名单（JOB_ACTIONS），参数做类型/范围校验，不拼接 shell 命令（subprocess 传 argv 列表）。
 
 用法：
-    python tools\\panel.py                 # 启动并打开浏览器
-    python tools\\panel.py --no-browser    # 不自动开浏览器（只打印地址）
+    python tools\\panel.py                 # 启动独立窗口 + 托盘（缺 pywebview 自动装，失败回退浏览器）
+    python tools\\panel.py --browser       # 强制用浏览器打开
+    python tools\\panel.py --no-browser    # 只起本地服务（不打开窗口 / 浏览器）
     python tools\\panel.py --port 8790     # 固定端口
 """
 import argparse
@@ -53,6 +56,131 @@ VERSION = "1.6.0"
 TOKEN = secrets.token_urlsafe(18)
 JOB_LOCK = threading.Lock()
 JOB = {"id": 0, "name": "", "lines": [], "running": False, "done": True, "code": None}
+# 面板直接操作记录（不走后台任务的：删歌 / 改音质 / 保存歌单来源 / 切换音源 / 登录 / 退出登录…），
+# 任务输出页会把它们接在最近一次任务输出后面显示（带时间戳的 [操作] 行）。
+OPLOG_LOCK = threading.Lock()
+OPLOG = []
+
+
+def oplog(msg):
+    line = time.strftime("%H:%M:%S ") + "[操作] " + str(msg)
+    with OPLOG_LOCK:
+        OPLOG.append(line)
+        if len(OPLOG) > 300:
+            del OPLOG[:100]
+    return line
+
+
+def oplog_snapshot():
+    with OPLOG_LOCK:
+        return list(OPLOG)
+
+
+# ---------------------------------------------------------------------- 面板 UI 偏好（跨端口 / 重启记住）
+# 为什么不能只靠浏览器 localStorage：面板每次启动绑随机端口，origin（含端口）变了 localStorage 就空了 ——
+# 快捷操作 / 主题 / 列表排版 / 「下次不再提示」每次重开都会被重置。
+# 改存到和 accounts.json 同目录的 panel_ui.json（%APPDATA%\NetEaseRadio），换包 / 重装 / 换端口都不丢。
+UI_LOCK = threading.Lock()
+UI_NAME = "panel_ui.json"
+UI_SCHEMA = "nr.panel_ui.v1"
+UI_DEFAULT = {"quickActions": ["playlists", "launch", "music"], "theme": "", "poolView": "grid", "noask": {}}
+
+
+def _ui_path():
+    try:
+        return os.path.join(os.path.dirname(A.accounts_path()), UI_NAME)
+    except Exception:
+        return os.path.join(os.path.expanduser("~"), ".netease_radio", UI_NAME)
+
+
+def _clean_quick_actions(v):
+    if not isinstance(v, list):
+        raise ValueError("quickActions 必须是列表")
+    out = []
+    for x in v:
+        x = str(x).strip()
+        if not x or len(x) > 32:
+            continue
+        if x not in out:
+            out.append(x)
+    if len(out) > 6:
+        raise ValueError("快捷操作最多 6 个")
+    return out
+
+
+def load_ui():
+    d = {"schema": UI_SCHEMA, "updated": ""}
+    for k, v in UI_DEFAULT.items():
+        d[k] = v.copy() if isinstance(v, (list, dict)) else v
+    try:
+        with open(_ui_path(), "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            if isinstance(raw.get("quickActions"), list):
+                d["quickActions"] = _clean_quick_actions(raw["quickActions"])
+            if raw.get("theme") in ("dark", "light"):
+                d["theme"] = raw["theme"]
+            if raw.get("poolView") in ("grid", "list"):
+                d["poolView"] = raw["poolView"]
+            if isinstance(raw.get("noask"), dict):
+                na = {}
+                for k, v in raw["noask"].items():
+                    k = str(k)[:80]
+                    if k and v and len(na) < 50:
+                        na[k] = 1
+                d["noask"] = na
+    except Exception:
+        pass
+    return d
+
+
+def save_ui(patch):
+    patch = patch if isinstance(patch, dict) else {}
+    with UI_LOCK:
+        cur = load_ui()
+        if "quickActions" in patch:
+            cur["quickActions"] = _clean_quick_actions(patch["quickActions"])
+        if "theme" in patch:
+            th = str(patch.get("theme") or "")
+            if th not in ("dark", "light", ""):
+                raise ValueError("theme 只能是 dark / light")
+            cur["theme"] = th
+        if "poolView" in patch:
+            pv = str(patch.get("poolView") or "")
+            if pv not in ("grid", "list"):
+                raise ValueError("poolView 只能是 grid / list")
+            cur["poolView"] = pv
+        if "noask" in patch:
+            raw = patch.get("noask")
+            if not isinstance(raw, dict):
+                raise ValueError("noask 必须是对象")
+            na = {}
+            for k, v in raw.items():
+                k = str(k)[:80]
+                if k and v and len(na) < 50:
+                    na[k] = 1
+            cur["noask"] = na
+        cur["schema"] = UI_SCHEMA
+        cur["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        path = _ui_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cur, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except Exception as e:
+            raise ValueError("保存 UI 设置失败：%r" % (e,))
+        return cur
+
+
+def ui_json_for_html():
+    try:
+        return json.dumps(load_ui(), ensure_ascii=False).replace("</", "<\\/")
+    except Exception:
+        return "{}"
+
+
 LOGIN_LOCK = threading.Lock()
 LOGIN = {"seq": 0, "provider": None, "status": "idle", "message": "", "qr": None,
          "running": False, "done": True, "account": None, "result": None, "stop": False}
@@ -63,7 +191,7 @@ QUALITIES = [("standard", "标准 128k"), ("higher", "较高 192k"), ("exhigh", 
              ("lossless", "无损 FLAC")]
 
 # pip 依赖：4 个必需的 + qrcode（二维码图片，可选）
-PIP_PKGS = ["requests", "mutagen", "cryptography", "pillow", "qrcode"]
+PIP_PKGS = ["requests", "mutagen", "cryptography", "pillow", "qrcode", "pywebview", "pystray"]
 PIP_MIRRORS = ["https://mirrors.cloud.tencent.com/pypi/simple/",
                "https://pypi.tuna.tsinghua.edu.cn/simple/"]
 
@@ -100,21 +228,25 @@ def _pool_info(cfg, gr, dirs, primary, runner, prefs):
         st = S.load_state()
     except Exception:
         st = {"tracks": {}, "seen": []}
+    # 状态与磁盘对账（只在内存里，不写盘）：文件已不在的幽灵记录清掉、磁盘上多出来的补登记。
+    # 不这样做的话：state 里的旧记录让「歌曲数量」虚高（实测 100 首而磁盘只有 30 首），
+    # 而「占用空间」只累加 state 里还在盘上的那 1 首（11.3MB）—— 三个数互相打架。
+    S.prune_missing_tracks(st, primary)
+    S.adopt_existing_files(st, primary)
     tracks = st.get("tracks") or {}
     cap = S.resolve_pool(None, prefs, gr, 30)
+    try:
+        disk_files = [f for f in os.listdir(primary) if f.lower().endswith(S.AUDIO_EXTS)]
+    except Exception:
+        disk_files = []
     total_mb = 0.0
-    for it in tracks.values():
+    for fn in disk_files:
         try:
-            total_mb += os.path.getsize(os.path.join(primary, it.get("file", ""))) / 1048576.0
+            total_mb += os.path.getsize(os.path.join(primary, fn)) / 1048576.0
         except Exception:
             pass
-    try:
-        disk = sum(1 for f in os.listdir(primary) if f.lower().endswith(S.AUDIO_EXTS))
-    except Exception:
-        disk = 0
+    disk = len(disk_files)
     items = sorted(tracks.items(), key=lambda kv: kv[1].get("ts", 0))
-    rm = os.path.join(os.path.dirname(primary), "removed-music")
-    n_tray, n_removed, rm_bytes = S.removed_stats(rm)
     return {
         "count": len(tracks),
         "disk": disk,
@@ -123,9 +255,6 @@ def _pool_info(cfg, gr, dirs, primary, runner, prefs):
         "mb": round(total_mb, 1),
         "oldest": items[0][1].get("file", "") if items else "",
         "newest": items[-1][1].get("file", "") if items else "",
-        "removed_trays": n_tray,
-        "removed_count": n_removed,
-        "removed_mb": round(rm_bytes / 1048576.0, 1),
     }
 
 
@@ -140,6 +269,7 @@ def _lyrics_info():
     except Exception:
         cache_n = 0
     libs = []
+    pool = with_lyrics = 0
     for rd in _runners():
         lib = os.path.join(rd, "scripts", "lib", "netease_lyrics_library.luau")
         lyr = os.path.join(rd, "scripts", "lyrics")
@@ -150,8 +280,28 @@ def _lyrics_info():
                 png = sum(1 for f in os.listdir(lyr) if f.lower().endswith(".png"))
             except Exception:
                 png = 0
+        # 当前歌曲池的真实口径：歌词库头部写着「歌曲 N 首（有歌词 M 首）」；
+        # lyrics_cache.json 是历史累计（含已删掉的歌，实测 134 vs 池子 35），不能当「歌词数量」显示
+        n_pool = n_lyr = 0
+        if size:
+            try:
+                with open(lib, "r", encoding="utf-8", errors="replace") as f:
+                    head = f.read(400)
+                m = re.search(r"歌曲\s*(\d+)\s*首（有歌词\s*(\d+)\s*首）", head)
+                if m:
+                    n_pool, n_lyr = int(m.group(1)), int(m.group(2))
+            except Exception:
+                pass
+        if not n_pool:
+            try:
+                music_dir = os.path.join(rd, "plugins", "gta6-custom-radio", "music")
+                n_pool = sum(1 for f in os.listdir(music_dir) if f.lower().endswith(S.AUDIO_EXTS))
+            except Exception:
+                n_pool = 0
+        pool = max(pool, n_pool)
+        with_lyrics = max(with_lyrics, n_lyr)
         libs.append({"root": rd, "lib_bytes": size, "png": png})
-    return {"cache": cache_n, "libs": libs}
+    return {"cache": cache_n, "pool": pool, "with_lyrics": with_lyrics, "libs": libs}
 
 
 def _job_brief():
@@ -193,15 +343,17 @@ def api_state():
         "qualities": QUALITIES,
         "runners": runners,
         "music_dir": primary,
+        "python": "%d.%d.%d" % sys.version_info[:3],
         "installed": installed,
         "has_runner": bool(runners),
         "deps_ok": _has_imports(),
         "pool": _pool_info(cfg, gr, dirs, primary, runner, prefs),
+        "ui": load_ui(),
         "job": _job_brief(),
     }
 
 
-def _save_settings(provider=None, quality=None, playlists=None):
+def _save_settings(provider=None, quality=None, playlists=None, pool_tracks=None):
     cfg, gr, dirs, primary, runner, prefs, cur = _ctx()
     pr = dict(prefs)
     changed = []
@@ -220,7 +372,7 @@ def _save_settings(provider=None, quality=None, playlists=None):
         gr["quality"] = q
         cfg["game_radio"] = gr
         cfg["quality"] = q
-        changed.append("音质 → %s" % q)
+        changed.append("音质 → %s" % dict(QUALITIES).get(q, q))
     if playlists is not None:
         if not isinstance(playlists, list):
             raise ValueError("playlists 必须是列表")
@@ -236,9 +388,22 @@ def _save_settings(provider=None, quality=None, playlists=None):
         cfg["game_radio"] = gr
         cfg["playlists"] = clean
         changed.append("歌单来源 → %d 项" % len(clean))
+    if pool_tracks is not None:
+        try:
+            n = int(pool_tracks)
+        except Exception:
+            raise ValueError("歌曲池上限必须是数字")
+        if n < P.POOL_MIN or n > P.POOL_MAX:
+            raise ValueError("数量必须在 %d~%d 之间" % (P.POOL_MIN, P.POOL_MAX))
+        pr["pool_tracks"] = n
+        gr["pool_tracks"] = n
+        cfg["game_radio"] = gr
+        changed.append("歌曲池上限 → %d 首" % n)
     if runner:
         P.save_prefs(runner, pr)
     C.save_config(cfg)
+    if changed:
+        oplog("设置已保存：" + "；".join(changed))
     return changed
 
 
@@ -292,6 +457,9 @@ def _login_worker(seq, provider):
             LOGIN["account"] = res.get("account")
             LOGIN["running"] = False
             LOGIN["done"] = True
+    if res.get("status") == "success":
+        acc = res.get("account") or {}
+        oplog("登录成功：%s（%s）" % (acc.get("nickname") or "已登录", provider_name(provider)))
 
 
 def login_start(provider):
@@ -434,8 +602,7 @@ def _has_imports(force=False):
 
 # 这些动作要跑 sync_radio / lyrics_pregen / gen_radio_pc_config，缺依赖会直接报错 ——
 # 缺了就先自动补装（一次 pip），玩家不用先想起去点「修复依赖」。
-NEED_DEPS = {"sync", "dry-run", "rotate", "resize", "restore-latest", "restore-all",
-             "wipe", "lyrics", "lyrics-refetch", "lyrics-refetch-all", "pc-config", "launch"}
+NEED_DEPS = {"sync", "sync-all", "wipe", "lyrics", "lyrics-refetch", "lyrics-refetch-all"}
 
 
 def build_job(action, params):
@@ -451,41 +618,14 @@ def _build_job(action, params):
     params = params or {}
     pool_arg = params.get("pool")
     kw = str(params.get("keyword") or "").strip()
-    if action == "install":
-        return "安装 / 更新 Mod", [("部署 Mod 到 VODKA runner", _py("install_mod.py", "--yes"), False)]
-    if action == "deps":
-        return "安装 Python 依赖", _pip_steps()
     if action == "sync":
         return "同步歌单（补满歌曲池）", [("同步歌单 + 预生成歌词", _py("sync_radio.py", "--yes"), False)]
-    if action == "dry-run":
-        return "预览（不下载、不改文件）", [("预览本次会下载什么", _py("sync_radio.py", "--dry-run"), False)]
-    if action == "rotate":
-        steps = []
-        n = params.get("n")
-        if n is not None:
-            n = int(n)
-            if n < 0 or n > 5000:
-                raise ValueError("换血数量超出范围（0~5000）")
-            steps.append(("换一批（退掉最旧 %d 首，补 %d 首新歌）" % (n, n),
-                          _py("sync_radio.py", "--rotate", str(n), "--yes"), False))
-        else:
-            steps.append(("换一批（按当前歌曲池上限换血）",
-                          _py("sync_radio.py", "--rotate", "--yes"), False))
-        return "换一批新歌", steps
-    if action == "resize":
-        if pool_arg is None:
-            raise ValueError("缺少数量")
-        n = int(pool_arg)
-        if n < P.POOL_MIN or n > P.POOL_MAX:
-            raise ValueError("数量必须在 %d~%d 之间" % (P.POOL_MIN, P.POOL_MAX))
-        return "改歌曲池上限为 %d 首" % n, [
-            ("保存上限为 %d 首并同步" % n, _py("sync_radio.py", "--pool", str(n), "--yes"), False)]
-    if action == "restore-latest":
-        return "找回最近一批歌", [("从 removed-music 找回最近一批", _py("sync_radio.py", "--restore-latest"), False)]
-    if action == "restore-all":
-        return "找回全部已移走的歌", [("从 removed-music 全部找回", _py("sync_radio.py", "--restore"), False)]
+    if action == "sync-all":
+        return "把所选歌单的歌加入歌曲池（自动扩容）", [
+            ("把所选歌单的歌加入歌曲池（超上限自动扩容）",
+             _py("sync_radio.py", "--all", "--yes"), False)]
     if action == "wipe":
-        return "清空歌曲池", [("把 music 里的音频移到 removed-music（可找回）",
+        return "清空歌曲池", [("删除 music 里的全部音频文件（不可恢复）",
                               _py("sync_radio.py", "--wipe", "--yes"), False)]
     if action == "lyrics":
         return "预生成歌词（按现有文件）", [("按 music 现有文件重跑歌词预生成",
@@ -500,21 +640,18 @@ def _build_job(action, params):
     if action == "lyrics-refetch-all":
         return "清空歌词缓存并全部重抓", [("清空缓存 + 重新抓取全部歌词",
                                        _py("lyrics_pregen.py", "--refetch", "*"), False)]
-    if action == "pc-config":
-        return "生成 PC 音量条配置", [("读 radio.ini 生成 radio_pc_config.luau",
-                                     _py("gen_radio_pc_config.py"), False)]
     if action == "launch":
-        return "启动游戏（后台同步 + VODKA）", [("后台同步歌单并拉起 VODKA 启动器",
-                                             _py("start_game.py"), False)]
+        return "启动游戏（VODKA）", [("拉起 VODKA 启动器",
+                                    _py("start_game.py"), False)]
     if action == "first-install":
         steps = []
         if not _has_imports():
             steps += _pip_steps()
-        steps.append(("部署 Mod 到 VODKA runner", _py("install_mod.py", "--yes"), False))
-        steps.append(("同步歌单 + 预生成歌词（未登录会跳过下载，只处理歌词）",
-                      _py("sync_radio.py", "--yes"), True))
-        steps.append(("生成 PC 音量条配置", _py("gen_radio_pc_config.py"), True))
-        return "一键安装", steps
+        steps.append(("部署 / 更新 Mod 到 VODKA 启动器（只复制新增或有变化的文件）",
+                      _py("install_mod.py", "--yes"), False))
+        steps.append(("生成 PC 音量条配置（radio.ini 没改过会跳过）",
+                      _py("gen_radio_pc_config.py"), True))
+        return "一键安装 / 更新（缺啥补啥）", steps
     raise ValueError("未知操作：%r" % (action,))
 
 
@@ -540,8 +677,6 @@ def open_folder(which):
     cfg, gr, dirs, primary, runner, prefs, provider = _ctx()
     if which == "music":
         target = primary
-    elif which == "removed":
-        target = os.path.join(os.path.dirname(primary), "removed-music") if primary else ""
     else:
         target = ""
     if not target or not os.path.isdir(target):
@@ -579,6 +714,222 @@ def api_playlists():
     except Exception as e:
         out["error"] = "读取歌单异常：%r" % (e,)
     return out
+
+
+_PL_SONGS_CACHE = {}       # (provider, uid, pid) -> (ts, {songs,count,truncated})
+_PL_SONGS_TTL = 120
+_PL_SONGS_MAX = 500        # 歌单预览最多返回 500 首（再多前端也看不完，还拖慢加载）
+
+
+def api_playlist_songs(pid):
+    """歌单内歌曲预览（面板「歌单来源」展开用）：只要歌名/歌手，不取流、不下载。
+
+    pid 支持 fav（我喜欢的音乐）/ daily（每日推荐）/ 具体歌单 id。
+    结果按 (音源, 账号, pid) 缓存 120 秒 —— 展开又收起不会反复打接口。
+    """
+    cfg, gr, dirs, primary, runner, prefs, provider = _ctx()
+    pid = str(pid or "").strip()
+    out = {"pid": pid, "provider": provider, "songs": [], "count": 0, "truncated": False, "error": ""}
+    if not pid:
+        out["error"] = "缺少歌单 ID"
+        return out
+    acc = A.get_account(provider)
+    if not acc:
+        out["error"] = "还没登录 %s —— 请先到「账号与音源」页扫码登录" % provider_name(provider)
+        return out
+    key = (provider, str(acc.get("uid") or ""), pid)
+    now = time.time()
+    cached = _PL_SONGS_CACHE.get(key)
+    if cached and now - cached[0] < _PL_SONGS_TTL:
+        out.update(cached[1])
+        return out
+    try:
+        src = get_source(provider, acc.get("cookie", ""))
+        info = src.fetch_account()
+        if not info:
+            out["error"] = "登录已失效，请重新扫码登录"
+            return out
+        songs = src.playlist_songs(pid) or []
+        norm = []
+        for s in songs:
+            if not isinstance(s, dict):
+                continue
+            norm.append({"name": str(s.get("name") or "").strip(),
+                         "artists": str(s.get("artists") or "").strip()})
+        total = len(norm)
+        if total > _PL_SONGS_MAX:
+            norm = norm[:_PL_SONGS_MAX]
+            out["truncated"] = True
+        out["songs"] = norm
+        out["count"] = total
+        _PL_SONGS_CACHE[key] = (now, {"songs": norm, "count": total, "truncated": out["truncated"]})
+    except SourceError as e:
+        out["error"] = "读取歌单歌曲失败：%s" % e
+    except Exception as e:
+        out["error"] = "读取歌单歌曲异常：%r" % (e,)
+    return out
+
+
+def _song_source(key):
+    """状态 key → 来源音源：qq: / kg: 前缀；file: 是玩家自己加的；其余（纯数字）是网易云。"""
+    k = str(key or "")
+    if k.startswith("qq:"):
+        return "qq"
+    if k.startswith("kg:"):
+        return "kugou"
+    if k.startswith("file:"):
+        return "local"
+    return "netease"
+
+
+def api_pool_songs():
+    """歌曲池里已入库的歌（面板「歌曲池」列表用）：歌名/歌手/来源音源/大小/是否自己加的。"""
+    cfg, gr, dirs, primary, runner, prefs, provider = _ctx()
+    out = {"songs": [], "count": 0, "error": ""}
+    if not primary:
+        out["error"] = "还没找到 music 目录"
+        return out
+    S.set_state_dir(primary)
+    try:
+        st = S.load_state()
+    except Exception:
+        st = {"tracks": {}, "seen": []}
+    # 同 _pool_info：只在内存里对账（清幽灵记录、补登记磁盘文件），不写盘
+    try:
+        S.prune_missing_tracks(st, primary)
+        S.adopt_existing_files(st, primary)
+    except Exception:
+        pass
+    tracks = st.get("tracks") or {}
+    rows = []
+    for sid, it in tracks.items():
+        fn = str(it.get("file") or "")
+        mb = 0.0
+        try:
+            mb = round(os.path.getsize(os.path.join(primary, fn)) / 1048576.0, 1)
+        except Exception:
+            pass
+        rows.append({
+            "key": str(sid),
+            "title": str(it.get("title") or "").strip() or os.path.splitext(fn)[0],
+            "artists": str(it.get("artists") or "").strip(),
+            "source": _song_source(sid),
+            "file": fn,
+            "mb": mb,
+            "ts": float(it.get("ts") or 0),
+            "adopted": bool(it.get("adopted")),
+        })
+    rows.sort(key=lambda r: r["ts"], reverse=True)   # 最新入库的排最前
+    out["songs"] = rows
+    out["count"] = len(rows)
+    return out
+
+
+class _OpLog:
+    """面板直接调用 sync_radio 函数时用的轻量日志（写 panel_ops.log，不碰 sync_radio.log）。"""
+
+    def __init__(self, path):
+        self._path = path
+
+    def info(self, fmt, *args):
+        try:
+            msg = fmt % args if args else str(fmt)
+            with open(self._path, "a", encoding="utf-8") as f:
+                f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+        except Exception:
+            pass
+
+    warning = error = debug = info
+
+
+def api_pool_delete(body):
+    """单曲删除：把这首歌从歌曲池删掉（直接删本地文件；同步时不会再抽到它）。"""
+    key = str((body or {}).get("key") or "").strip()
+    if not key:
+        return {"ok": False, "error": "缺少歌曲标识"}
+    with JOB_LOCK:
+        if JOB.get("running"):
+            return {"ok": False, "error": "正在执行「%s」，等它跑完再删" % (JOB.get("name") or "后台任务")}
+    cfg, gr, dirs, primary, runner, prefs, provider = _ctx()
+    if not primary:
+        return {"ok": False, "error": "还没找到 music 目录"}
+    S.set_state_dir(primary)
+    try:
+        st = S.load_state()
+    except Exception as e:
+        return {"ok": False, "error": "读取歌曲池状态失败：%r" % (e,)}
+    # 先对账（清幽灵记录、补登记磁盘文件），避免删到幽灵记录 / 找不到文件
+    try:
+        S.prune_missing_tracks(st, primary)
+        S.adopt_existing_files(st, primary)
+    except Exception:
+        pass
+    tracks = st.get("tracks") or {}
+    it = tracks.get(key)
+    if not it:
+        return {"ok": False, "error": "这首歌不在歌曲池里（可能刚被同步删掉了）"}
+    title = str(it.get("title") or "").strip() or os.path.splitext(str(it.get("file") or ""))[0]
+    log = _OpLog(os.path.join(C.APP_DIR, "panel_ops.log"))
+    n = S.remove_tracks(st, [key], dirs, log)
+    if not n:
+        return {"ok": False, "error": "删除失败（文件记录异常）"}
+    try:
+        S.save_state(st)
+    except Exception as e:
+        return {"ok": False, "error": "保存歌曲池状态失败：%r" % (e,)}
+    log.info("面板删除：%s (%s)", title, key)
+    oplog("已删除 1 首：%s" % title)
+    return {"ok": True, "removed": n, "key": key, "title": title}
+
+
+def api_pool_delete_batch(body):
+    """批量删除：一次把多首歌从歌曲池删掉（直接删本地文件；单次读写状态）。"""
+    keys = (body or {}).get("keys")
+    if not isinstance(keys, list):
+        return {"ok": False, "error": "缺少歌曲列表"}
+    keys = [str(k).strip() for k in keys if str(k).strip()]
+    if not keys:
+        return {"ok": False, "error": "没有选中任何歌曲"}
+    if len(keys) > 1000:
+        return {"ok": False, "error": "一次最多删除 1000 首"}
+    with JOB_LOCK:
+        if JOB.get("running"):
+            return {"ok": False, "error": "正在执行「%s」，等它跑完再删" % (JOB.get("name") or "后台任务")}
+    cfg, gr, dirs, primary, runner, prefs, provider = _ctx()
+    if not primary:
+        return {"ok": False, "error": "还没找到 music 目录"}
+    S.set_state_dir(primary)
+    try:
+        st = S.load_state()
+    except Exception as e:
+        return {"ok": False, "error": "读取歌曲池状态失败：%r" % (e,)}
+    try:
+        S.prune_missing_tracks(st, primary)
+        S.adopt_existing_files(st, primary)
+    except Exception:
+        pass
+    tracks = st.get("tracks") or {}
+    valid = [k for k in keys if k in tracks]
+    if not valid:
+        return {"ok": False, "error": "选中的歌都不在歌曲池里（可能刚被同步删掉了）"}
+    names = []
+    for k in valid[:6]:
+        it = tracks.get(k) or {}
+        nm = str(it.get("title") or "").strip() or os.path.splitext(str(it.get("file") or ""))[0]
+        ar = str(it.get("artists") or "").strip()
+        names.append(nm + (" - " + ar if ar else ""))
+    log = _OpLog(os.path.join(C.APP_DIR, "panel_ops.log"))
+    n = S.remove_tracks(st, valid, dirs, log)
+    if not n:
+        return {"ok": False, "error": "删除失败（文件记录异常）"}
+    try:
+        S.save_state(st)
+    except Exception as e:
+        return {"ok": False, "error": "保存歌曲池状态失败：%r" % (e,)}
+    log.info("面板批量删除：%d 首 (%s)", n, ", ".join(valid[:20]))
+    more = (" 等 %d 首" % n) if n > len(names) else ""
+    oplog("已删除 %d 首：%s%s" % (n, "、".join(names), more))
+    return {"ok": True, "removed": n, "count": len(valid), "skipped": len(keys) - len(valid)}
 
 
 # ---------------------------------------------------------------------- HTTP
@@ -626,11 +977,19 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(u.query)
         try:
             if path == "/" or path == "/index.html":
-                self._send(200, HTML.replace("__TOKEN__", TOKEN).replace("__VERSION__", VERSION),
-                           "text/html; charset=utf-8")
+                page = (HTML.replace("__TOKEN__", TOKEN).replace("__VERSION__", VERSION)
+                        .replace("__UI_JSON__", ui_json_for_html()))
+                self._send(200, page, "text/html; charset=utf-8")
                 return
             if path == "/api/ping":
                 self._json({"ok": True, "app": "nr-panel", "version": VERSION})
+                return
+            if path == "/api/show":
+                # 双击 bat 第二次 / 托盘唤起：把已在运行的窗口叫到前台（浏览器模式下返回 desktop=False）
+                w = DESKTOP.get("win")
+                if w is not None:
+                    _show_desktop_window()
+                self._json({"ok": True, "desktop": w is not None})
                 return
             if path == "/api/state":
                 self._json(api_state())
@@ -641,6 +1000,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/playlists":
                 self._json(api_playlists())
                 return
+            if path == "/api/playlist_songs":
+                pid = (qs.get("pid") or [""])[0]
+                self._json(api_playlist_songs(pid))
+                return
+            if path == "/api/pool_songs":
+                self._json(api_pool_songs())
+                return
             if path == "/api/lyrics-info":
                 self._json(_lyrics_info())
                 return
@@ -649,7 +1015,9 @@ class Handler(BaseHTTPRequestHandler):
                     since = int((qs.get("since") or ["0"])[0])
                 except Exception:
                     since = 0
-                self._json(job_snapshot(max(0, since)))
+                snap = job_snapshot(max(0, since))
+                snap["ops"] = oplog_snapshot()
+                self._json(snap)
                 return
             if path == "/api/log":
                 name = (qs.get("name") or ["sync_radio.log"])[0]
@@ -672,12 +1040,25 @@ class Handler(BaseHTTPRequestHandler):
         body = self._body()
         try:
             if path == "/api/settings":
-                changed = _save_settings(provider=body.get("provider"), quality=body.get("quality"))
+                changed = _save_settings(provider=body.get("provider"), quality=body.get("quality"),
+                                         pool_tracks=body.get("pool_tracks"))
                 self._json({"ok": True, "changed": changed})
                 return
             if path == "/api/playlists":
                 changed = _save_settings(playlists=body.get("playlists"))
                 self._json({"ok": True, "changed": changed})
+                return
+            if path == "/api/ui":
+                ui = save_ui(body)
+                self._json({"ok": True, "ui": ui})
+                return
+            if path == "/api/pool/delete":
+                r = api_pool_delete(body)
+                self._json(r, 200 if r.get("ok") else 400)
+                return
+            if path == "/api/pool/delete_batch":
+                r = api_pool_delete_batch(body)
+                self._json(r, 200 if r.get("ok") else 400)
                 return
             if path == "/api/login/start":
                 ok, err = login_start(body.get("provider") or "")
@@ -693,6 +1074,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"error": "不认识的音源"}, 400)
                     return
                 A.clear_account(normalize_provider(p))
+                oplog("已退出登录：%s" % provider_name(normalize_provider(p)))
                 self._json({"ok": True})
                 return
             if path == "/api/job/start":
@@ -720,272 +1102,1118 @@ class Handler(BaseHTTPRequestHandler):
 HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>网易云电台</title>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="color-scheme" content="light dark">
+<title>GTA6云电台</title>
 <style>
+/* ======================================================================
+   设计语言：全面对齐 Foundation Sunshine（Material 3 Expressive）
+   · 浅色：淡紫蓝极光底 + 圆角左上角浅色内容面板 + 白色大圆角卡 + 粉/蓝/紫 tinted 卡
+   · 深色：默认跟随系统，左下角按钮可手动切换并记住选择（服务端 panel_ui.json，跨重启生效）
+   · 动效：spring 曲线 / 页面进入 / 卡片逐个弹出 / 按下胶囊形变 / 分段选中 pop
+   ====================================================================== */
 :root{
-  --bg:#f3f4f7; --card:#ffffff; --line:#e5e7eb; --text:#1b1f24; --muted:#6b7280;
-  --accent:#3b6ef5; --accent-2:#eef3ff; --danger:#dc2626; --ok:#16a34a; --warn:#b45309;
-  --netease:#e23b3b; --qq:#1fae6b; --kugou:#2b7fff;
-  --radius:14px;
+  color-scheme: light dark;
+  --font:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",system-ui,-apple-system,"PingFang SC",sans-serif;
+  --font-num:"Segoe UI Variable Display","Segoe UI","Microsoft YaHei UI",sans-serif;
+  --font-mono:ui-monospace,"Cascadia Code","SFMono-Regular",Consolas,monospace;
+  --text:#1e2a4a; --text-2:#49537a; --muted:#6f7396; --faint:#9a9cc0;
+  --panel:rgba(247,244,255,.74); --panel-line:rgba(255,255,255,.66);
+  --card:rgba(255,255,255,.80); --card-2:rgba(255,255,255,.55); --card-solid:#fbf9ff;
+  --line:rgba(88,92,150,.12); --line2:rgba(88,92,150,.22);
+  --primary:#3f4fe6; --primary-2:#5563ff; --on-primary:#ffffff;
+  --primary-soft:#dcd8fc; --on-primary-soft:#1b1c58; --primary-tint:rgba(63,79,230,.10);
+  --pink:#f6d6e6; --pink-2:#fde8f2; --on-pink:#5a2140;
+  --blue:#d5e0ff; --blue-2:#e7edff; --on-blue:#1c2c6b;
+  --purple:#e6deff; --on-purple:#2b1f5e;
+  --amber:#fbecc8; --on-amber:#6b4a00;
+  --danger:#c0353b; --danger-soft:#fde8e8;
+  --ok:#0f8a54; --ok-soft:#dcf5e9; --warn:#9a6a00;
+  --netease:#e23b3b; --qq:#1fae6b; --kugou:#2b7fff; --local:#c9971c;
+  --inverse-surface:#1d2138; --inverse-on-surface:#f2f0ff;
+  --shadow:0 16px 40px rgba(62,70,140,.10),0 2px 6px rgba(62,70,140,.05);
+  --shadow-sm:0 4px 14px rgba(62,70,140,.07);
+  --r-xl:28px; --r-lg:22px; --r-md:16px; --r-sm:12px;
+  --m-spring-fast-spatial:linear(0, 0.0193, 0.0709, 0.1457, 0.2359, 0.3348, 0.4369, 0.5376, 0.6335, 0.7221, 0.8017, 0.8713, 0.9305, 0.9794, 1.0184, 1.0482, 1.0697, 1.0839, 1.0919, 1.0947, 1.0934, 1.089, 1.0821, 1.0738, 1.0645, 1.0548, 1.0452, 1.0361, 1.0275, 1.0199, 1.0131, 1.0074, 1.0026, 0.9988, 0.9958, 0.9937, 0.9922, 0.9914, 0.991, 0.9911, 0.9915, 0.9921, 0.9929, 0.9938, 0.9947, 0.9956, 0.9965, 0.9973, 1);
+  --m-spring-fast-spatial-duration:348ms;
+  --m-spring-default-spatial:linear(0, 0.0128, 0.0468, 0.0961, 0.1561, 0.2226, 0.2925, 0.3634, 0.4332, 0.5005, 0.5642, 0.6237, 0.6784, 0.7281, 0.7728, 0.8126, 0.8477, 0.8782, 0.9045, 0.927, 0.946, 0.9619, 0.975, 0.9856, 0.9941, 1.0007, 1.0057, 1.0095, 1.0121, 1.0138, 1.0148, 1.0151, 1.0151, 1.0146, 1.0139, 1.0131, 1.0121, 1.011, 1.01, 1.0089, 1.0079, 1.0069, 1.006, 1.0051, 1.0043, 1.0036, 1.003, 1.0025, 1);
+  --m-spring-default-spatial-duration:412ms;
+  --m-spring-slow-spatial:linear(0, 0.0128, 0.0468, 0.0962, 0.1561, 0.2226, 0.2926, 0.3635, 0.4333, 0.5006, 0.5643, 0.6238, 0.6785, 0.7282, 0.7729, 0.8127, 0.8477, 0.8783, 0.9046, 0.9271, 0.9461, 0.962, 0.975, 0.9856, 0.9941, 1.0007, 1.0058, 1.0095, 1.0121, 1.0138, 1.0148, 1.0151, 1.0151, 1.0146, 1.0139, 1.0131, 1.0121, 1.011, 1.01, 1.0089, 1.0079, 1.0069, 1.006, 1.0051, 1.0043, 1.0036, 1.003, 1.0025, 1);
+  --m-spring-slow-spatial-duration:568ms;
+  --m-spring-fast-effects:linear(0, 0.014, 0.0498, 0.1, 0.1589, 0.2224, 0.2875, 0.352, 0.4143, 0.4735, 0.5289, 0.5802, 0.6272, 0.6701, 0.7088, 0.7437, 0.7749, 0.8028, 0.8275, 0.8494, 0.8687, 0.8858, 0.9007, 0.9138, 0.9253, 0.9353, 0.9441, 0.9517, 0.9583, 0.964, 0.969, 0.9733, 0.977, 0.9802, 0.983, 0.9854, 0.9875, 0.9893, 0.9908, 0.9921, 0.9933, 0.9942, 0.9951, 0.9958, 0.9964, 0.9969, 0.9974, 0.9977, 1);
+  --m-spring-fast-effects-duration:138ms;
+  --m-spring-default-effects:linear(0, 0.0139, 0.0495, 0.0994, 0.1581, 0.2214, 0.2863, 0.3506, 0.4128, 0.4718, 0.5272, 0.5784, 0.6255, 0.6684, 0.7072, 0.7421, 0.7734, 0.8013, 0.8262, 0.8482, 0.8676, 0.8847, 0.8998, 0.913, 0.9245, 0.9346, 0.9434, 0.9511, 0.9577, 0.9635, 0.9686, 0.9729, 0.9767, 0.9799, 0.9827, 0.9852, 0.9873, 0.9891, 0.9906, 0.992, 0.9931, 0.9941, 0.995, 0.9957, 0.9963, 0.9968, 0.9973, 0.9977, 1);
+  --m-spring-default-effects-duration:212ms;
+  --m-spring-slow-effects:linear(0, 0.0139, 0.0496, 0.0995, 0.1583, 0.2216, 0.2865, 0.3509, 0.4131, 0.4722, 0.5275, 0.5788, 0.6258, 0.6687, 0.7075, 0.7424, 0.7737, 0.8016, 0.8264, 0.8484, 0.8678, 0.8849, 0.8999, 0.9131, 0.9247, 0.9347, 0.9435, 0.9512, 0.9578, 0.9636, 0.9686, 0.973, 0.9767, 0.98, 0.9828, 0.9852, 0.9873, 0.9891, 0.9907, 0.992, 0.9931, 0.9941, 0.995, 0.9957, 0.9963, 0.9969, 0.9973, 0.9977, 1);
+  --m-spring-slow-effects-duration:300ms;
+}
+@supports not (transition-timing-function: linear(0, 1)){
+  :root{
+    --m-spring-fast-spatial:cubic-bezier(0.356,0.994,0.001,1.181);
+    --m-spring-default-spatial:cubic-bezier(0.245,0.261,0.071,1.216);
+    --m-spring-slow-spatial:cubic-bezier(0.245,0.261,0.071,1.216);
+    --m-spring-fast-effects:cubic-bezier(0.35,0.603,0.048,0.931);
+    --m-spring-default-effects:cubic-bezier(0.35,0.6,0.05,0.934);
+    --m-spring-slow-effects:cubic-bezier(0.35,0.6,0.05,0.936);
+  }
+}
+:root[data-theme="dark"]{
+    color-scheme:dark;
+    --text:#e9e6fb; --text-2:#c3c0dd; --muted:#9d9ab8; --faint:#7c7a99;
+    --panel:rgba(27,26,42,.80); --panel-line:rgba(255,255,255,.07);
+    --card:rgba(36,35,54,.86); --card-2:rgba(46,45,70,.66); --card-solid:#242336;
+    --line:rgba(255,255,255,.08); --line2:rgba(255,255,255,.16);
+    --primary:#b9bfff; --primary-2:#cfd3ff; --on-primary:#1a2178;
+    --primary-soft:#343560; --on-primary-soft:#dfe0ff; --primary-tint:rgba(185,191,255,.12);
+    --pink:#3b2937; --pink-2:#483241; --on-pink:#ffd9ea;
+    --blue:#232a4d; --blue-2:#2b335d; --on-blue:#dfe6ff;
+    --purple:#2e2848; --on-purple:#e6dcff;
+    --amber:#3d3320; --on-amber:#ffe1a6;
+    --danger:#ff8a80; --danger-soft:#3a2224;
+    --ok:#7fe0b0; --ok-soft:#1d3a2e; --warn:#ffcf70;
+    --netease:#ff7b72; --qq:#5fd39b; --kugou:#7fb2ff; --local:#ffcf70;
+    --inverse-surface:#e9e6fb; --inverse-on-surface:#1b1c2e;
+    --shadow:0 18px 44px rgba(0,0,0,.36),0 2px 6px rgba(0,0,0,.25);
+    --shadow-sm:0 4px 14px rgba(0,0,0,.24);
 }
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);
-  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
-  font-size:14px;line-height:1.55}
-header{position:sticky;top:0;z-index:10;background:rgba(255,255,255,.92);backdrop-filter:blur(8px);
-  border-bottom:1px solid var(--line);padding:12px 22px;display:flex;align-items:center;gap:12px}
-header h1{font-size:17px;margin:0;font-weight:650;letter-spacing:.3px}
-.badge{font-size:12px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:1px 9px}
-.spacer{flex:1}
-.chip{display:inline-flex;align-items:center;gap:6px;font-size:13px;padding:4px 11px;border-radius:999px;
-  background:var(--accent-2);color:#1e3a8a;border:1px solid #dbe4ff}
-.chip.dot::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--accent)}
-.chip.p-netease{background:#fdecec;border-color:#f8c9c9;color:#9b1c1c}
-.chip.p-netease.dot::before{background:var(--netease)}
-.chip.p-qq{background:#e8f8f0;border-color:#bfe9d5;color:#11633c}
-.chip.p-qq.dot::before{background:var(--qq)}
-.chip.p-kugou{background:#e9f2ff;border-color:#c6dcff;color:#14428f}
-.chip.p-kugou.dot::before{background:var(--kugou)}
-nav{display:flex;gap:4px;padding:10px 22px 0;flex-wrap:wrap}
-nav button{border:0;background:transparent;padding:9px 16px;border-radius:10px 10px 0 0;font-size:14px;
-  cursor:pointer;color:var(--muted);font-family:inherit}
-nav button:hover{background:#e9ebf1}
-nav button.on{background:var(--card);color:var(--text);font-weight:600;box-shadow:0 -1px 0 var(--line) inset}
-main{padding:0 22px 40px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:18px 20px;
-  margin-top:14px;box-shadow:0 1px 2px rgba(16,24,40,.04)}
-.card h2{font-size:15px;margin:0 0 10px;font-weight:650}
-.card h3{font-size:13px;margin:14px 0 6px;color:var(--muted);font-weight:600;text-transform:none}
-.muted{color:var(--muted)}
-.small{font-size:12px}
+html,body{height:100%}
+body{margin:0;background:#e6e0f8;color:var(--text);font:400 14px/1.55 var(--font);overflow:hidden;
+  -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+button,input,select,textarea{font-family:inherit}
+::selection{background:rgba(63,79,230,.20)}
+:root[data-theme="dark"] body{background:#14131f}
+/* ---------- 极光壁纸 ---------- */
+.aurora{position:fixed;inset:0;z-index:0;pointer-events:none;
+  background:
+    radial-gradient(900px 620px at 6% -12%, rgba(150,142,255,.58), transparent 62%),
+    radial-gradient(760px 540px at 97% -4%, rgba(255,188,212,.46), transparent 60%),
+    radial-gradient(860px 620px at 72% 112%, rgba(148,178,255,.48), transparent 62%),
+    linear-gradient(135deg,#e9e3fb 0%,#f1ebfd 46%,#e6e9fb 100%)}
+@media (prefers-color-scheme: dark){
+  /* 仅在「跟随系统」（没有 data-theme）时生效；手动切过主题后由 :root[data-theme] 接管 */
+  :root:not([data-theme]) .aurora{background:
+    radial-gradient(900px 620px at 6% -12%, rgba(92,78,180,.40), transparent 62%),
+    radial-gradient(760px 540px at 97% -4%, rgba(150,80,130,.26), transparent 60%),
+    radial-gradient(860px 620px at 72% 112%, rgba(60,90,190,.30), transparent 62%),
+    linear-gradient(135deg,#151426 0%,#1a1729 50%,#141625 100%)}
+}
+:root[data-theme="dark"] .aurora{background:
+  radial-gradient(900px 620px at 6% -12%, rgba(92,78,180,.40), transparent 62%),
+  radial-gradient(760px 540px at 97% -4%, rgba(150,80,130,.26), transparent 60%),
+  radial-gradient(860px 620px at 72% 112%, rgba(60,90,190,.30), transparent 62%),
+  linear-gradient(135deg,#151426 0%,#1a1729 50%,#141625 100%)}
+:root:not([data-theme]) body{background:#e6e0f8}
+@media (prefers-color-scheme: dark){ :root:not([data-theme]) body{background:#14131f} }
+.app{position:relative;z-index:1;display:flex;flex-direction:column;height:100vh}
+/* ---------- 顶栏 caption ---------- */
+.caption{position:relative;z-index:40;display:flex;align-items:center;gap:10px;height:52px;padding:0 8px 0 16px;flex-shrink:0;user-select:none;
+  background:color-mix(in srgb, var(--panel) 55%, transparent);
+  backdrop-filter:blur(18px) saturate(1.2);-webkit-backdrop-filter:blur(18px) saturate(1.2)}
+.cap-left{display:flex;align-items:center;gap:9px;min-width:0}
+.logo{width:28px;height:28px;border-radius:9px;flex-shrink:0;display:grid;place-items:center;
+  background:linear-gradient(140deg,#5a6bff 0%,#7a63ff 55%,#9a6bff 100%);box-shadow:0 4px 12px rgba(90,107,255,.36)}
+.logo svg{width:16px;height:16px}
+.app-name{font-size:14.5px;font-weight:600;letter-spacing:.1px;white-space:nowrap}
+.ver{font-size:11px;color:var(--muted);font-weight:500;border:1px solid var(--line2);border-radius:999px;padding:1px 7px;white-space:nowrap}
+.cap-drag{flex:1;height:40px;min-width:14px}
+.cap-search{position:relative;flex:0 1 340px;min-width:170px}
+.cap-search input[type=text]{width:100%;height:38px;border-radius:19px;border:1px solid var(--panel-line);
+  background:var(--card-2);padding:0 60px 0 38px;font-size:13px;color:var(--text);outline:none;
+  box-shadow:0 2px 10px rgba(62,70,140,.05);transition:box-shadow .18s,border-color .18s,background .18s}
+.cap-search input[type=text]::placeholder{color:var(--faint)}
+.cap-search input[type=text]:focus{background:var(--card);border-color:color-mix(in srgb, var(--primary) 55%, transparent);box-shadow:0 0 0 3px var(--primary-tint)}
+.cap-search .s-ico{position:absolute;left:13px;top:50%;transform:translateY(-50%);width:15px;height:15px;color:var(--faint);pointer-events:none}
+.cap-search .kbd{position:absolute;right:11px;top:50%;transform:translateY(-50%);font-size:10.5px;color:var(--faint);
+  border:1px solid var(--line2);border-radius:7px;padding:1px 5px;pointer-events:none;background:var(--card-2)}
+.search-drop{position:absolute;left:0;right:0;top:44px;background:var(--card-solid);backdrop-filter:blur(20px);
+  border-radius:20px;box-shadow:0 18px 44px rgba(30,40,110,.20);border:1px solid var(--panel-line);
+  padding:6px;display:none;z-index:40;max-height:300px;overflow:auto;animation:m-pop-in 220ms var(--m-spring-default-spatial) backwards}
+.search-drop.on{display:block}
+.search-drop button{display:flex;width:100%;align-items:center;gap:8px;border:0;background:transparent;text-align:left;
+  padding:9px 12px;border-radius:14px;font-size:13px;cursor:pointer;color:var(--text);font-family:inherit}
+.search-drop button:hover,.search-drop button.act{background:var(--primary-soft);color:var(--on-primary-soft)}
+.search-drop .sd-tag{margin-left:auto;font-size:11px;color:var(--muted)}
+.cap-right{display:flex;align-items:center;gap:6px}
+.status-chip{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:500;height:34px;padding:0 12px;border-radius:17px;
+  background:var(--card-2);color:var(--text-2);border:1px solid var(--panel-line);white-space:nowrap;transition:background .15s}
+.status-chip .dot{width:8px;height:8px;border-radius:50%;background:var(--primary);flex:none}
+.status-chip.p-netease .dot{background:var(--netease)} .status-chip.p-qq .dot{background:var(--qq)} .status-chip.p-kugou .dot{background:var(--kugou)}
+.status-chip.p-netease{color:var(--netease)} .status-chip.p-qq{color:var(--qq)} .status-chip.p-kugou{color:var(--kugou)}
+.status-chip.off{color:var(--muted)}
+.cap-prov{position:relative}
+button.status-chip{cursor:pointer;font-family:inherit;transition:background .15s,border-color .15s}
+button.status-chip:hover{background:var(--card);border-color:var(--line2)}
+.status-chip .caret{width:11px;height:11px;flex:none;opacity:.75;margin-left:-1px}
+.prov-drop{position:absolute;right:0;top:40px;min-width:248px;padding:6px;border-radius:16px;background:var(--card-solid);
+  border:1px solid var(--line);box-shadow:var(--shadow);z-index:80;display:none}
+.prov-drop.on{display:block;animation:m-pop-in .18s var(--m-spring-default-spatial) both}
+.prov-drop .pitem{display:flex;align-items:center;gap:9px;width:100%;padding:8px 10px;border:0;border-radius:11px;background:transparent;
+  color:var(--text);font:500 13px/1.3 var(--font);cursor:pointer;text-align:left}
+.prov-drop .pitem:hover{background:var(--card-2)}
+.prov-drop .pitem .dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--primary)}
+.prov-drop .pitem.p-netease .dot{background:var(--netease)} .prov-drop .pitem.p-qq .dot{background:var(--qq)} .prov-drop .pitem.p-kugou .dot{background:var(--kugou)}
+.prov-drop .pitem .pn{font-weight:600;white-space:nowrap}
+.prov-drop .pitem .ps{margin-left:auto;font-size:11.5px;color:var(--muted);max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.prov-drop .pitem .ps.ok{color:var(--ok)}
+.prov-drop .pitem .tick{width:14px;height:14px;flex:none;color:var(--primary)}
+.prov-drop .psep{height:1px;background:var(--line);margin:5px 4px}
+.prov-drop .pmanage{display:block;width:100%;padding:7px 10px;border:0;border-radius:10px;background:transparent;color:var(--primary);
+  font:500 12.5px/1.3 var(--font);cursor:pointer;text-align:left}
+.prov-drop .pmanage:hover{background:var(--primary-tint)}
+.win-ctl{display:none;align-items:center;gap:2px;margin-left:6px}
+body.desktop .win-ctl{display:flex}
+.wbtn{width:38px;height:32px;border:0;background:transparent;border-radius:16px;display:grid;place-items:center;color:var(--text-2);cursor:pointer;
+  transition:background-color var(--m-spring-default-effects-duration) var(--m-spring-default-effects),border-radius var(--m-spring-fast-spatial-duration) var(--m-spring-fast-spatial),color .15s}
+.wbtn:hover{background:color-mix(in srgb, var(--text) 8%, transparent)}
+.wbtn:active{border-radius:11px}
+.wbtn.close:hover{background:#e5484d;color:#fff}
+.wbtn svg{width:13px;height:13px}
+/* ---------- 主体：左侧导航栏 + 圆角内容面板 ---------- */
+.body{display:flex;flex:1;min-height:0;position:relative}
+.rail{width:196px;flex-shrink:0;display:flex;flex-direction:column;padding:12px 12px 12px 14px;min-height:0}
+.rail-nav{display:flex;flex-direction:column;gap:6px}
+.nav-item{display:flex;align-items:center;gap:12px;height:46px;padding:0 16px;border:0;border-radius:23px;background:transparent;
+  color:var(--text-2);font:500 14px/1 var(--font);cursor:pointer;text-align:left;
+  transition:background-color var(--m-spring-default-effects-duration) var(--m-spring-default-effects),
+    border-radius var(--m-spring-fast-spatial-duration) var(--m-spring-fast-spatial),color var(--m-spring-default-effects-duration) var(--m-spring-default-effects)}
+.nav-item svg{width:20px;height:20px;flex:none}
+.nav-item:hover{background:color-mix(in srgb, var(--card) 62%, transparent)}
+.nav-item:active{border-radius:16px}
+.nav-item.on{background:var(--primary-soft);color:var(--on-primary-soft);font-weight:600}
+.nav-item.on svg{color:var(--primary)}
+.rail-foot{margin-top:auto;display:flex;align-items:center;gap:4px;padding:12px 6px 2px;border-top:1px solid var(--line)}
+.rail-ico{width:38px;height:38px;border-radius:19px;border:0;background:transparent;color:var(--text-2);display:grid;place-items:center;cursor:pointer;
+  transition:background-color var(--m-spring-default-effects-duration) var(--m-spring-default-effects),border-radius var(--m-spring-fast-spatial-duration) var(--m-spring-fast-spatial)}
+.rail-ico:hover{background:color-mix(in srgb, var(--card) 62%, transparent)}
+.rail-ico:active{border-radius:13px}
+.rail-ico.on{background:var(--primary-soft);color:var(--on-primary-soft)}
+.rail-ico svg{width:19px;height:19px}
+.main{flex:1;min-width:0;margin:0;background:var(--panel);backdrop-filter:blur(26px) saturate(1.25);-webkit-backdrop-filter:blur(26px) saturate(1.25);
+  border-top-left-radius:28px;border-top:1px solid var(--panel-line);border-left:1px solid var(--panel-line);
+  overflow-y:auto;padding:20px 30px 28px 30px;position:relative}
+/* 全站隐藏滚动条（滚轮 / 触控板照常滚）：不再出现一根根「进度条」 */
+*{scrollbar-width:none;-ms-overflow-style:none}
+*::-webkit-scrollbar{display:none;width:0;height:0}
+/* 歌曲池：页面本身不滚，整页只留「歌曲列表」一个滚动区（避免页面 + 列表两条滚动条） */
+.main.pool-lock{overflow:hidden;display:flex;flex-direction:column}
+.main.pool-lock #tab-pool{flex:1;min-height:0;display:flex;flex-direction:column}
+.main.pool-lock #tab-pool .page-col{flex:1;min-height:0;display:flex;flex-direction:column}
+.main.pool-lock #tab-pool .page-col > *{flex:none}
+.main.pool-lock #tab-pool .pool-list-card{flex:1;min-height:0;display:flex;flex-direction:column;margin-bottom:12px}
+.main.pool-lock #pool-songs-wrap{flex:1;min-height:0;display:flex;flex-direction:column}
+.main.pool-lock .songs{flex:1;min-height:100px;max-height:none;overflow-y:auto}
+.main.pool-lock #tab-pool .page-head{padding-bottom:8px}
+.main.pool-lock #tab-pool .pool-list-card{padding:14px 18px}
+/* 任务输出（左侧导航里的独立页面）：页面本身不滚，只让日志区滚动 */
+.main.jobs-lock{overflow:hidden;display:flex;flex-direction:column}
+.main.jobs-lock #tab-jobs{flex:1;min-height:0;display:flex;flex-direction:column}
+.main.jobs-lock #tab-jobs .page-col{flex:1;min-height:0;display:flex;flex-direction:column}
+.main.jobs-lock #tab-jobs .page-col > *{flex:none}
+.main.jobs-lock #tab-jobs #job-card{flex:1;min-height:0;display:flex;flex-direction:column;margin-bottom:12px}
+.main.jobs-lock #tab-jobs #joblog{flex:1;min-height:120px;max-height:none;overflow-y:auto}
+.job-head{display:flex;align-items:center;gap:11px;flex:none}
+.job-head .gt{font-size:14px;font-weight:600}
+.job-head .gs{font-size:12px;color:var(--muted);margin-top:2px}
+.jdot{width:9px;height:9px;border-radius:50%;background:var(--faint);flex:none}
+.jdot.run{background:var(--primary);animation:jpulse 1.2s ease-in-out infinite}
+.jdot.ok{background:var(--ok)}
+.jdot.bad{background:var(--danger)}
+@keyframes jpulse{0%,100%{opacity:1}50%{opacity:.35}}
+.nav-item .nav-dot{margin-left:auto;width:8px;height:8px;border-radius:50%;background:var(--faint);flex:none;display:none}
+.nav-item .nav-dot.on{display:block}
+.nav-item .nav-dot.run{background:var(--primary);animation:jpulse 1.2s ease-in-out infinite}
+.nav-item .nav-dot.ok{background:var(--ok)}
+.nav-item .nav-dot.bad{background:var(--danger)}
+/* 右下角任务状态提示：自动淡入淡出（不用手动关），点一下跳到任务输出页 */
+.jobpill{position:fixed;right:22px;bottom:26px;z-index:72;display:inline-flex;align-items:center;gap:8px;height:38px;padding:0 16px;
+  border-radius:19px;border:1px solid var(--line);background:var(--card-solid);color:var(--text);font:500 12.5px/1 var(--font);
+  box-shadow:var(--shadow-sm);cursor:pointer;opacity:0;transform:translateY(12px) scale(.96);pointer-events:none;
+  transition:opacity .28s ease,transform var(--m-spring-default-spatial-duration,412ms) var(--m-spring-default-spatial,ease),box-shadow .18s}
+.jobpill.on{opacity:1;transform:none;pointer-events:auto}
+.jobpill:hover{box-shadow:var(--shadow)}
+.jobpill .jp-label{font-weight:600}
+.jobpill.run .jp-label{color:var(--primary)}
+.jobpill.ok .jp-label{color:var(--ok)}
+.jobpill.bad .jp-label{color:var(--danger)}
+.jobpill .jp-text{color:var(--muted);max-width:52vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* ---------- 页头 ---------- */
+.page-head{padding:0 2px 12px}
+.page-head h1{margin:0;font:500 28px/36px var(--font);letter-spacing:.1px;color:var(--text)}
+.page-head p{margin:4px 0 0;font-size:13px;color:var(--muted);line-height:1.6;max-width:840px}
+.page-head b{color:var(--text);font-weight:600}
+.ph-row{display:flex;justify-content:space-between;align-items:flex-start;gap:16px}
+.path-chip{font-size:11px;color:var(--muted);background:var(--card-2);border:1px solid var(--line);border-radius:12px;padding:5px 10px;
+  max-width:46%;text-align:right;word-break:break-all;line-height:1.5;flex:none;font-family:var(--font-mono)}
+/* ---------- 通用卡片 / 文本 ---------- */
+.card{background:var(--card);border:1px solid var(--panel-line);border-radius:var(--r-xl);padding:18px 22px;margin-bottom:14px;
+  box-shadow:var(--shadow-sm);backdrop-filter:blur(16px) saturate(1.1);-webkit-backdrop-filter:blur(16px) saturate(1.1)}
+.card h2{font:600 15px/1.4 var(--font);margin:0 0 4px}
+.card .sub{font-size:12.5px;color:var(--muted);margin:0 0 12px;line-height:1.6}
+.card h3{font:600 12.5px/1.4 var(--font);margin:14px 0 6px;color:var(--muted)}
+.muted{color:var(--muted)} .small{font-size:12px} .faint{color:var(--faint)}
 .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-.btn{border:1px solid var(--line);background:#fff;color:var(--text);padding:7px 14px;border-radius:9px;
-  cursor:pointer;font-size:13px;font-family:inherit}
-.btn:hover{background:#f7f8fa}
-.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
-.btn.primary:hover{filter:brightness(.95)}
-.btn.danger{color:var(--danger);border-color:#f3c4c4}
-.btn.danger:hover{background:#fef2f2}
-.btn:disabled{opacity:.45;cursor:not-allowed}
-.providers{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:14px}
-.prov{border:1px solid var(--line);border-radius:12px;padding:14px 16px;background:#fff;position:relative}
-.prov.cur{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-2)}
-.prov .name{font-weight:650;font-size:15px;display:flex;align-items:center;gap:8px}
-.prov .dot{width:9px;height:9px;border-radius:50%}
-.prov .meta{margin:8px 0 10px;font-size:13px}
-.prov .tag{font-size:11px;padding:1px 7px;border-radius:6px;background:#f1f3f7;color:var(--muted);margin-left:6px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px}
-.stat{background:#f8f9fb;border:1px solid var(--line);border-radius:11px;padding:11px 13px}
-.stat .k{font-size:12px;color:var(--muted)}
-.stat .v{font-size:19px;font-weight:650;margin-top:2px}
-.stat .v small{font-size:12px;font-weight:400;color:var(--muted)}
-.plist{max-height:360px;overflow:auto;border:1px solid var(--line);border-radius:10px;padding:4px 6px;background:#fff}
-.plist label{display:flex;align-items:center;gap:8px;padding:7px 8px;border-radius:7px;cursor:pointer}
-.plist label:hover{background:#f5f7fb}
-.plist .cnt{margin-left:auto;color:var(--muted);font-size:12px}
-.plist .kind{font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:5px;padding:0 5px}
-input[type=text],input[type=number],select{border:1px solid var(--line);border-radius:8px;padding:7px 10px;
-  font-size:13px;font-family:inherit;background:#fff;color:var(--text)}
-input[type=number]{width:96px}
-textarea{width:100%;border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:12px;
-  font-family:ui-monospace,Consolas,monospace;background:#fff}
-pre#joblog{background:#0f172a;color:#dbe4f0;border-radius:10px;padding:12px 14px;font-size:12px;
-  font-family:ui-monospace,Consolas,"Courier New",monospace;max-height:300px;overflow:auto;white-space:pre-wrap;
-  margin:0;line-height:1.5}
-pre#logview{background:#0f172a;color:#dbe4f0;border-radius:10px;padding:12px 14px;font-size:12px;
-  font-family:ui-monospace,Consolas,"Courier New",monospace;max-height:320px;overflow:auto;white-space:pre-wrap;margin:0}
-.modal{position:fixed;inset:0;background:rgba(15,23,42,.45);display:none;align-items:center;justify-content:center;z-index:50}
-.modal.on{display:flex}
-.modal .box{background:#fff;border-radius:16px;padding:22px 24px;width:min(420px,92vw);text-align:center;
-  box-shadow:0 20px 50px rgba(15,23,42,.25)}
-.modal img{width:220px;height:220px;image-rendering:pixelated;border:1px solid var(--line);border-radius:10px;
-  background:#fff}
-.modal .qurl{word-break:break-all;font-size:12px;color:var(--muted);margin-top:8px}
-.modal .st{margin:10px 0 4px;font-size:14px;font-weight:600}
-.banner{background:#fff7ed;border:1px solid #fed7aa;color:#9a3412;border-radius:12px;padding:12px 16px;
-  margin-top:14px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
-.toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);background:#111827;color:#fff;
-  padding:9px 18px;border-radius:999px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:99}
-.toast.on{opacity:.92}
-.hide{display:none !important}
-hr.sep{border:0;border-top:1px solid var(--line);margin:16px 0}
+.spacer{flex:1}
 .ok{color:var(--ok)} .bad{color:var(--danger)} .warn{color:var(--warn)}
+hr.sep{border:0;border-top:1px solid var(--line);margin:14px 0}
+.hide{display:none !important}
+/* ---------- 按钮 ---------- */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:38px;padding:0 18px;border-radius:19px;
+  border:1px solid var(--line2);background:var(--card);color:var(--text);font:500 13px/1 var(--font);cursor:pointer;white-space:nowrap;
+  transition:background-color var(--m-spring-default-effects-duration) var(--m-spring-default-effects),
+    border-radius var(--m-spring-fast-spatial-duration) var(--m-spring-fast-spatial),
+    box-shadow var(--m-spring-default-effects-duration) var(--m-spring-default-effects),filter .15s}
+.btn:hover{background:color-mix(in srgb, var(--card) 72%, var(--primary-soft));box-shadow:0 4px 12px rgba(62,70,140,.10)}
+.btn:active{border-radius:13px;transform:scale(.99)}
+.btn svg{width:16px;height:16px;flex:none}
+.btn.primary{background:var(--primary);border-color:transparent;color:var(--on-primary);box-shadow:0 6px 16px rgba(63,79,230,.26);font-weight:600}
+.btn.primary:hover{filter:brightness(1.06);background:var(--primary)}
+.btn.tonal{background:var(--primary-soft);border-color:transparent;color:var(--on-primary-soft)}
+.btn.tonal:hover{filter:brightness(1.03);background:var(--primary-soft)}
+.btn.danger{color:var(--danger);border-color:color-mix(in srgb, var(--danger) 30%, transparent);background:var(--danger-soft)}
+.btn.danger:hover{filter:brightness(1.02);background:var(--danger-soft)}
+.btn.danger.solid{background:var(--danger);color:#fff;border-color:transparent;box-shadow:0 6px 16px rgba(192,53,59,.24)}
+.btn.sm{height:32px;padding:0 13px;font-size:12.5px;border-radius:16px}
+.btn.xs{height:28px;padding:0 11px;font-size:11.5px;border-radius:14px}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.link-btn{border:0;background:transparent;padding:0;color:var(--primary);font:500 12.5px/1.5 var(--font);cursor:pointer;text-align:left;
+  text-decoration:underline;text-underline-offset:3px;text-decoration-thickness:1px}
+.link-btn:hover{filter:brightness(1.1)}
+/* ---------- 圆形图标气泡（Sunshine 的 lead 图标） ---------- */
+.ico-bubble{width:40px;height:40px;border-radius:50%;display:grid;place-items:center;flex:none;background:var(--primary-soft);color:var(--on-primary-soft)}
+.ico-bubble svg{width:19px;height:19px}
+.ico-bubble.sm{width:30px;height:30px}
+.ico-bubble.sm svg{width:15px;height:15px}
+.ico-bubble.lg{width:52px;height:52px}
+.ico-bubble.lg svg{width:25px;height:25px}
+.ico-bubble.blueb{background:var(--blue);color:var(--on-blue)}
+.ico-bubble.pinkb{background:var(--pink);color:var(--on-pink)}
+.ico-bubble.mintb{background:var(--ok-soft);color:var(--ok)}
+.ico-bubble.dangerb{background:var(--danger-soft);color:var(--danger)}
+/* ---------- 概览 Dashboard ---------- */
+.dash{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:12px;margin-bottom:10px}
+.dcard{position:relative;grid-column:span 2;min-height:124px;display:flex;flex-direction:column;padding:14px 16px;
+  background:var(--card);border:1px solid var(--panel-line);border-radius:var(--r-xl);box-shadow:var(--shadow-sm);overflow:hidden;
+  backdrop-filter:blur(16px) saturate(1.1);-webkit-backdrop-filter:blur(16px) saturate(1.1)}
+.dcard.hero{grid-column:span 4;min-height:154px;background:linear-gradient(150deg,var(--blue-2),var(--purple));border-color:transparent;color:var(--on-blue)}
+.dcard.pink{background:linear-gradient(150deg,var(--pink-2),var(--pink));border-color:transparent;color:var(--on-pink)}
+.dcard.blue{background:linear-gradient(150deg,var(--blue-2),var(--blue));border-color:transparent;color:var(--on-blue)}
+.dcard.pink .ico-bubble,.dcard.blue .ico-bubble,.dcard.hero .ico-bubble{background:color-mix(in srgb, currentColor 12%, transparent);color:inherit}
+.dlabel{display:flex;align-items:center;gap:8px;font:500 12px/1.3 var(--font);color:var(--muted)}
+.dcard.pink .dlabel,.dcard.blue .dlabel,.dcard.hero .dlabel{color:inherit;opacity:.82}
+.dval{font:700 22px/1.25 var(--font-num);margin-top:12px;letter-spacing:-.2px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.dval.sm{font-size:18px;margin-top:10px}
+.dsub{font-size:12px;color:var(--muted);margin-top:4px;line-height:1.5;overflow-wrap:anywhere}
+.dcard.pink .dsub,.dcard.blue .dsub,.dcard.hero .dsub{color:inherit;opacity:.82}
+.dcard .link-btn{margin-top:auto;padding-top:8px;color:inherit;opacity:.9}
+.hero-top{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+.hero-badge{display:inline-flex;align-items:center;gap:7px;font:500 12.5px/1.3 var(--font);opacity:.92}
+.hero-badge .ico-bubble{background:color-mix(in srgb, currentColor 12%, transparent);color:inherit}
+.dot-status{width:8px;height:8px;border-radius:50%;background:#1fa971;box-shadow:0 0 0 3px rgba(31,169,113,.20);flex:none}
+.dot-status.warn{background:#d99a1c;box-shadow:0 0 0 3px rgba(217,154,28,.20)}
+.round-btn{width:44px;height:44px;border-radius:50%;border:0;flex:none;display:grid;place-items:center;cursor:pointer;
+  background:var(--primary);color:var(--on-primary);box-shadow:0 8px 18px rgba(63,79,230,.30);
+  transition:transform var(--m-spring-fast-spatial-duration) var(--m-spring-fast-spatial),
+    border-radius var(--m-spring-fast-spatial-duration) var(--m-spring-fast-spatial),filter .15s}
+.round-btn:hover{filter:brightness(1.07);transform:translateY(-1px)}
+.round-btn:active{border-radius:16px;transform:none}
+.round-btn svg{width:20px;height:20px}
+.hero-label{margin-top:10px;font-size:12.5px;opacity:.75}
+.hero-num{font:700 36px/1.08 var(--font-num);letter-spacing:-.8px;margin-top:2px;font-variant-numeric:tabular-nums}
+.hero-num small{font-size:15px;font-weight:500;opacity:.72;letter-spacing:0}
+.hero-sub{margin-top:5px;font-size:12.5px;opacity:.86}
+.hero-chips{margin-top:auto;padding-top:10px;display:flex;gap:6px;flex-wrap:wrap}
+.mini-chip{font-size:11px;font-weight:500;padding:3px 9px;border-radius:999px;background:color-mix(in srgb, currentColor 9%, transparent)}
+.srcbar{display:flex;height:10px;border-radius:999px;overflow:hidden;background:color-mix(in srgb, currentColor 13%, transparent);margin-top:12px}
+.srcbar i{display:block;height:100%;min-width:0}
+.srclegend{display:flex;flex-direction:column;gap:3px;margin-top:10px;font-size:11.5px}
+.srclegend span{display:flex;align-items:center;gap:5px;white-space:nowrap}
+.srclegend b{margin-left:auto;font-weight:600;font-variant-numeric:tabular-nums}
+.srclegend i{width:8px;height:8px;border-radius:50%;display:inline-block;flex:none}
+/* 快捷操作条（可自定义，最多 6 个） */
+.quickbar-wrap{flex:none;position:relative;z-index:35;padding:0 14px 8px 14px}
+.quickbar-wrap .quickbar{margin-bottom:0}
+.quickbar{position:relative;display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px;margin-bottom:10px;background:var(--card);border:1px solid var(--panel-line);
+  border-radius:var(--r-xl);box-shadow:var(--shadow-sm)}
+.qbar-items{display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0;flex:1}
+.qbtn{display:inline-flex;align-items:center;gap:7px;height:40px;max-width:210px;padding:0 16px;border:0;border-radius:21px;
+  background:var(--primary-soft);color:var(--on-primary-soft);font:500 13px/1 var(--font);cursor:pointer;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;flex:none;
+  transition:background-color var(--m-spring-default-effects-duration) var(--m-spring-default-effects),
+    border-radius var(--m-spring-fast-spatial-duration) var(--m-spring-fast-spatial),box-shadow .18s,filter .15s}
+.qbtn svg{width:17px;height:17px;flex:none}
+.qbtn > span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.qbtn:hover{filter:brightness(1.03);box-shadow:0 4px 12px rgba(62,70,140,.12)}
+.qbtn:active{border-radius:14px}
+.qbtn.primary{background:var(--primary);color:var(--on-primary);box-shadow:0 6px 16px rgba(63,79,230,.26);font-weight:600}
+.qbtn.primary:hover{filter:brightness(1.06)}
+.qbar-label{display:inline-flex;align-items:center;gap:6px;height:40px;padding:0 10px 0 8px;font:600 13px/1 var(--font);color:var(--text-2);white-space:nowrap;user-select:none}
+.qbar-label svg{width:16px;height:16px;flex:none;color:var(--primary)}
+/* 自定义编辑态：每个胶囊右上角减号 + 末尾「添加」胶囊 + 下拉选动作 */
+.qbar-edit{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 12px;margin-left:auto;border:1px solid var(--line2);border-radius:16px;
+  background:transparent;color:var(--text-2);font:500 12px/1 var(--font);cursor:pointer;flex:none;white-space:nowrap;
+  transition:background-color var(--m-spring-default-effects-duration) var(--m-spring-default-effects),border-radius var(--m-spring-fast-spatial-duration) var(--m-spring-fast-spatial),color .15s}
+.qbar-edit:hover{background:var(--card-2);color:var(--text)}
+.qbar-edit:active{border-radius:11px}
+.qbar-edit svg{width:13px;height:13px;flex:none}
+.qbar-edit.on{background:var(--primary);border-color:transparent;color:var(--on-primary)}
+.qbar-item{position:relative;display:inline-flex;flex:none;max-width:210px}
+.quickbar.editing .qbtn{padding-right:28px}
+.qbar-x{position:absolute;top:-6px;right:-6px;width:20px;height:20px;border-radius:50%;border:2px solid var(--card-solid);background:#e5484d;color:#fff;
+  display:grid;place-items:center;cursor:pointer;padding:0;box-shadow:0 2px 6px rgba(0,0,0,.22);z-index:2}
+.qbar-x svg{width:10px;height:10px}
+.qbar-x:hover{filter:brightness(1.08)}
+.qbar-add{display:inline-flex;align-items:center;gap:6px;height:40px;padding:0 16px;border:1.5px dashed var(--line2);border-radius:21px;
+  background:transparent;color:var(--text-2);font:500 13px/1 var(--font);cursor:pointer;white-space:nowrap;flex:none}
+.qbar-add:hover{border-color:var(--primary);color:var(--primary);background:var(--primary-tint)}
+.qbar-add svg{width:15px;height:15px;flex:none}
+.qbar-add[disabled]{opacity:.45;cursor:not-allowed}
+.qbar-add[disabled]:hover{border-color:var(--line2);color:var(--text-2);background:transparent}
+.qbar-drop{position:absolute;right:8px;top:56px;min-width:230px;max-height:300px;overflow:auto;padding:6px;border-radius:16px;background:var(--card-solid);
+  border:1px solid var(--line);box-shadow:var(--shadow);z-index:80;display:none}
+.qbar-drop.on{display:block;animation:m-pop-in .18s var(--m-spring-default-spatial) both}
+.qbar-drop button{display:flex;align-items:center;gap:9px;width:100%;padding:8px 10px;border:0;border-radius:11px;background:transparent;color:var(--text);
+  font:500 13px/1.3 var(--font);cursor:pointer;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.qbar-drop button:hover{background:var(--primary-tint)}
+.qbar-drop button svg{width:16px;height:16px;flex:none;color:var(--primary)}
+.qbar-drop .qbar-drop-tip{padding:7px 10px;font-size:11.5px;color:var(--muted)}
+/* 概览第二行 */
+.dash2{display:grid;grid-template-columns:1.35fr 1fr;gap:12px;margin-bottom:10px}
+.dash2 .card{margin-bottom:0;padding:15px 20px}
+.mrow{display:flex;align-items:flex-start;gap:12px;padding:9px 0;border-top:1px solid var(--line)}
+.mrow:first-of-type{border-top:0;padding-top:2px}
+.mrow .gt{font-size:13.5px;font-weight:600;line-height:1.4}
+.mrow .gs{font-size:12px;color:var(--muted);margin-top:2px;line-height:1.55;overflow-wrap:anywhere}
+.mono{font-family:var(--font-mono);font-size:11.5px}
+.tipcard{display:flex;gap:14px;align-items:flex-start;background:linear-gradient(150deg,var(--blue-2),var(--blue));border-color:transparent;color:var(--on-blue)}
+.tipcard .ico-bubble{background:color-mix(in srgb, currentColor 12%, transparent);color:inherit}
+.tip-t{font-size:15px;font-weight:600}
+.tip-s{font-size:12.5px;opacity:.85;margin-top:4px;line-height:1.65}
+.tipcard .link-btn{color:inherit;opacity:.9;margin-top:6px}
+/* 底部快捷入口 tiles */
+.tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+.about-tiles{grid-template-columns:repeat(3,minmax(0,1fr))}
+.about-tiles .tile{padding:18px 14px 16px}
+.tile{display:flex;flex-direction:column;align-items:center;text-align:center;gap:5px;padding:15px 14px 13px;border:1px solid var(--panel-line);
+  border-radius:var(--r-xl);background:var(--card);color:var(--text);cursor:pointer;box-shadow:var(--shadow-sm);font-family:inherit;
+  transition:transform var(--m-spring-fast-spatial-duration) var(--m-spring-fast-spatial),
+    background-color var(--m-spring-default-effects-duration) var(--m-spring-default-effects),
+    box-shadow var(--m-spring-default-effects-duration) var(--m-spring-default-effects)}
+.tile:hover{transform:translateY(-2px);background:color-mix(in srgb, var(--card) 78%, var(--primary-soft));box-shadow:var(--shadow)}
+.tile:active{transform:scale(.985)}
+.tile .ico-bubble{width:46px;height:46px;margin-bottom:3px}
+.tile .ico-bubble svg{width:22px;height:22px}
+.tile b{font-size:14.5px;font-weight:600;line-height:1.4}
+.tile small{font-size:12px;color:var(--muted);line-height:1.5}
+.tile.hact{align-items:flex-start;text-align:left;cursor:default;padding:16px 16px 14px;height:100%}
+.tile.hact:hover{transform:none;box-shadow:var(--shadow-sm);background:var(--card)}
+.tile.hact .ico-bubble{margin-bottom:8px}
+.tile.hact b{font-size:14px}
+.tile.hact small{flex:1 1 auto;margin-bottom:14px}
+.tile.hact .btn{margin-top:0;align-self:flex-start}
+.tile.pink{background:linear-gradient(150deg,var(--pink-2),var(--pink));border-color:transparent;color:var(--on-pink)}
+.tile.blue{background:linear-gradient(150deg,var(--blue-2),var(--blue));border-color:transparent;color:var(--on-blue)}
+.tile.pink .ico-bubble,.tile.blue .ico-bubble{background:color-mix(in srgb, currentColor 12%, transparent);color:inherit}
+.tile.pink small,.tile.blue small{color:inherit;opacity:.82}
+.tile.pink:hover,.tile.blue:hover{background:linear-gradient(150deg,var(--pink-2),var(--pink))}
+/* ---------- 统计卡（歌曲池 / 歌词） ---------- */
+.stats{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px;margin-bottom:14px}
+.stat{background:var(--card);border:1px solid var(--panel-line);border-radius:var(--r-lg);padding:12px 14px;box-shadow:var(--shadow-sm);
+  min-height:78px;display:flex;flex-direction:column;justify-content:space-between}
+.stat .k{font-size:11.5px;color:var(--muted);font-weight:500;line-height:1.4}
+.stat .v{font:700 20px/1.2 var(--font-num);margin-top:6px;font-variant-numeric:tabular-nums;letter-spacing:-.2px}
+.stat .v small{font-size:11px;font-weight:500;color:var(--muted);letter-spacing:0}
+#lyr-stats{grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}
+/* ---------- 设置 Hub（二级导航 + 内容） ---------- */
+.settings-wrap{display:flex;gap:22px;align-items:flex-start}
+.subnav{width:268px;flex-shrink:0;display:flex;flex-direction:column;gap:10px;position:sticky;top:0}
+.sub-item{display:flex;align-items:center;gap:12px;text-align:left;padding:12px 14px;border-radius:24px;border:1px solid var(--panel-line);
+  background:var(--card);cursor:pointer;font-family:inherit;color:var(--text);box-shadow:var(--shadow-sm);
+  transition:background-color var(--m-spring-default-effects-duration) var(--m-spring-default-effects),
+    transform var(--m-spring-fast-spatial-duration) var(--m-spring-fast-spatial),box-shadow .18s}
+.sub-item:hover{background:color-mix(in srgb, var(--card) 78%, var(--primary-soft));box-shadow:var(--shadow)}
+.sub-item:active{transform:scale(.988)}
+.sub-item .ico-bubble{width:44px;height:44px}
+.sub-item .ico-bubble svg{width:21px;height:21px}
+.sub-item .sub-txt{display:flex;flex-direction:column;min-width:0}
+.sub-item b{font-size:14px;font-weight:600;line-height:1.35}
+.sub-item small{font-size:11.5px;color:var(--muted);margin-top:1px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sub-item.on{background:var(--primary-soft);border-color:transparent;color:var(--on-primary-soft)}
+.sub-item.on .ico-bubble{background:var(--primary);color:var(--on-primary)}
+.sub-item.on small{color:color-mix(in srgb, var(--on-primary-soft) 72%, transparent)}
+.subcontent{flex:1;min-width:0}
+/* 设置分组卡（MGroup / MItem 风格） */
+.group{background:var(--card);border:1px solid var(--panel-line);border-radius:var(--r-xl);box-shadow:var(--shadow-sm);overflow:hidden;margin-bottom:14px}
+.grow{display:flex;align-items:center;gap:14px;padding:14px 18px}
+.grow + .grow{border-top:1px solid var(--line)}
+.grow .gmain{flex:1;min-width:0}
+.grow .gt{font-size:14px;font-weight:600;line-height:1.4;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.grow .gs{font-size:12.5px;color:var(--muted);margin-top:2px;line-height:1.55;overflow-wrap:anywhere}
+.grow .gtrail{margin-left:auto;display:flex;align-items:center;gap:8px;flex:none;flex-wrap:wrap;justify-content:flex-end}
+.grow.cur{background:color-mix(in srgb, var(--primary-soft) 42%, transparent)}
+.grow .tag{font-size:10.5px;font-weight:600;padding:1px 8px;border-radius:999px;background:var(--primary);color:var(--on-primary);letter-spacing:.1px}
+.grow .tag.soft{background:var(--primary-soft);color:var(--on-primary-soft)}
+.grow .tag.ok{background:var(--ok-soft);color:var(--ok)}
+.sec-title{font:600 12.5px/1.4 var(--font);color:var(--muted);margin:16px 4px 8px;letter-spacing:.2px}
+.group-head{display:flex;justify-content:space-between;align-items:flex-start;gap:14px;padding:16px 20px 4px;flex-wrap:wrap}
+.group-head .gt{font-size:15px;font-weight:600}
+.group-head .gs{font-size:12.5px;color:var(--muted);margin-top:3px;line-height:1.6;max-width:640px}
+.group-pad{padding:14px 20px 18px}
+/* ---------- 歌单 / 歌曲列表 ---------- */
+.plist{margin-top:10px;border-radius:20px;background:var(--card-2);border:1px solid var(--line);padding:6px;max-height:420px;overflow:auto}
+.pl-search{width:100%;margin-top:8px}
+.plist .plrow{display:flex;align-items:center;gap:2px;border-radius:16px;transition:background .15s}
+.plist .plrow:hover{background:color-mix(in srgb, var(--card) 72%, transparent)}
+.plist .plmain{display:flex;align-items:center;gap:10px;padding:9px 10px;border-radius:14px;cursor:pointer;font-size:13.5px;flex:1;min-width:0}
+.plist .plmain .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
+.plist input[type=checkbox]{accent-color:var(--primary);width:16px;height:16px;flex:none;cursor:pointer}
+.plist .cnt{margin-left:auto;color:var(--muted);font-size:12px;flex:none;font-variant-numeric:tabular-nums}
+.plist .kind{font-size:10.5px;color:var(--on-primary-soft);background:var(--primary-tint);border-radius:999px;padding:1px 8px;flex:none;font-weight:500}
+.plist .kind.warn{background:color-mix(in srgb, var(--warn) 16%, transparent);color:var(--warn)}
+.plist .plrow.stale{background:color-mix(in srgb, var(--warn) 7%, transparent)}
+.plist .plrow.stale .plmain .nm{color:var(--warn)}
+.plist .pl-stale{flex:none;margin-right:8px;font-size:11.5px;color:var(--warn);white-space:nowrap}
+.plist .pl-exp{flex:none;display:inline-flex;align-items:center;gap:4px;height:30px;padding:0 12px;border:0;background:var(--primary-soft);
+  color:var(--on-primary-soft);cursor:pointer;border-radius:15px;font:500 12px/1 var(--font);margin-right:4px;
+  transition:border-radius var(--m-spring-fast-spatial-duration) var(--m-spring-fast-spatial),background-color var(--m-spring-default-effects-duration) var(--m-spring-default-effects),filter .15s}
+.plist .pl-exp:hover{filter:brightness(1.03)}
+.plist .pl-exp:active{border-radius:10px}
+.plist .pl-exp .arr{display:inline-block;font-size:11px;transition:transform var(--m-spring-fast-spatial-duration) var(--m-spring-fast-spatial)}
+.plist .pl-exp.open{background:var(--primary);color:var(--on-primary)}
+.plist .pl-exp.open .arr{transform:rotate(90deg)}
+.plist .plsongs{display:none;margin:0 10px 8px 36px;padding:4px 0 6px;border-top:1px dashed var(--line2)}
+.plist .plsongs.on{display:block}
+.plist .plsong{display:flex;gap:8px;align-items:baseline;padding:4px 6px;font-size:12.5px;border-radius:8px}
+.plist .plsong:hover{background:color-mix(in srgb, var(--card) 72%, transparent)}
+.plist .plsong .no{flex:none;width:22px;text-align:right;color:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
+.plist .plsong .nm{color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:52%}
+.plist .plsong .ar{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.plist .pls-tip{padding:6px 8px;font-size:12px;color:var(--muted)}
+.plist .pls-tip.err{color:var(--danger)}
+.songs{margin-top:10px;border-radius:20px;background:var(--card-2);border:1px solid var(--line);padding:6px;max-height:480px;overflow:auto}
+.songrow{display:flex;align-items:center;gap:12px;padding:8px 10px;border-radius:16px;transition:background .15s}
+.songrow:hover{background:color-mix(in srgb, var(--card) 72%, transparent)}
+.songrow .scover{width:38px;height:38px;border-radius:12px;flex:none;display:grid;place-items:center;background:var(--primary-soft);color:var(--on-primary-soft)}
+.selbar{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;margin-top:6px;padding:0 4px;min-height:22px}
+.selbar .selall{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--text-2);cursor:pointer;user-select:none}
+.selbar input[type=checkbox],.songrow input[type=checkbox]{width:16px;height:16px;accent-color:var(--primary);cursor:pointer;margin:0;flex:none}
+.selbar #pool-selcount{flex:1 1 100px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.selbar-btns{display:flex;align-items:center;gap:8px;margin-left:auto;flex:none}
+label.songrow{cursor:pointer;user-select:none}
+.songrow .scb-cb{flex:none}
+.songrow.sel{background:var(--primary-tint)}
+.songrow.sel .stitle{font-weight:600}
+.songrow .scover svg{width:18px;height:18px}
+.songrow .smain{flex:1;min-width:0}
+.songrow .stitle{font-size:13.5px;font-weight:500;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.songrow .smeta{font-size:11.5px;color:var(--muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.songrow .src{display:inline-block;font-size:10.5px;padding:0 7px;border-radius:999px;margin-left:5px;vertical-align:1px;font-weight:500;background:var(--primary-tint)}
+.songrow .src-netease{color:var(--netease)} .songrow .src-qq{color:var(--qq)} .songrow .src-kugou{color:var(--kugou)} .songrow .src-local{color:var(--local)}
+/* ---------- 提示块 / 折叠 ---------- */
+.pnote{margin-top:12px;padding:12px 16px;border-radius:18px;background:var(--primary-tint);border:1px solid color-mix(in srgb, var(--primary) 16%, transparent);
+  font-size:12.5px;color:var(--text);line-height:1.7}
+.pnote b{font-weight:600}
+.pnote ul{margin:4px 0 4px 18px;padding:0}
+.pnote li{margin:1px 0}
+.pnote code{font-size:11.5px;font-family:var(--font-mono);background:var(--card-2);border:1px solid var(--line);border-radius:6px;padding:0 5px}
+details.fold{margin-top:8px;border-top:1px solid var(--line);padding-top:6px}
+details.fold + details.fold{margin-top:6px}
+details.fold > summary{cursor:pointer;font:500 13px/1.4 var(--font);color:var(--text-2);list-style:none;display:flex;align-items:center;gap:8px;
+  padding:2px 2px;border-radius:10px;user-select:none}
+details.fold > summary::-webkit-details-marker{display:none}
+details.fold > summary::before{content:"";width:6px;height:6px;border-right:2px solid currentColor;border-bottom:2px solid currentColor;
+  transform:rotate(-45deg);transition:transform var(--m-spring-fast-spatial-duration) var(--m-spring-fast-spatial);margin-right:2px;flex:none}
+details.fold[open] > summary::before{transform:rotate(45deg)}
+details.fold > summary:hover{color:var(--text)}
+details.fold .grow{padding:12px 2px}
+details.fold .grow + .grow{border-top:1px solid var(--line)}
+/* ---------- 表单 / 分段 ---------- */
+input[type=text],input[type=number],select{height:38px;border:1px solid var(--line2);border-radius:19px;padding:0 14px;font-size:13px;
+  background:var(--card);color:var(--text);outline:none;font-family:var(--font);transition:border-color .15s,box-shadow .15s,background .15s}
+input[type=text]:focus,input[type=number]:focus,select:focus{border-color:var(--primary);box-shadow:0 0 0 3px var(--primary-tint)}
+input[type=number]{width:96px}
+select{padding-right:30px;cursor:pointer}
+.seg{display:inline-flex;align-items:center;background:color-mix(in srgb, var(--primary-soft) 58%, transparent);border-radius:999px;padding:4px;gap:2px;flex-wrap:nowrap}
+.seg button{border:0;background:transparent;height:32px;padding:0 15px;border-radius:16px;font:500 12.5px/1 var(--font);color:var(--text-2);cursor:pointer;white-space:nowrap;flex:none;
+  transition:background-color var(--m-spring-default-effects-duration) var(--m-spring-default-effects),color var(--m-spring-default-effects-duration) var(--m-spring-default-effects)}
+.seg button:hover{color:var(--text)}
+.seg button.on{background:var(--primary);color:var(--on-primary);box-shadow:0 4px 12px rgba(63,79,230,.25);animation:m-seg-pop 280ms var(--m-spring-fast-spatial)}
+.seg.sm{padding:3px}
+.seg.sm button{height:28px;padding:0 11px;font-size:12px;border-radius:14px}
+.songs.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;align-content:start}
+.songs.grid > .muted{grid-column:1/-1}
+.sync-hint{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--primary);font-weight:500}
+/* 歌曲列表卡片顶部：标题行 + 搜索/来源行（窄窗口换行也整齐） */
+.pool-head{display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap}
+.pool-title{display:flex;align-items:center;gap:6px 10px;flex-wrap:wrap;min-width:0}
+.pool-title h2{margin:0}
+.pool-head-tools{display:flex;align-items:center;gap:8px;flex:none;margin-left:auto}
+.pool-tools{display:flex;align-items:center;gap:8px;margin-top:10px;flex-wrap:wrap}
+.pool-tools #pool-search{flex:1 1 170px;min-width:130px;width:auto}
+.pool-tools .seg{flex:none;max-width:100%;overflow-x:auto;scrollbar-width:none}
+.pool-tools .seg::-webkit-scrollbar{display:none}
+.sync-hint .jdot{width:8px;height:8px}
+.pool-empty{display:flex;flex-direction:column;align-items:center;gap:8px;padding:26px 16px;text-align:center}
+.pool-empty .pe-t{font:600 14px/1.4 var(--font);color:var(--text)}
+.pool-empty .pe-s{font-size:12.5px;color:var(--muted);line-height:1.7;max-width:540px}
+.pool-empty .row{justify-content:center;margin-top:4px}
+.songs.grid > .pool-empty{grid-column:1/-1}
+.songs.grid .songrow{padding:7px 9px;gap:8px;border:1px solid var(--line);border-radius:12px;background:var(--card)}
+.songs.grid .scover{width:30px;height:30px;border-radius:9px}
+.songs.grid .scover svg{width:15px;height:15px}
+.songs.grid .stitle{font-size:12.5px}
+.songs.grid .smeta{font-size:11px;margin-top:1px}
+.songs.grid .songrow input[type=checkbox]{width:14px;height:14px}
+.pool-bar{gap:10px}
+.qlabel{font-size:12.5px;font-weight:600;color:var(--text-2);margin-left:4px}
+.qhint{margin-left:auto;font-size:11.5px;color:var(--muted)}
+.card.tight{padding:14px 20px}
+.card.tight details.fold:first-of-type{margin-top:10px}
+/* ---------- 日志 / 环境 ---------- */
+pre#joblog,pre#logview{background:var(--card-2);border:1px solid var(--line);color:var(--text);border-radius:18px;padding:13px 16px;
+  font-size:12px;font-family:var(--font-mono);max-height:300px;overflow:auto;white-space:pre-wrap;margin:10px 0 0;line-height:1.6}
+pre#logview{max-height:320px}
+/* 任务输出按内容分色：步骤 / 成功 / 提示 / 失败 / 异常 / 跳过 / 时间戳 */
+pre#joblog .jl{color:var(--text)}
+pre#joblog .jl-ts{color:var(--faint);margin-right:2px}
+pre#joblog .jl.step{color:var(--primary);font-weight:600}
+pre#joblog .jl.ok{color:var(--ok)}
+pre#joblog .jl.warn{color:var(--warn)}
+pre#joblog .jl.err{color:var(--danger);font-weight:500}
+pre#joblog .jl.bug{color:var(--danger);font-weight:600;background:var(--danger-soft);border-radius:6px;padding:1px 5px}
+pre#joblog .jl.op{color:var(--ok)}
+pre#joblog .jl.dim{color:var(--muted)}
+.job-legend{margin-left:auto;display:flex;align-items:center;gap:12px;flex-wrap:wrap;flex:none;font-size:11.5px;color:var(--muted)}
+.job-legend span{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.job-legend span::before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor;flex:none}
+.job-legend .lg.step{color:var(--primary)}
+.job-legend .lg.ok{color:var(--ok)}
+.job-legend .lg.warn{color:var(--warn)}
+.job-legend .lg.err{color:var(--danger)}
+#env-info{font-size:12.5px;color:var(--muted);line-height:1.8;overflow-wrap:anywhere}
+/* ---------- 提示横幅 ---------- */
+.banner{display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:var(--amber);color:var(--on-amber);border-radius:22px;
+  padding:12px 18px;margin-bottom:14px;font-size:13px;box-shadow:var(--shadow-sm)}
+.banner b{font-weight:600}
+.banner .btn{margin-left:auto}
+/* ---------- 弹窗 ---------- */
+.modal{position:fixed;inset:0;background:color-mix(in srgb, #0b0c1a 42%, transparent);display:none;align-items:center;justify-content:center;z-index:50;padding:20px}
+.modal.on{display:flex}
+.modal .box{background:var(--card-solid);color:var(--text);border-radius:28px;padding:26px 28px;width:min(440px,92vw);text-align:center;
+  box-shadow:0 30px 80px rgba(20,25,70,.30);animation:m-pop-in var(--m-spring-default-spatial-duration) var(--m-spring-default-spatial) backwards}
+.modal img{width:216px;height:216px;image-rendering:pixelated;border:1px solid var(--line);border-radius:20px;background:#fff}
+.modal .qurl{word-break:break-all;font-size:11.5px;color:var(--muted);margin-top:8px}
+.modal .st{margin:10px 0 4px;font-size:15px;font-weight:600}
+.modal .cbox{width:min(380px,92vw);padding:24px 26px 22px;border-radius:28px}
+.cico{width:48px;height:48px;margin:0 auto 10px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:var(--danger-soft);color:var(--danger)}
+.cico svg{width:23px;height:23px}
+.modal .cname{font-size:14px;font-weight:600;margin:2px 0 6px;word-break:break-all;color:var(--text)}
+.modal .cdesc{font-size:12.5px;color:var(--muted);line-height:1.65}
+.cchk{display:inline-flex;align-items:center;gap:7px;margin-top:14px;font-size:12.5px;color:var(--muted);cursor:pointer;user-select:none}
+.cchk input{accent-color:var(--primary);width:15px;height:15px;cursor:pointer}
+.modal .hbox{width:min(520px,92vw);text-align:left;padding:24px 26px 22px}
+.modal .hbox .st{margin:0 0 4px;font-size:17px}
+.help-list{display:flex;flex-direction:column;gap:10px;margin-top:14px;max-height:62vh;overflow:auto;padding-right:2px}
+.hrow{background:var(--card-2);border:1px solid var(--line);border-radius:16px;padding:10px 14px}
+.hrow b{display:block;font-size:13.5px;font-weight:600}
+.hrow span{display:block;font-size:12.5px;color:var(--muted);margin-top:2px;line-height:1.65}
+.modal .lbox{width:min(600px,92vw)}
+.modal .lbox pre#logview{margin-top:12px;max-height:44vh}
+.modal .lbox .lnote{margin:8px 0 0;font-size:12px;color:var(--muted);line-height:1.65}
+.modal .plbox{width:min(580px,94vw);text-align:left;padding:22px 24px 20px;max-height:88vh;display:flex;flex-direction:column}
+.modal .plbox .st{margin:0;font-size:17px}
+.plbox-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.modal .plbox .plist{margin-top:10px;max-height:44vh;flex:1;min-height:120px}
+.modal .plbox .plnote{margin:8px 0 0;font-size:12px;color:var(--muted);line-height:1.65}
+/* ---------- Toast（snackbar） ---------- */
+.toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,16px) scale(.96);background:var(--inverse-surface);color:var(--inverse-on-surface);
+  padding:11px 20px;border-radius:16px;font-size:13px;opacity:0;pointer-events:none;z-index:99;max-width:80vw;
+  box-shadow:0 16px 40px rgba(0,0,0,.28);
+  transition:opacity .2s,transform var(--m-spring-default-spatial-duration) var(--m-spring-default-spatial)}
+.toast.on{opacity:.96;transform:translate(-50%,0) scale(1)}
+.resize-grip{display:none;position:fixed;right:0;bottom:0;width:18px;height:18px;z-index:60;cursor:nwse-resize}
+body.desktop .resize-grip{display:block}
+body.desktop.maxed .resize-grip{display:none}
+/* ---------- 动效（对齐 Sunshine：页面进入 / 逐个升起 / 卡片弹出） ---------- */
+@keyframes m-page-in{from{opacity:0;transform:scale(.985)}}
+@keyframes m-reveal-rise{from{transform:translateY(14px) scale(.992)}to{transform:none}}
+@keyframes m-reveal-fade{from{opacity:0}to{opacity:1}}
+@keyframes m-reveal-pop{from{transform:scale(.94)}to{transform:none}}
+@keyframes m-seg-pop{0%{transform:scale(.9,.94)}100%{transform:none}}
+@keyframes m-pop-in{from{opacity:0;transform:translateY(12px) scale(.9)}}
+.tab:not(.hide) .page-col{animation:m-page-in 210ms cubic-bezier(.05,.7,.1,1) backwards}
+.page-col > *{animation:m-reveal-rise var(--m-spring-default-spatial-duration,412ms) var(--m-spring-default-spatial,ease) backwards,
+  m-reveal-fade var(--m-spring-default-effects-duration,212ms) var(--m-spring-default-effects,ease) backwards;
+  animation-delay:calc(var(--i,0) * 28ms)}
+.page-col > *:nth-child(1){--i:0}.page-col > *:nth-child(2){--i:1}.page-col > *:nth-child(3){--i:2}.page-col > *:nth-child(4){--i:3}
+.page-col > *:nth-child(5){--i:4}.page-col > *:nth-child(6){--i:5}.page-col > *:nth-child(7){--i:6}.page-col > *:nth-child(8){--i:7}
+.dash > *,.tiles > *,.stats > *,.subnav > *{animation:m-reveal-pop var(--m-spring-default-spatial-duration,412ms) var(--m-spring-default-spatial,ease) backwards,
+  m-reveal-fade var(--m-spring-default-effects-duration,212ms) var(--m-spring-default-effects,ease) backwards;
+  animation-delay:calc(var(--i,0) * 28ms + 60ms)}
+.dash > *:nth-child(1),.tiles > *:nth-child(1),.stats > *:nth-child(1),.subnav > *:nth-child(1){--i:0}
+.dash > *:nth-child(2),.tiles > *:nth-child(2),.stats > *:nth-child(2),.subnav > *:nth-child(2){--i:1}
+.dash > *:nth-child(3),.tiles > *:nth-child(3),.stats > *:nth-child(3),.subnav > *:nth-child(3){--i:2}
+.dash > *:nth-child(4),.tiles > *:nth-child(4),.stats > *:nth-child(4),.subnav > *:nth-child(4){--i:3}
+.dash > *:nth-child(5),.stats > *:nth-child(5){--i:4}
+.dash > *:nth-child(6),.stats > *:nth-child(6){--i:5}
+.subpage:not(.hide) > *{animation:m-reveal-rise var(--m-spring-default-spatial-duration,412ms) var(--m-spring-default-spatial,ease) backwards,
+  m-reveal-fade var(--m-spring-default-effects-duration,212ms) var(--m-spring-default-effects,ease) backwards;
+  animation-delay:calc(var(--i,0) * 28ms)}
+.subpage:not(.hide) > *:nth-child(1){--i:0}.subpage:not(.hide) > *:nth-child(2){--i:1}
+.subpage:not(.hide) > *:nth-child(3){--i:2}.subpage:not(.hide) > *:nth-child(4){--i:3}
+.subpage:not(.hide) > *:nth-child(5){--i:4}.subpage:not(.hide) > *:nth-child(6){--i:5}
+.subpage:not(.hide) > *:nth-child(7){--i:6}.subpage:not(.hide) > *:nth-child(8){--i:7}
+@media (prefers-reduced-motion: reduce){
+  *,*::before,*::after{animation-duration:.01ms !important;animation-iteration-count:1 !important;transition:none !important}
+}
+/* ---------- 窄窗口 ---------- */
+@media (max-width:1120px){
+  .rail{width:170px;padding-left:10px;padding-right:8px}
+  .nav-item{padding:0 13px;gap:10px;font-size:13.5px}
+  .main{padding:20px 22px 32px 22px}
+  .dcard.hero{grid-column:span 6}
+  .dcard:not(.hero){grid-column:span 3}
+  .dcard.hero{min-height:160px}
+  .dash2{grid-template-columns:1fr}
+  .settings-wrap{gap:16px}
+  .subnav{width:232px}
+  .stats{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .path-chip{max-width:40%}
+  .cap-search{flex-basis:230px}
+  .tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .qhint{display:none}
+  .songs.grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media (max-width:980px){
+  .rail{width:64px;padding:12px 8px}
+  .nav-item{justify-content:center;padding:0;gap:0}
+  .nav-item span{display:none}
+  .rail-foot{justify-content:center;flex-direction:column}
+  .settings-wrap{flex-direction:column}
+  .subnav{width:100%;flex-direction:row;position:static;flex-wrap:wrap}
+  .sub-item{flex:1;min-width:150px}
+}
 </style>
 </head>
 <body>
-<header>
-  <h1>网易云电台</h1><span class="badge">v__VERSION__</span>
-  <div class="spacer"></div>
-  <span class="chip dot" id="h-provider">—</span>
-  <span class="chip" id="h-account">未登录</span>
-  <button class="btn" onclick="refresh()">刷新</button>
-</header>
-<nav>
-  <button data-tab="accounts" class="on" onclick="go('accounts')">账号与音源</button>
-  <button data-tab="playlists" onclick="go('playlists')">歌单来源</button>
-  <button data-tab="pool" onclick="go('pool')">歌曲池</button>
-  <button data-tab="lyrics" onclick="go('lyrics')">歌词</button>
-  <button data-tab="tools" onclick="go('tools')">工具</button>
-</nav>
-<main>
-  <div id="banner"></div>
-
-  <!-- 账号与音源 -->
-  <section id="tab-accounts">
-    <div class="card">
-      <h2>音源（三选一，全局生效）</h2>
-      <p class="muted small" style="margin-top:-4px">三家都支持账号扫码登录。VIP / 付费歌会跳过并提示，不会跨平台找源。切换音源不会丢另一家的登录态。</p>
-      <div class="providers" id="prov-list"></div>
+<div class="aurora"></div>
+<div class="app">
+  <header class="caption">
+    <div class="cap-left">
+      <div class="logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none"><path d="M9 18V6.5l9-2v11" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6.8" cy="18" r="2.6" fill="#fff"/><circle cx="15.8" cy="15.5" r="2.6" fill="#fff"/></svg>
+      </div>
+      <span class="app-name">GTA6云电台</span>
+      <span class="ver">v__VERSION__</span>
     </div>
-    <div class="card">
-      <h2>说明</h2>
-      <ul class="muted small" style="margin:0;padding-left:18px">
-        <li>网易云：除了扫码，还能自动复用本机「网易云音乐 PC 客户端」已登录的会话（装了客户端并登录即可，不用扫码）。</li>
-        <li>QQ 音乐 / 酷狗音乐：必须扫码登录一次，登录态保存在 <code>%APPDATA%\NetEaseRadio\accounts.json</code>，换包/重装不丢。</li>
-        <li>扫码后状态会自动刷新；二维码过期点「扫码登录」重新生成。</li>
-      </ul>
+    <div class="cap-drag pywebview-drag-region"></div>
+    <div class="cap-search">
+      <svg class="s-ico" viewBox="0 0 24 24" fill="none"><circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="2"/><path d="m20 20-3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      <input type="text" id="search" placeholder="搜索设置、页面、操作…" autocomplete="off">
+      <span class="kbd">Ctrl K</span>
+      <div class="search-drop" id="search-drop"></div>
     </div>
-  </section>
+    <div class="cap-drag pywebview-drag-region"></div>
+    <div class="cap-right">
+      <div class="cap-prov">
+        <button class="status-chip" id="h-provider" title="切换音源 / 账号" onclick="toggleProvDrop(event)"><span class="dot"></span><span id="h-provider-t">—</span><svg class="caret" viewBox="0 0 12 12" fill="none"><path d="m3 4.5 3 3 3-3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <div class="prov-drop" id="prov-drop"></div>
+      </div>
+      <button class="status-chip off" id="h-account" title="管理账号 / 扫码登录" onclick="go('settings','accounts')">未登录</button>
+      <div class="win-ctl">
+        <button class="wbtn" id="win-min" title="最小化" onclick="winMin()"><svg viewBox="0 0 12 12"><path d="M2 6h8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>
+        <button class="wbtn" id="win-max" title="最大化 / 还原" onclick="winMax()"><svg viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.4"/></svg></button>
+        <button class="wbtn close" title="收进托盘" onclick="winClose()"><svg viewBox="0 0 12 12"><path d="m2.5 2.5 7 7m0-7-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>
+      </div>
+    </div>
+  </header>
+  <div class="quickbar-wrap">
+    <div class="quickbar" id="quickbar">
+      <span class="qbar-label"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2.5 5 13.5h5.5L10 21.5l8-11h-5.5z"/></svg>快捷操作</span>
+      <div class="qbar-items" id="qbar-items"></div>
+      <button class="qbar-edit" id="qbar-edit" onclick="toggleQbarEdit()" title="自定义快捷操作（最多 6 个）">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3Z"/></svg><span id="qbar-edit-t">自定义</span>
+      </button>
+      <div class="qbar-drop" id="qbar-drop"></div>
+    </div>
+  </div>
+  <div class="body">
+    <aside class="rail">
+      <nav class="rail-nav">
+        <button class="nav-item on" data-tab="overview" onclick="go('overview')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10.5 12 4l8 6.5V20a1 1 0 0 1-1 1h-4.5v-6h-5v6H5a1 1 0 0 1-1-1z"/></svg>
+          <span>概览</span>
+        </button>
+        <button class="nav-item" data-tab="pool" onclick="go('pool')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 7l8 4 8-4-8-4Z"/><path d="m4 12 8 4 8-4M4 17l8 4 8-4"/></svg>
+          <span>歌曲池</span>
+        </button>
+        <button class="nav-item" data-tab="jobs" onclick="go('jobs')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6h14M5 10h14M5 14h9M5 18h6"/></svg>
+          <span>任务输出</span>
+          <span class="nav-dot" id="nav-job-dot"></span>
+        </button>
+        <button class="nav-item" data-tab="settings" onclick="go('settings')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2.2"/><circle cx="8" cy="17" r="2.2"/></svg>
+          <span>设置</span>
+        </button>
+        <button class="nav-item" data-tab="about" onclick="go('about')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5"/><circle cx="12" cy="7.8" r="1" fill="currentColor" stroke="none"/></svg>
+          <span>关于</span>
+        </button>
+      </nav>
+      <div class="rail-foot">
+        <button class="rail-ico" id="about-btn" title="关于" onclick="go('about')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5"/><circle cx="12" cy="7.8" r="1" fill="currentColor" stroke="none"/></svg>
+        </button>
+        <button class="rail-ico" id="theme-btn" title="切换到深色" onclick="toggleTheme()">
+          <svg id="ico-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7z"/></svg>
+          <svg id="ico-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="display:none"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg>
+        </button>
+        <button class="rail-ico" title="退出面板" onclick="quitApp()">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v8M7.5 6.2a7 7 0 1 0 9 0"/></svg>
+        </button>
+      </div>
+    </aside>
+    <main class="main" id="main">
+      <div id="banner"></div>
 
-  <!-- 歌单来源 -->
-  <section id="tab-playlists" class="hide">
-    <div class="card">
-      <div class="row" style="justify-content:space-between">
-        <h2 style="margin:0">从哪些歌单里选歌</h2>
-        <div class="row">
-          <button class="btn" onclick="loadPlaylists()">重新读取</button>
-          <button class="btn primary" onclick="savePlaylists()">保存</button>
+      <!-- ==================== 概览 ==================== -->
+      <section id="tab-overview" class="tab">
+        <div class="page-col">
+          <div class="page-head">
+            <h1>概览</h1>
+            <p>歌曲池、音源与最近动态一眼看完；下面的快捷操作直接执行。</p>
+          </div>
+          <div class="dash" id="dash">
+            <div class="dcard hero">
+              <div class="hero-top">
+                <span class="hero-badge"><span class="ico-bubble sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V6.5l9-2v11"/><circle cx="6.8" cy="18" r="2.6"/><circle cx="15.8" cy="15.5" r="2.6"/></svg></span><span class="dot-status" id="ov-dot"></span><span id="ov-status">本机</span></span>
+              </div>
+              <div class="hero-label">歌曲池</div>
+              <div class="hero-num" id="ov-hero-num">— <small>/ — 首</small></div>
+              <div class="hero-sub" id="ov-hero-sub">正在读取…</div>
+              <div class="hero-chips" id="ov-hero-chips"></div>
+            </div>
+            <div class="dcard pink">
+              <div class="dlabel"><span class="ico-bubble sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v10.5"/><circle cx="8.5" cy="16" r="3.2"/><path d="M12 7.5 18 6v8"/><circle cx="15.2" cy="14.2" r="2.8"/></svg></span>当前音源</div>
+              <div class="dval" id="ov-prov">—</div>
+              <div class="dsub" id="ov-prov-sub">—</div>
+            </div>
+            <div class="dcard">
+              <div class="dlabel"><span class="ico-bubble sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6h14M5 11h10M5 16h8"/><circle cx="17" cy="17" r="2"/><path d="M19 17v-5"/></svg></span>有歌词</div>
+              <div class="dval" id="ov-lyrics">—</div>
+              <div class="dsub" id="ov-lyrics-sub">—</div>
+            </div>
+            <div class="dcard">
+              <div class="dlabel"><span class="ico-bubble sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="16" height="14" rx="3"/><path d="M8 12h8M8 16h5"/></svg></span>占用空间</div>
+              <div class="dval" id="ov-space">—</div>
+              <div class="dsub" id="ov-space-sub">—</div>
+            </div>
+            <div class="dcard blue">
+              <div class="dlabel"><span class="ico-bubble sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19V11M10 19V6M15 19v-5M20 19V9"/></svg></span>来源分布</div>
+              <div class="srcbar" id="ov-srcbar"></div>
+              <div class="srclegend" id="ov-srclegend"></div>
+            </div>
+          </div>
+          <div class="dash2">
+            <div class="card">
+              <h2>最近动态</h2>
+              <div class="mrow">
+                <span class="ico-bubble sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg></span>
+                <div><div class="gt" id="ov-job-t">还没有运行过任务</div><div class="gs" id="ov-job-s">一键安装 / 更新、保存歌单、歌词预生成都会记在这里</div></div>
+              </div>
+              <div class="mrow">
+                <span class="ico-bubble sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/></svg></span>
+                <div><div class="gt">music 目录</div><div class="gs mono" id="ov-music-dir">—</div></div>
+              </div>
+            </div>
+            <div class="card tipcard">
+              <span class="ico-bubble lg"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 0 0-3.5 10.9c.5.4.8 1 .9 1.6l.1.5h5l.1-.5c.1-.6.4-1.2.9-1.6A6 6 0 0 0 12 3z"/></svg></span>
+              <div>
+                <div class="tip-t">补完歌不用退游戏</div>
+                <div class="tip-s">把歌放进 music 后几秒内，游戏里的电台就能切到，不用重启游戏。</div>
+                <button class="link-btn" onclick="openHelp()">更多说明 →</button>
+              </div>
+            </div>
+          </div>
+          <div class="tiles">
+            <button class="tile" onclick="go('settings','playlists')">
+              <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h11M4 12h11M4 17h7"/><circle cx="18.5" cy="16" r="2.5"/><path d="M21 16V8"/></svg></span>
+              <b>歌单来源</b><small>勾选歌单、看歌（保存即全部加入歌曲池）</small>
+            </button>
+            <button class="tile" onclick="go('settings','lyrics')">
+              <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6h14M5 11h10M5 16h8"/><circle cx="17" cy="17" r="2"/><path d="M19 17v-5"/></svg></span>
+              <b>歌词</b><small>预生成、重抓、看歌词库状态</small>
+            </button>
+            <button class="tile" onclick="go('settings','tools')">
+              <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 6.5a4 4 0 0 0-5.4 5.4L4 17l3 3 5.1-5.1a4 4 0 0 0 5.4-5.4l-2.3 2.3-2.5-2.5 2.3-2.3Z"/></svg></span>
+              <b>工具</b><small>安装、启动</small>
+            </button>
+            <button class="tile" onclick="openHelp()">
+              <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M9.6 9.3a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1.1.9-1.1 1.6v.3"/><circle cx="12" cy="16.6" r=".6" fill="currentColor" stroke="none"/></svg></span>
+              <b>帮助</b><small>常见问题与使用说明</small>
+            </button>
+          </div>
         </div>
-      </div>
-      <p class="muted small">勾选的来源会被「同步歌单」用来挑歌；同步时按顺序去重合并。至少保留一个。</p>
-      <div id="pl-status" class="muted small"></div>
-      <div class="plist" id="pl-list" style="margin-top:8px"></div>
-      <h3>手动添加歌单 ID（逗号分隔）</h3>
-      <div class="row">
-        <input type="text" id="pl-manual" placeholder="例如 123456789" style="flex:1;min-width:200px">
-        <button class="btn" onclick="addManual()">添加</button>
-      </div>
-      <p class="muted small">歌单 ID 在歌单链接里：网易云是 <code>id=</code> 后面那串数字；QQ 是歌单页地址里的数字；酷狗是 <code>collection_…</code> 或列表 id。</p>
-    </div>
-  </section>
+      </section>
 
-  <!-- 歌曲池 -->
-  <section id="tab-pool" class="hide">
-    <div class="card">
-      <div class="row" style="justify-content:space-between">
-        <h2 style="margin:0">歌曲池概况</h2>
-        <span class="muted small" id="pool-path"></span>
-      </div>
-      <div class="grid" id="pool-stats" style="margin-top:12px"></div>
-      <div class="row" style="margin-top:14px">
-        <span class="muted small">音质</span>
-        <select id="quality" onchange="setQuality(this.value)"></select>
-      </div>
-    </div>
-    <div class="card">
-      <h2>操作</h2>
-      <div class="row">
-        <button class="btn primary" onclick="job('sync')">同步歌单（补满）</button>
-        <button class="btn" onclick="job('rotate')">换一批（按上限换血）</button>
-        <button class="btn" onclick="job('dry-run')">预览（不下载）</button>
-        <button class="btn" onclick="job('restore-latest')">找回最近一批</button>
-        <button class="btn" onclick="job('restore-all')">找回全部</button>
-      </div>
-      <hr class="sep">
-      <div class="row">
-        <span class="muted small">歌曲池上限</span>
-        <input type="number" id="pool-n" min="1" max="5000" step="1">
-        <button class="btn" onclick="resizePool()">改上限并同步</button>
-        <span class="muted small">上限存在 runner 下的 <code>.radio_prefs.json</code>，换包/重装不丢。</span>
-      </div>
-      <hr class="sep">
-      <div class="row">
-        <button class="btn danger" onclick="wipePool()">清空歌曲池</button>
-        <span class="muted small">不硬删：音频移到 <code>removed-music</code>，之后可「找回最近一批」原样找回。</span>
-      </div>
-    </div>
-    <div class="card">
-      <div class="row" style="justify-content:space-between">
-        <h2 style="margin:0">任务输出</h2>
-        <span class="muted small" id="job-name"></span>
-      </div>
-      <pre id="joblog" style="margin-top:10px">（还没有运行任务）</pre>
-    </div>
-  </section>
+      <!-- ==================== 歌曲池 ==================== -->
+      <section id="tab-pool" class="tab hide">
+        <div class="page-col">
+          <div class="page-head">
+            <div class="ph-row">
+              <div>
+                <h1>歌曲池</h1>
+                <p>音频在 VODKA 的 music 目录。<b>补完歌不用退游戏</b>——新歌放进 music 后几秒内，游戏里的电台就能切到。</p>
+              </div>
+              <span class="path-chip" id="pool-path"></span>
+            </div>
+          </div>
+          <div class="card tight">
+            <div class="row pool-bar">
+              <button class="btn tonal" onclick="openPlModal()" title="设置从哪些歌单挑歌（在当前页弹出窗口，不跳转）"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h11M4 12h11M4 17h7"/><circle cx="18.5" cy="16" r="2.5"/><path d="M21 16V8"/></svg>歌单来源</button>
+              <span class="qlabel">音质</span>
+              <div class="seg" id="quality-seg"></div>
+              <span class="qhint">下载新歌时使用的音质</span>
+            </div>
+            <details class="fold">
+              <summary>更多操作（清空歌曲池）</summary>
+              <div class="grow">
+                <span class="ico-bubble dangerb"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></span>
+                <div class="gmain"><div class="gt">清空歌曲池</div><div class="gs">直接删除 music 里的全部音频文件（不可恢复），并清空播放记录</div></div>
+                <div class="gtrail"><button class="btn danger sm" onclick="wipePool()">清空歌曲池</button></div>
+              </div>
+            </details>
+          </div>
+          <div class="card pool-list-card">
+            <div class="pool-head">
+              <div class="pool-title">
+                <h2>歌曲列表</h2>
+                <div class="sync-hint" id="pool-sync-hint" style="display:none"><span class="jdot run"></span><span id="pool-sync-text">正在同步歌曲…</span></div>
+              </div>
+              <div class="pool-head-tools">
+                <div class="seg sm" id="pool-view-seg" title="切换歌曲列表的显示排版">
+                  <button data-view="list" onclick="setPoolView('list')">列表</button>
+                  <button data-view="grid" onclick="setPoolView('grid')">网格</button>
+                </div>
+                <button class="btn sm" id="pool-reload-btn" onclick="reloadPoolSongs()" title="重新扫描 music 文件夹（手动拖歌进来后点一下）">重新读取</button>
+              </div>
+            </div>
+            <div id="pool-songs-wrap">
+              <div class="pool-tools">
+                <input type="text" id="pool-search" placeholder="搜索歌名 / 歌手（支持模糊、空格多词）" oninput="renderPoolSongs()">
+                <div class="seg" id="pool-src-seg"></div>
+              </div>
+              <div class="selbar" id="pool-selbar">
+                <label class="selall"><input type="checkbox" id="pool-selall" onchange="togglePoolSelAll(this)"><span>全选</span></label>
+                <span class="muted small" id="pool-selcount">点歌或勾选复选框可多选</span>
+                <div class="selbar-btns">
+                  <button class="btn xs danger" id="pool-selbtn" onclick="deletePoolSongs()" style="display:none">批量删除</button>
+                  <button class="btn xs" id="pool-selclear" onclick="clearPoolSel()" style="display:none">取消选择</button>
+                </div>
+              </div>
+              <div class="songs" id="pool-songs"><div class="muted small" style="padding:10px">正在读取歌曲…</div></div>
+            </div>
+          </div>
+        </div>
+      </section>
 
-  <!-- 歌词 -->
-  <section id="tab-lyrics" class="hide">
-    <div class="card">
-      <h2>歌词</h2>
-      <p class="muted small">歌词按「歌名 + 歌手」匹配，三家音源依次兜底（网易云 → QQ 音乐 → 酷狗音乐，都用公开接口，不用登录）。</p>
-      <div class="grid" id="lyr-stats" style="margin-top:10px"></div>
-      <div class="row" style="margin-top:14px">
-        <button class="btn primary" onclick="job('lyrics')">按现有歌曲预生成</button>
-        <button class="btn" onclick="job('lyrics-refetch-all')">清空缓存并全部重抓</button>
-      </div>
-      <hr class="sep">
-      <div class="row">
-        <span class="muted small">重抓指定歌词</span>
-        <input type="text" id="lyr-kw" placeholder="歌名或歌手关键词" style="flex:1;min-width:200px">
-        <button class="btn" onclick="refetchLyrics()">重抓</button>
-      </div>
-      <p class="muted small">只在歌词不对 / 缺失时用。你往 music 里自己加的歌曲，点「按现有歌曲预生成」即可被抓到。</p>
-    </div>
-    <div class="card">
-      <div class="row" style="justify-content:space-between">
-        <h2 style="margin:0">任务输出</h2>
-        <span class="muted small" id="job-name-2"></span>
-      </div>
-      <pre id="joblog-2" style="margin-top:10px">（还没有运行任务）</pre>
-    </div>
-  </section>
+      <!-- ==================== 任务输出 ==================== -->
+      <section id="tab-jobs" class="tab hide">
+        <div class="page-col">
+          <div class="page-head">
+            <h1>任务输出</h1>
+            <p>一键安装 / 更新、保存歌单、歌词预生成等任务输出，以及删歌、改音质、登录等操作记录；收进托盘再打开还在，退出面板后清空。</p>
+          </div>
+          <div class="card" id="job-card">
+            <div class="job-head">
+              <span class="jdot" id="job-dot"></span>
+              <div>
+                <div class="gt" id="job-title">还没有运行过任务</div>
+                <div class="gs" id="job-sub">点「一键安装 / 更新」「启动游戏」或删歌等操作后，输出会显示在这里</div>
+              </div>
+              <div class="job-legend"><span class="lg step">步骤</span><span class="lg ok">成功</span><span class="lg warn">提示</span><span class="lg err">失败 / 异常</span></div>
+            </div>
+            <pre id="joblog"><span class="jl dim">（还没有运行任务）</span></pre>
+          </div>
+        </div>
+      </section>
 
-  <!-- 工具 -->
-  <section id="tab-tools" class="hide">
-    <div class="card">
-      <h2>安装与启动</h2>
-      <div class="row">
-        <button class="btn primary" onclick="job('first-install')">一键安装 / 更新</button>
-        <button class="btn" onclick="job('install')">只部署 Mod 到 VODKA</button>
-        <button class="btn" onclick="job('pc-config')">生成 PC 音量条配置</button>
-        <button class="btn" onclick="job('launch')">启动游戏（后台同步 + VODKA）</button>
-      </div>
-      <p class="muted small">「一键安装」= 装依赖 → 部署 Mod → 同步歌单 → 生成音量条配置（首次装用这个）。日常进游戏点「启动游戏」即可。</p>
-      <hr class="sep">
-      <h3>依赖</h3>
-      <div class="row">
-        <button class="btn" onclick="job('deps')">修复 Python 依赖</button>
-        <span class="muted small">安装 requests / mutagen / cryptography / pillow / qrcode</span>
-      </div>
-    </div>
-    <div class="card">
-      <h2>文件夹与日志</h2>
-      <div class="row">
-        <button class="btn" onclick="openDir('music')">打开 music 文件夹</button>
-        <button class="btn" onclick="openDir('removed')">打开 removed-music</button>
-        <select id="log-sel">
-          <option value="sync_radio.log">sync_radio.log</option>
-          <option value="lyrics_pregen.log">lyrics_pregen.log</option>
-        </select>
-        <button class="btn" onclick="loadLog()">查看日志</button>
-      </div>
-      <pre id="logview" style="margin-top:10px">（点「查看日志」）</pre>
-    </div>
-    <div class="card">
-      <h2>环境</h2>
-      <div id="env-info" class="muted small"></div>
-    </div>
-    <div class="card">
-      <div class="row" style="justify-content:space-between">
-        <h2 style="margin:0">任务输出</h2>
-        <span class="muted small" id="job-name-3"></span>
-      </div>
-      <pre id="joblog-3" style="margin-top:10px">（还没有运行任务）</pre>
-    </div>
-  </section>
-</main>
+      <!-- ==================== 关于（参考 Sunshine 帮助与关于） ==================== -->
+      <section id="tab-about" class="tab hide">
+        <div class="page-col">
+          <div class="page-head">
+            <h1>关于</h1>
+            <p>版本、运行环境与帮助入口。</p>
+          </div>
+          <div class="tiles about-tiles" style="margin-bottom:14px">
+            <button class="tile pink" onclick="openHelp()">
+              <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.2a2.5 2.5 0 1 1 3.7 2.2c-.8.5-1.3 1-1.3 1.9"/><circle cx="12" cy="16.6" r=".9" fill="currentColor" stroke="none"/></svg></span>
+              <b>帮助与说明</b><small>常见问题、联网说明、注意事项</small>
+            </button>
+            <button class="tile blue" onclick="openLogs()">
+              <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6h14M5 10h14M5 14h9M5 18h6"/></svg></span>
+              <b>日志与文件夹</b><small>同步日志、歌词日志、打开目录</small>
+            </button>
+            <button class="tile" onclick="openDir('music')">
+              <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/></svg></span>
+              <b>打开 music 文件夹</b><small>看看歌曲池里实际有哪些文件</small>
+            </button>
+          </div>
+          <div class="sec-title">环境信息</div>
+          <div class="group" id="about-rows"></div>
+        </div>
+      </section>
+
+      <!-- ==================== 设置（二级导航 + 内容） ==================== -->
+      <section id="tab-settings" class="tab hide">
+        <div class="settings-wrap">
+          <aside class="subnav" id="subnav">
+            <button class="sub-item on" data-sub="accounts" onclick="go('settings','accounts')">
+              <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4.5 20c1.2-3.6 4-5.5 7.5-5.5s6.3 1.9 7.5 5.5"/></svg></span>
+              <span class="sub-txt"><b>账号与音源</b><small>登录、切换音源</small></span>
+            </button>
+            <button class="sub-item" data-sub="playlists" onclick="go('settings','playlists')">
+              <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h11M4 12h11M4 17h7"/><circle cx="18.5" cy="16" r="2.5"/><path d="M21 16V8"/></svg></span>
+              <span class="sub-txt"><b>歌单来源</b><small>勾选歌单、看歌</small></span>
+            </button>
+            <button class="sub-item" data-sub="lyrics" onclick="go('settings','lyrics')">
+              <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6h14M5 11h10M5 16h8"/><circle cx="17" cy="17" r="2"/><path d="M19 17v-5"/></svg></span>
+              <span class="sub-txt"><b>歌词</b><small>预生成、重抓</small></span>
+            </button>
+            <button class="sub-item" data-sub="tools" onclick="go('settings','tools')">
+              <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 6.5a4 4 0 0 0-5.4 5.4L4 17l3 3 5.1-5.1a4 4 0 0 0 5.4-5.4l-2.3 2.3-2.5-2.5 2.3-2.3Z"/></svg></span>
+              <span class="sub-txt"><b>工具</b><small>安装、启动</small></span>
+            </button>
+          </aside>
+          <div class="subcontent">
+            <div class="page-head">
+              <h1 id="sub-title">账号与音源</h1>
+              <p id="sub-desc">选择音源并登录账号；三家任选其一，全局生效</p>
+            </div>
+
+            <!-- 账号与音源 -->
+            <div id="sub-accounts" class="subpage">
+              <div class="sec-title">音源</div>
+              <div class="group" id="prov-list"></div>
+              <div class="sec-title">说明</div>
+              <div class="group">
+                <div class="grow">
+                  <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v10.5"/><circle cx="8.5" cy="16" r="3.2"/><path d="M12 7.5 18 6v8"/><circle cx="15.2" cy="14.2" r="2.8"/></svg></span>
+                  <div class="gmain"><div class="gt">网易云音乐</div><div class="gs">除了扫码，还能自动复用本机「网易云音乐 PC 客户端」已登录的会话（装了客户端并登录即可，不用扫码）。</div></div>
+                </div>
+                <div class="grow">
+                  <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="7" height="7" rx="1.6"/><rect x="13" y="4" width="7" height="7" rx="1.6"/><rect x="4" y="13" width="7" height="7" rx="1.6"/><path d="M13 16.5h7M16.5 13v7"/></svg></span>
+                  <div class="gmain"><div class="gt">QQ 音乐 / 酷狗音乐</div><div class="gs">必须扫码登录一次，登录态保存在本机（换包 / 重装不丢）。</div></div>
+                </div>
+                <div class="grow">
+                  <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><path d="M7 12h10"/></svg></span>
+                  <div class="gmain"><div class="gt">扫码</div><div class="gs">扫码后状态会自动刷新；二维码过期点「扫码登录」重新生成。</div></div>
+                </div>
+                <div class="grow">
+                  <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10" width="14" height="10" rx="2.5"/><path d="M8 10V7.5a4 4 0 0 1 8 0V10"/><circle cx="12" cy="15" r="1.3" fill="currentColor" stroke="none"/></svg></span>
+                  <div class="gmain"><div class="gt">登录用来做什么</div><div class="gs">读你的歌单 + 取音频流（下载到本机）。只在本机保存登录信息，不存账号密码；点「退出登录」就删掉这家的登录态。</div></div>
+                </div>
+                <div class="grow">
+                  <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="3" width="12" height="18" rx="3"/><path d="M10.5 18h3"/></svg></span>
+                  <div class="gmain"><div class="gt">不用装客户端</div><div class="gs">三家都只需用手机 App 扫一下二维码，不用安装 / 打开任何音乐客户端（网易云装了 PC 客户端可免扫码）。</div></div>
+                </div>
+                <div class="grow">
+                  <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h13M4 16h13"/><path d="m14 5 3 3-3 3M10 13l-3 3 3 3"/></svg></span>
+                  <div class="gmain"><div class="gt">切换音源之后</div><div class="gs">「歌单来源 / 同步」都按当前音源走；歌曲池里已经下好的歌不受影响（歌曲列表带来源徽标，可按音源筛选）。</div></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 歌单来源 -->
+            <div id="sub-playlists" class="subpage hide">
+              <div class="group">
+                <div class="group-head">
+                  <div>
+                    <div class="gt">从哪些歌单里选歌</div>
+                    <div class="gs">勾选歌单（至少保留一个），点「看歌」可看歌单里的歌；点「保存」会把所选歌单的歌全部加入歌曲池（超上限自动扩容）。</div>
+                  </div>
+                  <div class="row">
+                    <button class="btn tonal sm" onclick="loadPlaylists(true)">重新读取</button>
+                    <button class="btn primary sm" onclick="savePlaylists()">保存</button>
+                  </div>
+                </div>
+                <div class="group-pad" style="padding-top:6px">
+                  <div id="pl-status" class="muted small"></div>
+                  <input type="text" id="pl-search" class="pl-search" placeholder="搜索歌单名称（支持模糊）…" oninput="applyPlFilter('pl')">
+                  <div class="plist" id="pl-list"></div>
+                </div>
+              </div>
+              <div class="pnote">
+                <b>挑歌规则</b>
+                <ul>
+                  <li>点「保存」会把所选歌单的歌全部加入歌曲池（去重合并；VIP / 无版权自动跳过）。</li>
+                  <li>要加的歌超过上限时自动扩容（只增不减）。</li>
+                  <li>之前删掉的歌再点「保存」会重新尝试加入；「每日推荐」每天刷新，再点一次「保存」即可加入新推荐。</li>
+                </ul>
+              </div>
+            </div>
+
+            <!-- 歌词 -->
+            <div id="sub-lyrics" class="subpage hide">
+              <div class="stats" id="lyr-stats"></div>
+              <p class="muted small" id="lyr-cache-note" style="margin:-4px 2px 12px"></p>
+              <div class="card">
+                <h2>歌词预生成</h2>
+                <p class="sub">按「歌名 + 歌手」匹配，网易云 → QQ 音乐 → 酷狗依次兜底（公开接口，不用登录）。</p>
+                <div class="row">
+                  <button class="btn primary" onclick="job('lyrics')" title="只在往 music 里自己加歌 / 歌词库缺失时点；同步结束会自动跑">按现有歌曲预生成</button>
+                  <button class="btn tonal" onclick="job('lyrics-refetch-all')">清空缓存并全部重抓</button>
+                </div>
+                <div class="pnote">
+                  <b>什么时候需要点「按现有歌曲预生成」？</b>
+                  <ul>
+                    <li>你往 <code>music</code> 文件夹里自己拖了歌（没走同步）</li>
+                    <li>歌词库没生成 / 和歌曲池对不上，或同步时选了「不抓歌词」</li>
+                  </ul>
+                  <span class="muted">平时不用点：清空歌曲池 / 同步结束会自动跑（约半分钟）。</span>
+                </div>
+                <hr class="sep">
+                <h3 style="margin-top:0">重抓指定歌词</h3>
+                <div class="row">
+                  <input type="text" id="lyr-kw" placeholder="歌名或歌手关键词" style="flex:1;min-width:200px">
+                  <button class="btn tonal" onclick="refetchLyrics()">重抓</button>
+                </div>
+                <p class="muted small" style="margin:8px 0 0">某首歌歌词不对 / 缺失时用（支持模糊搜索）。</p>
+              </div>
+            </div>
+
+            <!-- 工具 -->
+            <div id="sub-tools" class="subpage hide">
+              <div class="tiles" style="margin-bottom:14px">
+                <div class="tile hact pink">
+                  <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v10M8 10l4 4 4-4M5 19h14"/></svg></span>
+                  <b>一键安装 / 更新</b><small>缺啥补啥：依赖 → Mod → 音量条配置，已是最新会跳过</small>
+                  <button class="btn primary sm" onclick="job('first-install')">一键安装 / 更新</button>
+                </div>
+                <div class="tile hact blue">
+                  <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 5.5v13l11-6.5-11-6.5Z"/></svg></span>
+                  <b>启动游戏</b><small>拉起 VODKA 启动器（日常进游戏点这个）</small>
+                  <button class="btn primary sm" onclick="job('launch')">启动游戏</button>
+                </div>
+              </div>
+              <div class="pnote">
+                <b>说明</b>
+                <ul>
+                  <li><b>一键安装 / 更新</b>：缺 Python 依赖才装、Mod 文件有变化才复制、<code>radio.ini</code> 改过才重新生成音量条配置；已是最新就跳过。</li>
+                  <li><b>启动游戏</b>：直接拉起 VODKA 启动器（日常进游戏点这个）。</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+<div class="resize-grip" id="resize-grip"></div>
 
 <div class="modal" id="qr-modal">
   <div class="box">
@@ -995,17 +2223,161 @@ hr.sep{border:0;border-top:1px solid var(--line);margin:16px 0}
     <div class="qurl" id="qr-url"></div>
     <div class="st" id="qr-status" style="font-size:13px;font-weight:500"></div>
     <div class="row" style="justify-content:center;margin-top:12px">
-      <button class="btn" onclick="cancelLogin()">取消</button>
+      <button class="btn tonal" onclick="cancelLogin()">取消</button>
       <button class="btn primary" onclick="closeQr()">关闭</button>
     </div>
   </div>
 </div>
+<div class="modal" id="confirm-modal">
+  <div class="box cbox">
+    <div class="cico"><svg viewBox="0 0 24 24" fill="none"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+    <div class="st" id="cf-title">删除这首歌？</div>
+    <div class="cname" id="cf-name"></div>
+    <div class="cdesc" id="cf-desc"></div>
+    <label class="cchk"><input type="checkbox" id="cf-noask"><span>下次不再提示</span></label>
+    <div class="row" style="justify-content:center;margin-top:14px">
+      <button class="btn tonal" id="cf-cancel" onclick="cfClose(false)">取消</button>
+      <button class="btn danger solid" id="cf-ok" onclick="cfClose(true)">删除</button>
+    </div>
+  </div>
+</div>
+<div class="modal" id="help-modal">
+  <div class="box hbox">
+    <div class="st">帮助与说明</div>
+    <div class="help-list">
+      <div class="hrow"><b>补完歌不用退游戏</b><span>把歌放进 music 后几秒内，游戏里的电台就能切到，不用重启游戏。</span></div>
+      <div class="hrow"><b>什么时候点「按现有歌曲预生成」</b><span>自己往 music 拖了歌、或歌词库缺失 / 对不上时点；平时同步结束会自动跑。</span></div>
+      <div class="hrow"><b>哪些操作需要联网</b><span>扫码登录、读歌单 / 看歌、抓歌词要联网；其余本地。</span></div>
+      <div class="hrow"><b>删掉的歌能找回吗</b><span>不能，都是直接删除本地音频文件（不可恢复）。</span></div>
+      <div class="hrow"><b>登录态</b><span>只在本机保存，不存账号密码；点「退出登录」即删除该音源的登录态，换包 / 重装不丢。</span></div>
+      <div class="hrow"><b>需要联网装东西时</b><span>缺 Python 依赖自动补装（腾讯云 → 清华源）；缺 Python 由「一键安装」引导下载。</span></div>
+    </div>
+    <div class="row" style="justify-content:center;margin-top:14px">
+      <button class="btn primary" onclick="closeHelp()">知道了</button>
+    </div>
+  </div>
+</div>
+<div class="modal" id="logs-modal">
+  <div class="box hbox lbox">
+    <div class="st">文件夹与日志</div>
+    <div class="row" style="margin-top:12px">
+      <button class="btn tonal sm" onclick="openDir('music')">打开 music 文件夹</button>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <select id="log-sel" onchange="loadLog()">
+        <option value="sync_radio.log">sync_radio.log（同步记录）</option>
+        <option value="lyrics_pregen.log">lyrics_pregen.log（歌词生成）</option>
+      </select>
+      <button class="btn sm" onclick="loadLog()">刷新日志</button>
+    </div>
+    <pre id="logview">正在读取…</pre>
+    <p class="lnote">music = 游戏里电台播放的歌（自己拖进去也行，会自动登记）；sync_radio.log = 同步记录，lyrics_pregen.log = 歌词生成记录。</p>
+    <div class="row" style="justify-content:center;margin-top:14px">
+      <button class="btn primary" onclick="closeLogs()">知道了</button>
+    </div>
+  </div>
+</div>
+<div class="modal" id="pl-modal">
+  <div class="box plbox">
+    <div class="plbox-head">
+      <div class="st">歌单来源</div>
+      <button class="btn tonal sm" onclick="loadPlaylists(true, 'plm')">重新读取</button>
+    </div>
+    <div id="plm-status" class="muted small" style="margin-top:6px"></div>
+    <input type="text" id="plm-search" class="pl-search" placeholder="搜索歌单名称（支持模糊）…" oninput="applyPlFilter('plm')">
+    <div class="plist" id="plm-list"></div>
+    <p class="plnote">点「保存」会把所选歌单的歌全部加入歌曲池（超上限自动扩容，VIP / 无版权跳过）。</p>
+    <div class="row" style="justify-content:center;margin-top:14px">
+      <button class="btn tonal" onclick="closePlModal()">取消</button>
+      <button class="btn primary" onclick="savePlaylists('plm', true)">保存</button>
+    </div>
+  </div>
+</div>
+<button class="jobpill" id="jobpill" onclick="jobPillGo()" title="查看任务输出">
+  <span class="jdot" id="jobpill-dot"></span><span class="jp-label">任务输出</span><span class="jp-text" id="jobpill-text"></span>
+</button>
 <div class="toast" id="toast"></div>
 
 <script>
 const TOKEN = "__TOKEN__";
+const UI0 = __UI_JSON__;
+function saveUi(patch) {
+  try { api("/api/ui", {method: "POST", body: patch}).catch(() => {}); } catch (e) {}
+}
+
+/* ---- 模糊搜索（全站搜索框共用） ----
+   · 忽略大小写与常见标点（· - _ , 。 括号 引号 等）；
+   · 空格分词：每个词都要命中（顺序随意，如「晴天 周杰伦」命中「晴天 - 周杰伦」）；
+   · 词内允许跳字（子序列，如「周伦」→「周杰伦」）；
+   · 兜底：3 个字以上且含中文时，只要查询里的字在文本里都有就命中（顺序不限，如「周杰伦晴天」→「晴天 - 周杰伦」）。
+   返回分数：>=0 命中（越大越靠前），-1 不命中。 */
+function fuzzyScore(text, query) {
+  const clean = (x) => String(x == null ? "" : x).toLowerCase()
+    .replace(/[·•\-_—–,，.。!！?？'"“”‘’()（）\[\]【】《》<>]/g, "");
+  const raw = String(text == null ? "" : text).toLowerCase();
+  const q = clean(query).trim();
+  if (!q) return 0;
+  const t = clean(raw);
+  const tokens = q.split(/\s+/).filter(Boolean);
+  if (t.indexOf(q) >= 0) return 1000 - t.indexOf(q);
+  if (tokens.length > 1) {
+    let total = 0;
+    for (const tk of tokens) {
+      const sc = fuzzyScore(raw, tk);
+      if (sc < 0) return -1;
+      total += sc;
+    }
+    return Math.floor(total / tokens.length * 0.9);
+  }
+  const t2 = t.replace(/\s+/g, ""), q2 = q.replace(/\s+/g, "");
+  if (t2.indexOf(q2) >= 0) return 900 - t2.indexOf(q2);
+  // 子序列（按顺序跳字）
+  let i = 0, gap = 0, last = -1;
+  for (const ch of q2) {
+    const j = t2.indexOf(ch, i);
+    if (j < 0) { gap = -1; break; }
+    if (last >= 0) gap += (j - last - 1);
+    last = j; i = j + ch.length;
+  }
+  if (gap >= 0) return 600 - Math.min(gap, 200);
+  // 兜底：查询里的字在文本里都有（顺序不限）
+  if (q2.length >= 3 && /[\u4e00-\u9fff]/.test(q2)) {
+    const pool = t2.split("");
+    let ok = true;
+    for (const ch of q2) {
+      const idx = pool.indexOf(ch);
+      if (idx < 0) { ok = false; break; }
+      pool.splice(idx, 1);
+    }
+    if (ok) return 300;
+  }
+  return -1;
+}
+function fuzzyMatch(text, query) { return fuzzyScore(text, query) >= 0; }
 const $ = (s) => document.querySelector(s);
-let ST = null, TAB = "accounts", PL = null, LOGIN = null, JOB_OFFSET = 0, JOB_ID = -1, LOGIN_POLL = null, JOB_POLL = null;
+let ST = null, TAB = "overview", SUB = "accounts", PL = null, LOGIN = null, JOB_OFFSET = 0, JOB_ID = -1, LOGIN_POLL = null, JOB_POLL = null;
+// 最近一次「已看过结果」的任务 id（导航上的绿 / 红点 = 未读结果，进过任务输出页就消）
+let POOL_LIVE_N = 0;   // 同步中在歌曲池页每隔几次轮询刷一次列表
+let JOB_SEEN_ID = -1;
+try { JOB_SEEN_ID = Number(sessionStorage.getItem("nr.jobSeen") || -1); } catch (e) {}
+let OV_PS = null, OV_LI = null;   // 概览用的缓存：歌曲池列表 + 歌词库统计
+
+const SUB_META = {
+  accounts: ["账号与音源", "选择音源并登录账号；三家任选其一，全局生效"],
+  playlists: ["歌单来源", "从哪些歌单里挑歌；同步时按顺序去重合并"],
+  lyrics: ["歌词", "离线歌词预生成；三家音源依次兜底"],
+  tools: ["工具", "一键安装 / 更新、启动游戏"]
+};
+const SEARCH = [
+  {t: "overview", n: "概览", k: "概览 总览 状态 歌曲池 音源 快捷操作 自定义 启动 歌单来源 最近动态 帮助"},
+  {t: "pool", n: "歌曲池", k: "歌曲池 歌曲列表 音质 清空 删除 网格 列表"},
+  {t: "jobs", n: "任务输出", k: "任务输出 输出 日志 运行 进度 同步 安装 更新 歌词 成功 失败"},
+  {t: "settings", sub: "accounts", n: "账号与音源", k: "账号 音源 登录 扫码 网易云 QQ 音乐 酷狗 退出 切换"},
+  {t: "settings", sub: "playlists", n: "歌单来源", k: "歌单 来源 我喜欢 每日推荐 保存 看歌 加入歌曲池 扩容"},
+  {t: "settings", sub: "lyrics", n: "歌词", k: "歌词 预生成 重抓 缓存 清空缓存"},
+  {t: "settings", sub: "tools", n: "工具", k: "工具 安装 更新 部署 启动游戏 音量条 依赖"},
+  {t: "about", n: "关于", k: "关于 版本 环境 目录 Python 依赖 帮助 说明 日志 文件夹 同步日志 歌词日志 打开 music"}
+];
 
 function toast(msg, ms) {
   const t = $("#toast"); t.textContent = msg; t.classList.add("on");
@@ -1016,68 +2388,124 @@ async function api(path, opts) {
   const headers = {"X-NR-Token": TOKEN};
   let body;
   if (opts.body !== undefined) { headers["Content-Type"] = "application/json"; body = JSON.stringify(opts.body); }
-  const r = await fetch(path, {method: opts.method || "GET", headers, body});
+  let r;
+  try { r = await fetch(path, {method: opts.method || "GET", headers, body}); }
+  catch (e) { reportBug("连不上面板服务：" + (e && e.message ? e.message : e)); throw e; }
   let j = {};
   try { j = await r.json(); } catch (e) {}
-  if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+  if (!r.ok) {
+    const msg = j.error || ("HTTP " + r.status);
+    const err = new Error(msg);
+    err._reported = true;
+    reportBug("接口 " + path + " 出错：" + msg);
+    throw err;
+  }
   return j;
 }
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 }
 function fmtTime(s) { return s ? String(s).replace("T", " ") : ""; }
+function fmtMB(mb) {
+  mb = Number(mb || 0);
+  if (mb >= 1024) return (mb / 1024).toFixed(mb >= 10240 ? 0 : 1) + " GB";
+  return mb.toFixed(mb >= 100 ? 0 : 1) + " MB";
+}
 
-async function refresh() {
+async function refresh(force) {
   try { ST = await api("/api/state"); } catch (e) { toast("读取状态失败：" + e.message); return; }
   renderHeader(); renderBanner(); renderAccounts(); renderPool(); renderEnv();
-  if (TAB === "lyrics") loadLyricsInfo();
+  if (ST.job && ST.job.running && !JOB_POLL) attachJob();
+  if (TAB === "overview") { renderOverview(); loadOverview(); }
+  if (TAB === "settings" && SUB === "lyrics") loadLyricsInfo();
 }
 function renderHeader() {
   const p = ST.provider;
   const hp = $("#h-provider");
-  hp.className = "chip dot p-" + p;
-  hp.textContent = ST.provider_name;
+  hp.className = "status-chip p-" + p;
+  const t = $("#h-provider-t"); if (t) t.textContent = ST.provider_name;
   const acc = (ST.accounts || {})[p];
-  $("#h-account").textContent = acc ? (acc.nickname || ("UID " + acc.uid)) : "未登录";
+  const ha = $("#h-account");
+  ha.textContent = acc ? (acc.nickname || ("UID " + acc.uid)) : "未登录";
+  ha.className = "status-chip" + (acc ? "" : " off");
 }
 function renderBanner() {
   const b = $("#banner");
   if (!ST.has_runner) {
-    b.innerHTML = '<div class="banner"><b>还没找到 VODKA runner 目录</b><span class="muted small">先装好 VODKA 启动器；找不到会自动扫描磁盘，也可以看 AI安装指令.md 用命令行 --target 指定。</span>' +
-      '<button class="btn primary" onclick="job(\'first-install\')">一键安装</button></div>';
+    b.innerHTML = '<div class="banner"><b>还没找到 VODKA 启动器目录</b><span class="muted small">先装好 VODKA 启动器；找不到会自动扫描磁盘（也可以把 AI安装指令.md 丢给 AI 帮你装）。</span>' +
+      '<button class="btn primary sm" onclick="job(\'first-install\')">一键安装</button></div>';
   } else if (!ST.installed) {
-    b.innerHTML = '<div class="banner"><b>检测到 VODKA，但还没部署 Mod</b><span class="muted small">点右侧「一键安装」= 装依赖 + 部署 Mod + 同步歌单 + 生成音量条配置。</span>' +
-      '<button class="btn primary" onclick="job(\'first-install\')">一键安装</button></div>';
+    b.innerHTML = '<div class="banner"><b>检测到 VODKA，但还没部署 Mod</b><span class="muted small">点右侧「一键安装」= 装依赖 + 部署 Mod + 生成音量条配置。</span>' +
+      '<button class="btn primary sm" onclick="job(\'first-install\')">一键安装</button></div>';
   } else { b.innerHTML = ""; }
 }
 function renderAccounts() {
-  const box = $("#prov-list"); let h = "";
+  const box = $("#prov-list"); if (!box) return;
+  let h = "";
   for (const p of ST.providers) {
     const acc = (ST.accounts || {})[p.id];
     const cur = ST.provider === p.id;
-    const color = {netease: "var(--netease)", qq: "var(--qq)", kugou: "var(--kugou)"}[p.id] || "var(--accent)";
-    h += '<div class="prov' + (cur ? " cur" : "") + '">';
-    h += '<div class="name"><span class="dot" style="background:' + color + '"></span>' + esc(p.name) +
-         (cur ? '<span class="tag">当前音源</span>' : '') + '</div>';
-    h += '<div class="meta">' + (acc
-      ? '<span class="ok">已登录</span> · ' + esc(acc.nickname || "?") + ' <span class="muted">UID ' + esc(acc.uid) + '</span>' +
-        (acc.vip_label ? ' <span class="tag">' + esc(acc.vip_label) + '</span>' : '') +
-        (acc.updated ? '<div class="muted small">更新于 ' + esc(acc.updated) + '</div>' : '')
-      : '<span class="muted">未登录</span> <span class="muted small">· ' + esc(p.login) + '</span>') + '</div>';
-    h += '<div class="row">';
-    if (!cur) h += '<button class="btn primary" onclick="setProvider(\'' + p.id + '\')">切换为当前音源</button>';
-    h += '<button class="btn" onclick="startLogin(\'' + p.id + '\')">' + (acc ? "重新扫码登录" : "扫码登录") + '</button>';
-    if (acc) h += '<button class="btn danger" onclick="logout(\'' + p.id + '\')">退出登录</button>';
+    h += '<div class="grow' + (cur ? " cur" : "") + '">';
+    h += '<span class="ico-bubble" style="background:color-mix(in srgb, var(--' + p.id + ') 16%, transparent);color:var(--' + p.id + ')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v10.5"/><circle cx="8.5" cy="16" r="3.2"/><path d="M12 7.5 18 6v8"/><circle cx="15.2" cy="14.2" r="2.8"/></svg></span>';
+    h += '<div class="gmain"><div class="gt">' + esc(p.name) + (cur ? '<span class="tag">当前音源</span>' : '') + '</div>';
+    if (acc) {
+      h += '<div class="gs"><span class="ok">已登录</span> · ' + esc(acc.nickname || "?") + ' <span class="muted">UID ' + esc(acc.uid) + '</span>' +
+           (acc.vip_label ? ' <span class="tag soft">' + esc(acc.vip_label) + '</span>' : '') +
+           (acc.updated ? ' · <span class="muted" style="white-space:nowrap">更新于 ' + esc(acc.updated) + '</span>' : '') + '</div>';
+    } else {
+      h += '<div class="gs"><span class="muted">未登录</span> · ' + esc(p.login) + '</div>';
+    }
+    h += '</div><div class="gtrail">';
+    if (!cur) h += '<button class="btn tonal sm" onclick="setProvider(\'' + p.id + '\')">切换为当前音源</button>';
+    h += '<button class="btn sm" onclick="startLogin(\'' + p.id + '\')">' + (acc ? "重新扫码登录" : "扫码登录") + '</button>';
+    if (acc) h += '<button class="btn danger sm" onclick="logout(\'' + p.id + '\')">退出登录</button>';
     h += '</div></div>';
   }
   box.innerHTML = h;
+}
+function toggleProvDrop(ev) {
+  if (ev) ev.stopPropagation();
+  const d = $("#prov-drop"); if (!d) return;
+  if (d.classList.contains("on")) { d.classList.remove("on"); return; }
+  renderProvDrop();
+  d.classList.add("on");
+}
+function closeProvDrop() { const d = $("#prov-drop"); if (d) d.classList.remove("on"); }
+function renderProvDrop() {
+  const d = $("#prov-drop"); if (!d) return;
+  const cur = ST.provider;
+  const accs = ST.accounts || {};
+  let h = "";
+  for (const p of (ST.providers || [])) {
+    const acc = accs[p.id];
+    const isCur = p.id === cur;
+    h += '<button class="pitem p-' + p.id + '" onclick="pickProvider(\'' + p.id + '\')">' +
+         '<span class="dot"></span><span class="pn">' + esc(p.name) + '</span>' +
+         '<span class="ps' + (acc ? ' ok' : '') + '">' + (acc ? esc(acc.nickname || ("UID " + acc.uid)) : "未登录") + '</span>' +
+         (isCur ? '<svg class="tick" viewBox="0 0 16 16" fill="none"><path d="m3.5 8.5 3 3 6-7" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>' : '') +
+         '</button>';
+  }
+  h += '<div class="psep"></div><button class="pmanage" onclick="closeProvDrop();go(\'settings\',\'accounts\')">管理账号 / 扫码登录 →</button>';
+  d.innerHTML = h;
+}
+async function pickProvider(p) {
+  closeProvDrop();
+  if (p === ST.provider) return;
+  await setProvider(p);
 }
 async function setProvider(p) {
   try { const r = await api("/api/settings", {method: "POST", body: {provider: p}}); toast("已切换：" + r.changed.join("，")); await refresh(); }
   catch (e) { toast("切换失败：" + e.message); }
 }
 async function logout(p) {
-  if (!confirm("确定退出 " + p + " 的登录？下次需要重新扫码。")) return;
+  const pn = ((ST && ST.providers) || []).find(x => x.id === p);
+  const ok = await confirmDialog({
+    title: "退出登录？",
+    name: pn ? pn.name : p,
+    desc: "只删除本机保存的登录态，下次要用得重新扫码登录（歌单和已下载的歌不受影响）。",
+    okText: "退出登录",
+  });
+  if (!ok) return;
   try { await api("/api/account/logout", {method: "POST", body: {provider: p}}); toast("已退出登录"); await refresh(); }
   catch (e) { toast("失败：" + e.message); }
 }
@@ -1109,7 +2537,7 @@ async function pollLogin() {
     if (st.status === "success") {
       toast("登录成功：" + ((st.account || {}).nickname || ""));
       closeQr(); await refresh();
-      if (TAB === "playlists") loadPlaylists();
+      if (TAB === "settings" && SUB === "playlists") loadPlaylists();
     } else if (st.status !== "stopped") {
       $("#qr-status").textContent = "登录未完成：" + (st.message || st.status);
     } else {
@@ -1123,105 +2551,567 @@ async function cancelLogin() {
 }
 function closeQr() { $("#qr-modal").classList.remove("on"); clearInterval(LOGIN_POLL); LOGIN_POLL = null; }
 
-/* ---- 歌单来源 ---- */
-async function loadPlaylists() {
-  const box = $("#pl-list"); box.innerHTML = '<div class="muted small" style="padding:10px">正在读取歌单…</div>';
-  $("#pl-status").textContent = "";
-  try { PL = await api("/api/playlists"); } catch (e) { box.innerHTML = ""; $("#pl-status").textContent = e.message; return; }
-  if (PL.error) {
-    box.innerHTML = '<div class="muted small" style="padding:10px">' + esc(PL.error) + '</div>';
-    renderManualOnly(); return;
-  }
-  const sel = new Set(PL.selected || []);
-  const rows = [];
-  rows.push({v: "fav", n: "我喜欢的音乐", c: "", k: "收藏"});
-  if (PL.daily) rows.push({v: "daily", n: "每日推荐", c: "", k: "推荐"});
-  const kindName = {fav: "喜欢", created: "我创建", collected: "收藏"};
-  for (const p of PL.playlists) rows.push({v: p.id, n: p.name, c: p.count, k: kindName[p.kind] || p.kind});
-  const known = new Set(rows.map(r => r.v));
-  for (const t of (PL.selected || [])) if (!known.has(t)) rows.push({v: t, n: t, c: "", k: "手动"});
-  let h = "";
-  for (const r of rows) {
-    h += '<label><input type="checkbox" class="pl-cb" value="' + esc(r.v) + '"' + (sel.has(r.v) ? " checked" : "") + '>' +
-         '<span>' + esc(r.n) + '</span><span class="kind">' + esc(r.k) + '</span>' +
-         (r.c !== "" ? '<span class="cnt">' + esc(r.c) + ' 首</span>' : '<span class="cnt"></span>') + '</label>';
-  }
-  box.innerHTML = h;
-  $("#pl-manual").value = "";
-  $("#pl-status").textContent = "当前音源：" + PL.provider_name + "；共 " + (PL.playlists || []).length + " 个歌单";
+/* ---- 概览 ---- */
+async function loadOverview() {
+  try {
+    const [ps, li] = await Promise.all([api("/api/pool_songs"), api("/api/lyrics-info")]);
+    OV_PS = ps; OV_LI = li;
+  } catch (e) { /* 保留上次数据 */ }
+  renderOverview();
 }
-function renderManualOnly() {
-  const sel = PL ? (PL.selected || []) : [];
-  $("#pl-list").innerHTML = sel.map(t => '<label><input type="checkbox" class="pl-cb" value="' + esc(t) + '" checked><span>' + esc(t) + '</span></label>').join("");
-}
-function addManual() {
-  const raw = $("#pl-manual").value.trim(); if (!raw) return;
-  const parts = raw.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean);
-  const box = $("#pl-list");
-  for (const t of parts) {
-    if ([...box.querySelectorAll(".pl-cb")].some(c => c.value === t)) continue;
-    const l = document.createElement("label");
-    l.innerHTML = '<input type="checkbox" class="pl-cb" value="' + esc(t) + '" checked><span>' + esc(t) + '</span><span class="kind">手动</span><span class="cnt"></span>';
-    box.appendChild(l);
+function renderOverview() {
+  if (!ST) return;
+  const p = ST.pool || {};
+  const el = (id) => document.getElementById(id);
+  const set = (id, txt) => { const e = el(id); if (e) e.textContent = txt; };
+  const installed = !!ST.installed, hasRunner = !!ST.has_runner;
+  const dot = el("ov-dot"); if (dot) dot.classList.toggle("warn", !installed);
+  set("ov-status", !hasRunner ? "未找到 VODKA" : (installed ? "已部署 · 运行中" : "未部署 Mod"));
+  const hn = el("ov-hero-num");
+  if (hn) hn.innerHTML = (p.count != null ? p.count : "—") + ' <small>/ ' + (p.cap != null ? p.cap : "—") + ' 首</small>';
+  set("ov-hero-sub", p.count != null ? ("磁盘 " + p.disk + " 首 · 占用 " + fmtMB(p.mb) + (p.mine ? " · 自己加的 " + p.mine + " 首" : "")) : "还没找到 music 目录");
+  const chips = el("ov-hero-chips");
+  if (chips) {
+    const li = OV_LI || {};
+    chips.innerHTML = '<span class="mini-chip">' + esc(ST.provider_name) + '</span>' +
+      '<span class="mini-chip">有歌词 ' + (li.with_lyrics != null ? li.with_lyrics : "—") + '</span>' +
+      '<span class="mini-chip">v' + esc(ST.version) + '</span>';
   }
-  $("#pl-manual").value = "";
-}
-async function savePlaylists() {
-  const vals = [...document.querySelectorAll(".pl-cb:checked")].map(c => c.value);
-  if (!vals.length) { toast("至少选一个歌单来源"); return; }
-  try { const r = await api("/api/playlists", {method: "POST", body: {playlists: vals}}); toast("已保存：" + r.changed.join("，")); await refresh(); }
-  catch (e) { toast("保存失败：" + e.message); }
+  set("ov-prov", ST.provider_name || "—");
+  const acc = (ST.accounts || {})[ST.provider];
+  set("ov-prov-sub", acc ? ("已登录 · " + (acc.nickname || ("UID " + acc.uid)) + (acc.vip_label ? " · " + acc.vip_label : "")) : "未登录 · 去设置里扫码登录");
+  const li = OV_LI || {};
+  const lpool = li.pool != null ? li.pool : (p.disk || 0);
+  set("ov-lyrics", (li.with_lyrics != null ? li.with_lyrics : "—") + " / " + lpool);
+  set("ov-lyrics-sub", li.with_lyrics != null ? (li.with_lyrics >= lpool && lpool ? "首有歌词 · 全部就绪" : "首有歌词 · 可在歌词页预生成") : "正在读取歌词库…");
+  set("ov-space", fmtMB(p.mb));
+  set("ov-space-sub", "音频都在 music 目录里");
+  const bar = el("ov-srcbar"), leg = el("ov-srclegend");
+  if (bar && leg) {
+    const songs = (OV_PS && OV_PS.songs) || [];
+    const cnt = {netease: 0, qq: 0, kugou: 0, local: 0};
+    for (const s of songs) { if (cnt[s.source] != null) cnt[s.source]++; }
+    const total = songs.length || 0;
+    const meta = [["netease", "网易云", "var(--netease)"], ["qq", "QQ 音乐", "var(--qq)"], ["kugou", "酷狗", "var(--kugou)"], ["local", "自己加的", "var(--local)"]];
+    bar.innerHTML = total ? meta.filter(x => cnt[x[0]]).map(x => '<i style="width:' + (cnt[x[0]] / total * 100).toFixed(2) + '%;background:' + x[2] + '"></i>').join("") : "";
+    leg.innerHTML = meta.map(x => '<span><i style="background:' + x[2] + '"></i>' + x[1] + '<b>' + cnt[x[0]] + '</b></span>').join("");
+  }
+  const job = ST.job || {};
+  const jt = el("ov-job-t"), js = el("ov-job-s");
+  if (job.name) {
+    if (job.running) { if (jt) jt.textContent = "正在运行：" + job.name; if (js) js.textContent = "进度可在左侧「任务输出」里看，完成后这里会更新"; }
+    else { if (jt) jt.textContent = "上次任务：" + job.name + (job.code === 0 ? " · 成功" : " · 失败（退出码 " + job.code + "）"); if (js) js.textContent = "完整输出可在左侧「任务输出」里看"; }
+  } else { if (jt) jt.textContent = "还没有运行过任务"; if (js) js.textContent = "一键安装 / 更新、保存歌单、歌词预生成都会记在这里"; }
+  set("ov-music-dir", ST.music_dir || "（未找到）");
 }
 
+/* ---- 歌单来源 ---- */
+let PL_SONGS = {};   // pid -> {loading} | {error} | {songs,count,truncated}（同页展开缓存，不重复请求）
+let PL_OPEN = new Set();
+function pidKey(pid) { return String(pid).replace(/[^a-zA-Z0-9_-]/g, "_"); }
+
+function plEls(pfx) {
+  return {
+    list: document.getElementById(pfx + "-list"),
+    status: document.getElementById(pfx + "-status"),
+  };
+}
+function plRowHtml(r, sel, pfx) {
+  const key = pfx + "-" + pidKey(r.pid);
+  const on = sel.has(r.v) || (r.aliases || []).some(a => sel.has(a));
+  // stale = 之前选的歌单 ID 在当前账号的歌单列表里找不到（多半是切换账号 / 音源前选的）
+  const tip = r.stale ? ' title="当前账号的歌单里找不到它（可能是切换账号 / 音源前选的）；不需要的话取消勾选再保存"' : "";
+  return '<div class="plrow' + (r.stale ? " stale" : "") + '"' + tip + '>' +
+    '<label class="plmain"><input type="checkbox" class="pl-cb" value="' + esc(r.v) + '"' + (on ? " checked" : "") + '>' +
+    '<span class="nm">' + esc(r.n) + '</span><span class="kind' + (r.stale ? " warn" : "") + '">' + esc(r.k) + '</span>' +
+    (r.c !== "" ? '<span class="cnt">' + esc(r.c) + ' 首</span>' : '<span class="cnt"></span>') + '</label>' +
+    (r.stale ? '<span class="pl-stale">当前账号无</span>' :
+      '<button class="pl-exp" title="看看里面有哪些歌" data-pid="' + esc(r.pid) + '" data-key="' + esc(key) + '" onclick="togglePlSongs(this)"><span class="arr">▸</span><span class="lbl">看歌</span></button>') +
+    '</div>' +
+    (r.stale ? '' : '<div class="plsongs" id="pls-' + esc(key) + '"></div>');
+}
+
+function renderPlaylistRows(pfx) {
+  const e = plEls(pfx);
+  if (!e.list) return;
+  const sel = new Set(PL.selected || []);
+  const kindName = {fav: "喜欢", created: "我创建", collected: "收藏"};
+  const pls = PL.playlists || [];
+  const rows = [];
+  // 后端返回的 fav 歌单（「我喜欢」）自带真实 id + 数量：用它，不再硬编码插一行 ——
+  // 否则 QQ 下会同时出现「我喜欢的音乐（无数量）」+「我喜欢 46 首」两条重复。
+  // 勾选值仍用 "fav"（和配置里的写法一致）；别名带上真实 id，兼容之前存过 id 的选择。
+  const fav = pls.find(p => p.kind === "fav");
+  if (fav) rows.push({v: "fav", pid: "fav", n: fav.name || "我喜欢的音乐", c: fav.count, k: "喜欢", aliases: [String(fav.id)]});
+  else rows.push({v: "fav", pid: "fav", n: "我喜欢的音乐", c: "", k: "收藏"});
+  if (PL.daily) rows.push({v: "daily", pid: "daily", n: "每日推荐", c: "", k: "推荐"});
+  for (const p of pls) {
+    if (p === fav) continue;
+    rows.push({v: p.id, pid: p.id, n: p.name, c: p.count, k: kindName[p.kind] || p.kind});
+  }
+  const known = new Set(rows.map(r => r.v));
+  let stale = 0;
+  for (const t of (PL.selected || [])) {
+    if (known.has(t)) continue;
+    rows.push({v: t, pid: t, n: t, c: "", k: "其他账号", stale: true});
+    stale++;
+  }
+  PL._stale = stale;
+  e.list.innerHTML = rows.map(r => plRowHtml(r, sel, pfx)).join("");
+  // 重新渲染后恢复展开状态
+  for (const key of PL_OPEN) {
+    if (key.indexOf(pfx + "-") !== 0) continue;
+    const w = document.getElementById("pls-" + key);
+    if (!w) continue;
+    w.classList.add("on");
+    const b = w.previousElementSibling && w.previousElementSibling.querySelector(".pl-exp");
+    if (b) setExpBtn(b, true);
+    const pid = b && b.dataset.pid;
+    if (pid && PL_SONGS[pid]) renderPlSongs(pid, key);
+  }
+}
+
+function setExpBtn(btn, on) {
+  if (!btn) return;
+  btn.classList.toggle("open", on);
+  const lbl = btn.querySelector(".lbl");
+  if (lbl) lbl.textContent = on ? "收起" : "看歌";
+}
+
+/* 歌单搜索：按歌单名过滤（只隐藏行，不删 DOM —— 勾选 / 看歌展开状态不丢） */
+function applyPlFilter(pfx) {
+  pfx = pfx || "pl";
+  const box = document.getElementById(pfx + "-list");
+  if (!box) return;
+  const inp = document.getElementById(pfx + "-search");
+  const q = ((inp && inp.value) || "").trim();
+  let shown = 0;
+  for (const row of box.querySelectorAll(".plrow")) {
+    const nm = (row.querySelector(".nm") || {}).textContent || "";
+    const hit = !q || fuzzyMatch(nm, q);
+    row.style.display = hit ? "" : "none";
+    const songs = row.nextElementSibling;
+    if (songs && songs.classList && songs.classList.contains("plsongs")) songs.style.display = hit ? "" : "none";
+    if (hit) shown++;
+  }
+  let tip = box.querySelector(".pl-empty");
+  if (q && !shown) {
+    if (!tip) { tip = document.createElement("div"); tip.className = "pl-empty muted small"; tip.style.padding = "10px"; box.appendChild(tip); }
+    tip.textContent = "没有匹配「" + q + "」的歌单";
+  } else if (tip) tip.remove();
+}
+
+async function loadPlaylists(force, pfx) {
+  pfx = pfx || "pl";
+  if (force) {
+    PL_SONGS = {}; PL_OPEN = new Set();
+    const si = document.getElementById(pfx + "-search"); if (si) si.value = "";
+  }
+  const e = plEls(pfx);
+  if (!e.list) return;
+  e.list.innerHTML = '<div class="muted small" style="padding:10px">正在读取歌单…</div>';
+  e.status.textContent = "";
+  try { PL = await api("/api/playlists"); } catch (err) { e.list.innerHTML = ""; e.status.textContent = err.message; return; }
+  if (PL.error) {
+    // 错误显示在列表上方（#pl-status）—— 原来写进 box 又被 renderManualOnly() 立刻覆盖，玩家看不到原因
+    e.status.textContent = PL.error;
+    renderManualOnly(pfx); return;
+  }
+  renderPlaylistRows(pfx);
+  applyPlFilter(pfx);
+  const staleTip = PL._stale ? '；<span class="warn">另有 ' + PL._stale + ' 个之前选的歌单当前账号找不到（已标黄）</span>' : '';
+  e.status.innerHTML = esc("当前音源：" + PL.provider_name + "；共 " + (PL.playlists || []).length + " 个歌单（点「看歌」看歌单里有哪些歌）") + staleTip;
+}
+
+async function togglePlSongs(btn) {
+  const pid = btn.dataset.pid, key = btn.dataset.key;
+  const wrap = document.getElementById("pls-" + key);
+  if (!wrap) return;
+  if (PL_OPEN.has(key)) {
+    PL_OPEN.delete(key); wrap.classList.remove("on"); setExpBtn(btn, false); return;
+  }
+  PL_OPEN.add(key); wrap.classList.add("on"); setExpBtn(btn, true);
+  if (PL_SONGS[pid]) { renderPlSongs(pid, key); return; }
+  PL_SONGS[pid] = {loading: true};
+  renderPlSongs(pid, key);
+  try {
+    const r = await api("/api/playlist_songs?pid=" + encodeURIComponent(pid));
+    PL_SONGS[pid] = r.error ? {error: r.error} : {songs: r.songs || [], count: r.count || 0, truncated: !!r.truncated};
+  } catch (err) { PL_SONGS[pid] = {error: err.message}; }
+  renderPlSongs(pid, key);
+}
+
+function renderPlSongs(pid, key) {
+  const wrap = document.getElementById("pls-" + key);
+  if (!wrap) return;
+  const st = PL_SONGS[pid] || {loading: true};
+  if (st.loading) { wrap.innerHTML = '<div class="pls-tip">正在读取歌单里的歌…</div>'; return; }
+  if (st.error) { wrap.innerHTML = '<div class="pls-tip err">' + esc(st.error) + '</div>'; return; }
+  const songs = st.songs || [];
+  if (!songs.length) { wrap.innerHTML = '<div class="pls-tip">这个歌单是空的</div>'; return; }
+  let h = songs.map((s, i) => '<div class="plsong"><span class="no">' + (i + 1) + '</span>' +
+    '<span class="nm">' + esc(s.name || "（未命名）") + '</span><span class="ar">' + esc(s.artists || "") + '</span></div>').join("");
+  if (st.truncated) h += '<div class="pls-tip">歌单太长，只显示前 ' + songs.length + ' 首（共 ' + st.count + ' 首）</div>';
+  wrap.innerHTML = h;
+}
+
+function renderManualOnly(pfx) {
+  const e = plEls(pfx);
+  if (!e.list) return;
+  const sel = PL ? (PL.selected || []) : [];
+  e.list.innerHTML = sel.map(t => '<div class="plrow"><label class="plmain"><input type="checkbox" class="pl-cb" value="' + esc(t) + '" checked><span class="nm">' + esc(t) + '</span></label></div>').join("");
+}
+async function savePlaylists(pfx, closeAfter) {
+  pfx = pfx || "pl";
+  const box = document.getElementById(pfx + "-list");
+  const vals = box ? [...box.querySelectorAll(".pl-cb:checked")].map(c => c.value) : [];
+  if (!vals.length) { toast("至少选一个歌单来源"); return; }
+  try {
+    const r = await api("/api/playlists", {method: "POST", body: {playlists: vals}});
+    toast("已保存：" + r.changed.join("，") + "；正在把所选歌单的歌加入歌曲池…");
+    await refresh();
+    if (closeAfter) closePlModal();
+    job("sync-all", null, {stay: true});
+  } catch (err) { toast("保存失败：" + err.message); }
+}
+
+/* ---- 歌单来源弹窗（歌曲池里点「歌单来源」直接弹出，不跳页面） ---- */
+function openPlModal() {
+  const m = $("#pl-modal"); if (!m) return;
+  m.classList.add("on");
+  loadPlaylists(false, "plm");
+}
+function closePlModal() { const m = $("#pl-modal"); if (m) m.classList.remove("on"); }
+
 /* ---- 歌曲池 ---- */
+let POOL_SONGS = null;   // /api/pool_songs 的结果（歌曲池里已入库的歌）
+let POOL_SEL = new Set();   // 歌曲列表里勾选的 key（批量删除用）
+let QUALITY_SIG = "", LYR_SIG = "";   // 数据没变不重绘（否则 6 秒轮询会让卡片/分段反复重播动画）
+let POOL_SRC = "all";    // 来源筛选：all / netease / qq / kugou / local
+const SRC_NAME = {netease: "网易云", qq: "QQ 音乐", kugou: "酷狗", local: "自己加的"};
+
+// 歌曲列表显示排版：列表（带封面）/ 网格（默认，一屏更多歌）；记住上次选择（服务端 panel_ui.json）
+let POOL_VIEW = UI0.poolView === "list" ? "list" : "grid";
+function applyPoolView() {
+  const seg = $("#pool-view-seg");
+  if (seg) for (const b of seg.querySelectorAll("button")) b.classList.toggle("on", b.dataset.view === POOL_VIEW);
+  const box = $("#pool-songs");
+  if (box) box.classList.toggle("grid", POOL_VIEW === "grid");
+}
+function setPoolView(v) { POOL_VIEW = v === "grid" ? "grid" : "list"; saveUi({poolView: POOL_VIEW}); applyPoolView(); }
+
+async function loadPoolSongs() {
+  const box = $("#pool-songs");
+  if (!box) return;
+  if (!POOL_SONGS) box.innerHTML = '<div class="muted small" style="padding:10px">正在读取歌曲…</div>';
+  try { POOL_SONGS = await api("/api/pool_songs"); }
+  catch (e) { POOL_SONGS = {songs: [], count: 0, error: e.message}; }
+  renderPoolSourceSeg();
+  renderPoolSongs();
+}
+/* 手动「重新读取」：重新扫描 music 目录 + 歌曲记录，并给出结果提示 */
+async function reloadPoolSongs() {
+  const b = $("#pool-reload-btn");
+  if (b) { b.disabled = true; b.textContent = "读取中…"; }
+  await loadPoolSongs();
+  if (b) { b.disabled = false; b.textContent = "重新读取"; }
+  if (POOL_SONGS && POOL_SONGS.error) toast("读取失败：" + POOL_SONGS.error, 3500);
+  else toast("已重新读取：歌曲池共 " + ((POOL_SONGS && POOL_SONGS.count) || 0) + " 首");
+}
+
+function renderPoolSourceSeg() {
+  const seg = $("#pool-src-seg");
+  if (!seg || !POOL_SONGS) return;
+  const songs = POOL_SONGS.songs || [];
+  const cnt = {all: songs.length};
+  for (const s of songs) cnt[s.source] = (cnt[s.source] || 0) + 1;
+  const items = [["all", "全部"], ["netease", "网易云"], ["qq", "QQ 音乐"], ["kugou", "酷狗"], ["local", "自己加的"]]
+    .filter(x => x[0] === "all" || cnt[x[0]]);
+  if (!items.some(x => x[0] === POOL_SRC)) POOL_SRC = "all";
+  seg.innerHTML = items.map(x => '<button class="' + (POOL_SRC === x[0] ? "on" : "") + '" onclick="setPoolSrc(\'' + x[0] + '\')">' +
+    x[1] + ' ' + (cnt[x[0]] || 0) + '</button>').join("");
+}
+
+function setPoolSrc(s) { POOL_SRC = s; renderPoolSourceSeg(); renderPoolSongs(); }
+
+let POOL_VISIBLE = [];   // 当前筛选 / 搜索后看到的歌（全选只作用于这些）
+function _poolFiltered() {
+  const q = (($("#pool-search") || {}).value || "").trim();
+  const all = (POOL_SONGS && POOL_SONGS.songs) || [];
+  const list = all.filter(s => POOL_SRC === "all" || s.source === POOL_SRC);
+  if (!q) return list;
+  const scored = [];
+  for (const s of list) {
+    const sc = Math.max(
+      fuzzyScore(s.title || "", q),
+      fuzzyScore((s.title || "") + " " + (s.artists || ""), q),
+      fuzzyScore(s.artists || "", q) - 20
+    );
+    if (sc >= 0) scored.push([sc, s]);
+  }
+  scored.sort((a, b) => b[0] - a[0]);
+  return scored.map(x => x[1]);
+}
+function updatePoolSelUi() {
+  const all = (POOL_SONGS && POOL_SONGS.songs) || [];
+  const keys = new Set(all.map(s => s.key));
+  for (const k of [...POOL_SEL]) if (!keys.has(k)) POOL_SEL.delete(k);   // 已不在池里的清掉
+  const vis = POOL_VISIBLE || [];
+  const visSel = vis.filter(s => POOL_SEL.has(s.key)).length;
+  const cb = $("#pool-selall");
+  if (cb) {
+    cb.disabled = !vis.length;
+    cb.checked = vis.length > 0 && visSel === vis.length;
+    cb.indeterminate = visSel > 0 && visSel < vis.length;
+  }
+  const cnt = $("#pool-selcount");
+  if (cnt) cnt.textContent = POOL_SEL.size ? ("已选 " + POOL_SEL.size + " 首" + (POOL_SEL.size !== visSel ? "（当前列表 " + visSel + " 首）" : "")) : "点歌或勾选复选框可多选";
+  const b = $("#pool-selbtn");
+  if (b) { b.disabled = false; b.style.display = POOL_SEL.size ? "" : "none"; b.textContent = "批量删除（" + POOL_SEL.size + "）"; }
+  const c = $("#pool-selclear");
+  if (c) c.style.display = POOL_SEL.size ? "" : "none";
+}
+function togglePoolSel(cb) {
+  const k = cb.dataset.key;
+  if (cb.checked) POOL_SEL.add(k); else POOL_SEL.delete(k);
+  const row = cb.closest(".songrow"); if (row) row.classList.toggle("sel", cb.checked);
+  updatePoolSelUi();
+}
+function togglePoolSelAll(cb) {
+  for (const s of (POOL_VISIBLE || [])) { if (cb.checked) POOL_SEL.add(s.key); else POOL_SEL.delete(s.key); }
+  renderPoolSongs();
+}
+function clearPoolSel() { POOL_SEL.clear(); renderPoolSongs(); }
+function renderPoolSongs() {
+  const box = $("#pool-songs");
+  if (!box || !POOL_SONGS) return;
+  applyPoolView();
+  if (POOL_SONGS.error) { box.innerHTML = '<div class="muted small" style="padding:10px">' + esc(POOL_SONGS.error) + '</div>'; updatePoolSelUi(); return; }
+  const all = POOL_SONGS.songs || [];
+  const songs = _poolFiltered();
+  POOL_VISIBLE = songs;
+  updatePoolSelUi();
+  if (!songs.length) {
+    if (all.length) {
+      box.innerHTML = '<div class="muted small" style="padding:10px">没有匹配的歌曲</div>';
+    } else {
+      box.innerHTML = '<div class="pool-empty">' +
+        '<div class="pe-t">歌曲池是空的</div>' +
+        '<div class="pe-s">点「歌单来源」勾选歌单并保存，或者把歌直接拖进 music 文件夹。</div>' +
+        '<div class="row"><button class="btn primary sm" onclick="openPlModal()">去歌单来源</button>' +
+        '<button class="btn tonal sm" onclick="openDir(\'music\')">打开 music 文件夹</button></div>' +
+        '</div>';
+    }
+    return;
+  }
+  box.innerHTML = songs.map(s => {
+    const on = POOL_SEL.has(s.key);
+    return '<label class="songrow' + (on ? " sel" : "") + '" title="点击选中 / 取消">' +
+      '<input type="checkbox" class="scb-cb" data-key="' + esc(s.key) + '"' + (on ? " checked" : "") + ' onchange="togglePoolSel(this)">' +
+      '<div class="scover"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V6.5l9-2v11"/><circle cx="6.8" cy="18" r="2.6"/><circle cx="15.8" cy="15.5" r="2.6"/></svg></div><div class="smain">' +
+      '<div class="stitle">' + esc(s.title || "（未命名）") + '</div>' +
+      '<div class="smeta">' + esc(s.artists || "未知歌手") +
+      '<span class="src src-' + esc(s.source) + '">' + esc(SRC_NAME[s.source] || s.source) + '</span>' +
+      (s.mb ? ' · ' + s.mb + ' MB' : '') + '</div></div></label>';
+  }).join("");
+}
+async function deletePoolSongs() {
+  const keys = [...POOL_SEL];
+  if (!keys.length) { toast("先勾选要删除的歌"); return; }
+  const ok = await confirmDialog({
+    title: "删除选中的 " + keys.length + " 首歌？",
+    name: keys.length <= 3 ? keys.map(k => { const s = (POOL_SONGS.songs || []).find(x => x.key === k); return s ? (s.title + (s.artists ? " - " + s.artists : "")) : k; }).join("\n") : "",
+    desc: "会直接删除本地音频文件（不可恢复）。",
+    okText: "删除 " + keys.length + " 首",
+  });
+  if (!ok) return;
+  const b = $("#pool-selbtn");
+  if (b) { b.disabled = true; b.textContent = "删除中…"; }
+  try {
+    const r = await api("/api/pool/delete_batch", {method: "POST", body: {keys: keys}});
+    toast("已删除 " + (r.count || keys.length) + " 首" + (r.skipped ? "（" + r.skipped + " 首已不在池里）" : ""));
+    POOL_SEL.clear();
+    await Promise.all([loadPoolSongs(), refresh()]);
+  } catch (e) {
+    toast("批量删除失败：" + e.message, 3500);
+    updatePoolSelUi();
+  }
+}
+
+/* ---- 快捷操作（概览）：用户可自定义放哪些，最多 6 个；存服务端 panel_ui.json（跨端口/重启记住） ---- */
+const QA_MAX = 6;
+const QA_SVG = {
+  playlists: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h11M4 12h11M4 17h7"/><circle cx="18.5" cy="16" r="2.5"/><path d="M21 16V8"/></svg>',
+  launch: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M7 5.5v13l11-6.5-11-6.5Z"/></svg>',
+  music: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/></svg>',
+  pool: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 7l8 4 8-4-8-4Z"/><path d="m4 12 8 4 8-4M4 17l8 4 8-4"/></svg>',
+  jobs: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6h14M5 10h14M5 14h9M5 18h6"/></svg>',
+  lyrics: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6h14M5 11h10M5 16h8"/><circle cx="17" cy="17" r="2"/><path d="M19 17v-5"/></svg>',
+  accounts: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4.5 20c1.2-3.6 4-5.5 7.5-5.5s6.3 1.9 7.5 5.5"/></svg>',
+  tools: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 6.5a4 4 0 0 0-5.4 5.4L4 17l3 3 5.1-5.1a4 4 0 0 0 5.4-5.4l-2.3 2.3-2.5-2.5 2.3-2.3Z"/></svg>',
+  install: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v10M8 10l4 4 4-4M5 19h14"/></svg>',
+  logs: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6h14M5 10h14M5 14h9M5 18h6"/></svg>',
+  theme: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7z"/></svg>',
+  about: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5"/><circle cx="12" cy="7.8" r="1" fill="currentColor" stroke="none"/></svg>'
+};
+const QA_DEFS = [
+  {id: "playlists", label: "歌单来源", run: "go('settings','playlists')"},
+  {id: "launch", label: "启动游戏", run: "job('launch')"},
+  {id: "music", label: "打开 music 文件夹", run: "openDir('music')"},
+  {id: "pool", label: "歌曲池", run: "go('pool')"},
+  {id: "jobs", label: "任务输出", run: "go('jobs')"},
+  {id: "lyrics", label: "歌词", run: "go('settings','lyrics')"},
+  {id: "accounts", label: "账号与音源", run: "go('settings','accounts')"},
+  {id: "tools", label: "工具", run: "go('settings','tools')"},
+  {id: "install", label: "一键安装 / 更新", run: "job('first-install')"},
+  {id: "logs", label: "日志与文件夹", run: "openLogs()"},
+  {id: "theme", label: "切换深色 / 浅色", run: "toggleTheme()"},
+  {id: "about", label: "关于", run: "go('about')"}
+];
+const QA_DEFAULT = ["playlists", "launch", "music"];
+let QA_LIST = QA_DEFAULT.slice();
+let QA_EDIT = false;
+if (Array.isArray(UI0.quickActions)) {
+  const seen = new Set();
+  QA_LIST = UI0.quickActions.filter(x => { if (!QA_DEFS.some(d => d.id === x) || seen.has(x)) return false; seen.add(x); return true; }).slice(0, QA_MAX);
+}
+function qaDef(id) { return QA_DEFS.find(d => d.id === id); }
+function qaSave() { saveUi({quickActions: QA_LIST}); }
+function qaCloseDrop() { const d = $("#qbar-drop"); if (d) { d.classList.remove("on"); d.innerHTML = ""; } }
+function renderQaDrop() {
+  const d = $("#qbar-drop"); if (!d) return;
+  const left = QA_DEFS.filter(x => !QA_LIST.includes(x.id));
+  if (!left.length) { d.innerHTML = '<div class="qbar-drop-tip">所有快捷操作都已经放上去了</div>'; return; }
+  d.innerHTML = left.map(x => '<button onclick="qaAdd(\'' + x.id + '\')">' + QA_SVG[x.id] + '<span>' + esc(x.label) + '</span></button>').join("");
+}
+function renderQuickbar() {
+  const box = $("#qbar-items"); if (!box) return;
+  const bar = $("#quickbar"); if (bar) bar.classList.toggle("editing", QA_EDIT);
+  const eb = $("#qbar-edit"), et = $("#qbar-edit-t");
+  if (eb) eb.classList.toggle("on", QA_EDIT);
+  if (et) et.textContent = QA_EDIT ? "完成" : "自定义";
+  let h = "";
+  QA_LIST.forEach((id, i) => {
+    const d = qaDef(id); if (!d) return;
+    h += '<span class="qbar-item"><button class="qbtn' + (i === 0 ? " primary" : "") + '" onclick="' + d.run + '" title="' + esc(d.label) + '">' + QA_SVG[d.id] + '<span>' + esc(d.label) + '</span></button>' +
+      (QA_EDIT ? '<button class="qbar-x" title="移除" onclick="qaRemove(\'' + d.id + '\')"><svg viewBox="0 0 12 12"><path d="M2.5 6h7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>' : '') +
+      '</span>';
+  });
+  if (QA_EDIT) {
+    const full = QA_LIST.length >= QA_MAX;
+    h += '<button class="qbar-add" onclick="qaToggleDrop()"' + (full ? ' disabled title="最多 ' + QA_MAX + ' 个，先移除一个再添加"' : '') + '>' +
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>' + (full ? "最多 " + QA_MAX + " 个" : "添加") + '</button>';
+  }
+  box.innerHTML = h;
+  const d = $("#qbar-drop");
+  if (!QA_EDIT) qaCloseDrop();
+  else if (d && d.classList.contains("on")) renderQaDrop();
+}
+function qaRemove(id) {
+  QA_LIST = QA_LIST.filter(x => x !== id);
+  qaSave(); renderQuickbar();
+  const d = $("#qbar-drop"); if (d && d.classList.contains("on")) renderQaDrop();
+}
+function qaAdd(id) {
+  if (QA_LIST.length >= QA_MAX || QA_LIST.includes(id)) return;
+  QA_LIST.push(id); qaSave(); renderQuickbar();
+  if (QA_LIST.length >= QA_MAX) qaCloseDrop(); else renderQaDrop();
+}
+function qaToggleDrop() {
+  const d = $("#qbar-drop"); if (!d) return;
+  if (d.classList.contains("on")) { qaCloseDrop(); return; }
+  if (QA_LIST.length >= QA_MAX) { toast("最多放 " + QA_MAX + " 个快捷操作，先移除一个再添加"); return; }
+  renderQaDrop(); d.classList.add("on");
+}
+function toggleQbarEdit() {
+  QA_EDIT = !QA_EDIT;
+  if (!QA_EDIT) qaCloseDrop();
+  renderQuickbar();
+}
+
+/* ---- 页面内确认弹窗（替代原生 confirm：没有「127.0.0.1 显示」标题，可勾选不再提示） ---- */
+let CF_RESOLVE = null;
+let UI_NOASK = Object.assign({}, UI0.noask || {});
+function confirmDialog(opt) {
+  opt = opt || {};
+  const noask = opt.noAskKey || "";
+  if (noask && UI_NOASK[noask] === 1) return Promise.resolve(true);
+  const m = $("#confirm-modal");
+  m.dataset.key = noask;
+  $("#cf-title").textContent = opt.title || "确认";
+  $("#cf-name").textContent = opt.name || "";
+  $("#cf-name").style.display = opt.name ? "" : "none";
+  $("#cf-desc").textContent = opt.desc || "";
+  $("#cf-ok").textContent = opt.okText || "确定";
+  $("#cf-cancel").textContent = opt.cancelText || "取消";
+  const chk = $("#cf-noask");
+  chk.checked = false;
+  chk.parentElement.style.display = noask ? "" : "none";
+  m.classList.add("on");
+  return new Promise(res => { CF_RESOLVE = res; });
+}
+function cfClose(ok) {
+  const m = $("#confirm-modal");
+  const key = m.dataset.key || "";
+  if (ok && key && $("#cf-noask").checked) {
+    UI_NOASK[key] = 1;
+    saveUi({noask: UI_NOASK});
+  }
+  m.classList.remove("on");
+  const r = CF_RESOLVE; CF_RESOLVE = null;
+  if (r) r(!!ok);
+}
+
 function renderPool() {
   const p = ST.pool;
-  if (!p) { $("#pool-stats").innerHTML = '<div class="muted small">还没找到 music 目录</div>'; return; }
-  $("#pool-path").textContent = ST.music_dir || "";
-  const items = [
-    ["歌曲数量", p.count + ' <small>/ ' + p.cap + ' 首</small>'],
-    ["磁盘音频", p.disk + ' <small>首</small>'],
-    ["占用空间", p.mb + ' <small>MB</small>'],
-    ["自己加的", p.mine + ' <small>首（不参与换血）</small>'],
-    ["可找回", p.removed_count + ' <small>首 / ' + p.removed_trays + ' 批</small>'],
-    ["removed-music", p.removed_mb + ' <small>MB</small>'],
-  ];
-  $("#pool-stats").innerHTML = items.map(x => '<div class="stat"><div class="k">' + x[0] + '</div><div class="v">' + x[1] + '</div></div>').join("");
-  const sel = $("#quality");
-  if (!sel.options.length) {
-    sel.innerHTML = (ST.qualities || []).map(q => '<option value="' + q[0] + '">' + q[1] + '</option>').join("");
+  if (!p) return;
+  const pp = $("#pool-path"); if (pp) pp.textContent = ST.music_dir || "";
+  const seg = $("#quality-seg");
+  if (seg) {
+    const cur = (ST.prefs && ST.prefs.quality) || "exhigh";
+    const qsig = cur + "|" + JSON.stringify(ST.qualities || []);
+    if (qsig !== QUALITY_SIG) {
+      QUALITY_SIG = qsig;
+      seg.innerHTML = (ST.qualities || []).map(q => '<button class="' + (q[0] === cur ? "on" : "") + '" onclick="setQuality(\'' + q[0] + '\')">' + esc(q[1]) + '</button>').join("");
+    }
   }
-  sel.value = (ST.prefs && ST.prefs.quality) || "exhigh";
-  const pn = $("#pool-n");
-  if (document.activeElement !== pn) pn.value = p.cap;
-  $("#job-name").textContent = ST.job && ST.job.running ? ("运行中：" + ST.job.name) : "";
+  if (!JOB_POLL) updateJobUI(ST.job);
 }
 async function setQuality(q) {
   try { await api("/api/settings", {method: "POST", body: {quality: q}}); toast("音质已设为 " + q); await refresh(); }
   catch (e) { toast("设置失败：" + e.message); }
 }
-function resizePool() {
-  const n = parseInt($("#pool-n").value, 10);
-  if (!(n >= 1 && n <= 5000)) { toast("数量必须在 1~5000 之间"); return; }
-  const cur = ST.pool ? ST.pool.count : 0;
-  if (n < cur && !confirm("新上限 " + n + " 小于当前 " + cur + " 首，会把最旧的 " + (cur - n) + " 首移到 removed-music（可找回）。继续？")) return;
-  job("resize", {pool: n});
-}
-function wipePool() {
-  if (!confirm("确定清空歌曲池？\n\nmusic 里的音频会移到 removed-music（不硬删，可用「找回最近一批」找回），同时清空已播放记录。")) return;
-  job("wipe");
+async function wipePool() {
+  const p = ST && ST.pool ? ST.pool : {};
+  const cnt = p.count || 0;
+  const ok = await confirmDialog({
+    title: "清空歌曲池？",
+    name: cnt ? (cnt + " 首" + (p.mb != null ? " · " + fmtMB(p.mb) : "")) : "",
+    desc: "会直接删除 music 里的全部音频文件（不可恢复），并清空播放记录。",
+    okText: "清空歌曲池",
+  });
+  if (!ok) return;
+  job("wipe", null, {stay: true});
 }
 
 /* ---- 歌词 ---- */
 async function loadLyricsInfo() {
   let li;
   try { li = await api("/api/lyrics-info"); } catch (e) { return; }
-  let h = '<div class="stat"><div class="k">歌词缓存</div><div class="v">' + li.cache + ' <small>首</small></div></div>';
+  const box = $("#lyr-stats"); if (!box) return;
+  const lsig = JSON.stringify(li);
+  if (lsig === LYR_SIG) return;   // 数据没变不重绘（避免轮询重播动画）
+  LYR_SIG = lsig;
+  let h = '<div class="stat"><div class="k">当前歌曲池</div><div class="v">' + li.pool + ' <small>首</small></div></div>';
+  h += '<div class="stat"><div class="k">有歌词</div><div class="v">' + li.with_lyrics + ' <small>/ ' + li.pool + ' 首</small></div></div>';
   for (const r of (li.libs || [])) {
-    h += '<div class="stat"><div class="k">' + esc(r.root) + '</div><div class="v">' + (r.lib_bytes ? (r.lib_bytes / 1024).toFixed(0) + ' <small>KB 库</small>' : '<small>未生成</small>') +
+    const base = String(r.root || "").split(/[\\/]/).filter(Boolean).pop() || "歌词库";
+    h += '<div class="stat" title="' + esc(r.root) + '"><div class="k">歌词库（' + esc(base) + '）</div><div class="v">' + (r.lib_bytes ? (r.lib_bytes / 1024).toFixed(0) + ' <small>KB 库</small>' : '<small>未生成</small>') +
          ' · ' + r.png + ' <small>张图</small></div></div>';
   }
-  $("#lyr-stats").innerHTML = h;
+  box.innerHTML = h;
+  const note = $("#lyr-cache-note");
+  if (note) note.textContent = "歌词缓存（历史累计）：" + li.cache + " 首 —— 包含以前下载过、现在已经删掉的歌，不用管；游戏里只看上面的「有歌词」。";
 }
 function refetchLyrics() {
   const kw = $("#lyr-kw").value.trim();
@@ -1230,52 +3120,223 @@ function refetchLyrics() {
 }
 
 /* ---- 工具 ---- */
+function _ico(svg) { return '<span class="ico-bubble">' + svg + '</span>'; }
 function renderEnv() {
-  const el = $("#env-info");
-  const lines = [];
-  lines.push("版本：v" + ST.version);
-  lines.push("VODKA runner：" + ((ST.runners || []).join("；") || "（未找到）"));
-  lines.push("music 目录：" + (ST.music_dir || "（未找到）"));
-  lines.push("Python：" + "（面板进程）");
-  el.innerHTML = lines.map(esc).join("<br>");
+  const el = $("#about-rows");
+  if (!el || !ST) return;
+  const acc = (ST.accounts || {})[ST.provider];
+  const pool = ST.pool || {};
+  const rows = [];
+  rows.push([_ico('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 7v6c0 4.6 3.2 7.8 8 9 4.8-1.2 8-4.4 8-9V7l-8-4Z"/><path d="m8.5 12 2.4 2.4 4.6-5"/></svg>'),
+    'GTA6云电台 v' + esc(ST.version), 'GTA6 电台自定义 Mod · 网易云音乐 / QQ 音乐 / 酷狗音乐']);
+  rows.push([_ico('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v10.5"/><circle cx="8.5" cy="16" r="3.2"/><path d="M12 7.5 18 6v8"/><circle cx="15.2" cy="14.2" r="2.8"/></svg>'),
+    '当前音源：' + esc(ST.provider_name || "—"),
+    acc ? ('已登录 · ' + esc(acc.nickname || ("UID " + acc.uid))) : '未登录（在顶栏音源按钮或「设置 › 账号与音源」里切换 / 登录）']);
+  rows.push([_ico('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/></svg>'),
+    'VODKA 启动器目录', ((ST.runners || []).join("；") || "（未找到）")]);
+  rows.push([_ico('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V6.5l9-2v11"/><circle cx="6.8" cy="18" r="2.6"/><circle cx="15.8" cy="15.5" r="2.6"/></svg>'),
+    'music 目录', (ST.music_dir || "（未找到）") + (pool.count != null ? (" · " + pool.count + " / " + pool.cap + " 首 · " + pool.mb + " MB") : "")]);
+  rows.push([_ico('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6 3 12l5 6M16 6l5 6-5 6M13.5 4l-3 16"/></svg>'),
+    'Python ' + esc(ST.python || "—"),
+    ST.deps_ok ? '依赖齐全（requests / mutagen / cryptography / pillow / qrcode）' : '缺少部分依赖 —— 到「设置 › 工具」点「一键安装 / 更新」会自动补装']);
+  el.innerHTML = rows.map(r => '<div class="grow">' + r[0] + '<div class="gmain"><div class="gt">' + r[1] + '</div><div class="gs">' + esc(r[2]) + '</div></div></div>').join("");
 }
 async function openDir(which) {
   try { await api("/api/open", {method: "POST", body: {which}}); }
   catch (e) { toast(e.message); }
 }
 async function loadLog() {
-  const name = $("#log-sel").value;
+  const sel = $("#log-sel"), view = $("#logview");
+  if (!sel || !view) return;
+  const name = sel.value;
   try {
     const r = await api("/api/log?name=" + encodeURIComponent(name));
-    $("#logview").textContent = r.text || "（空）";
-    $("#logview").scrollTop = $("#logview").scrollHeight;
+    view.textContent = r.text || "（这个日志还没有内容）";
+    view.scrollTop = view.scrollHeight;
   } catch (e) { toast(e.message); }
 }
 
+/* ---- 右下角任务状态提示（自动淡入淡出；点一下进任务输出页） ---- */
+let JOBPILL_T = null;
+function showJobPill(state, text, ms) {
+  const el = $("#jobpill"); if (!el) return;
+  el.className = "jobpill on" + (state ? " " + state : "");
+  const dot = $("#jobpill-dot"); if (dot) dot.className = "jdot" + (state ? " " + state : "");
+  const tx = $("#jobpill-text"); if (tx) tx.textContent = text || "";
+  clearTimeout(JOBPILL_T);
+  JOBPILL_T = setTimeout(hideJobPill, ms || 4500);
+}
+function hideJobPill() {
+  clearTimeout(JOBPILL_T); JOBPILL_T = null;
+  const el = $("#jobpill"); if (el) el.classList.remove("on");
+}
+function jobPillGo() { hideJobPill(); go("jobs"); }
+
 /* ---- 任务 ---- */
-async function job(action, params) {
+async function job(action, params, opts) {
+  opts = opts || {};
   if (action === "sync" && ST && ST.pool && ST.pool.count > ST.pool.cap) {
-    if (!confirm("当前 " + ST.pool.count + " 首超过上限 " + ST.pool.cap + " 首，同步会先把最旧的 " + (ST.pool.count - ST.pool.cap) + " 首移到 removed-music（可找回）。继续？")) return;
-  }
-  if (action === "rotate") {
-    if (!confirm("换一批：把最旧的若干首移到 removed-music，再从歌单补同样多的新歌（可找回）。继续？")) return;
-  }
-  if (action === "restore-all") {
-    if (!confirm("把 removed-music 里的歌全部搬回 music（可能让池子超过上限）。继续？")) return;
+    const ok = await confirmDialog({
+      title: "歌曲池超过上限",
+      name: ST.pool.count + " 首 → 上限 " + ST.pool.cap + " 首",
+      desc: "会先把最旧的 " + (ST.pool.count - ST.pool.cap) + " 首从歌曲池删除（不可恢复）。",
+      okText: "继续同步",
+    });
+    if (!ok) return;
   }
   try {
     const r = await api("/api/job/start", {method: "POST", body: {action, params: params || {}}});
     JOB_ID = r.id; JOB_OFFSET = 0;
+    updateJobUI({name: r.name, running: true});
     setJobLogs("（" + r.name + " 启动中…）\n");
     clearInterval(JOB_POLL); JOB_POLL = setInterval(pollJob, 600); pollJob();
+    if (!opts.stay) go("jobs");
+    showJobPill("run", r.name + " · 运行中", 4000);
   } catch (e) { toast(e.message, 3500); }
 }
 function setJobLogs(text) {
-  for (const id of ["#joblog", "#joblog-2", "#joblog-3"]) {
-    const el = document.querySelector(id); if (el) { el.textContent = text; el.scrollTop = el.scrollHeight; }
+  JOB_LOG_LINES.length = 0;
+  const el = $("#joblog");
+  if (el) { el.innerHTML = '<span class="jl dim">' + esc(text) + '</span>'; el.scrollTop = el.scrollHeight; }
+}
+/* 任务输出分色：按行内容归类（步骤 / 操作 / 成功 / 提示 / 失败 / 异常 / 跳过 / 分隔线），时间戳弱化显示 */
+const JOB_LOG_LINES = [];   // 当前显示在页面上的行（前端缓存）
+const OPS_LINES = [];       // 面板直接操作记录（后端 OPLOG：删歌 / 改音质 / 保存歌单 / 登录…）
+const LOCAL_LINES = [];     // 面板自己记的异常行（接口报错 / 脚本报错），重绘时追加在任务输出后面
+const BUG_SEEN = {text: "", t: 0};
+function jobLineHtml(line) {
+  const s = String(line == null ? "" : line);
+  let ts = "", rest = s;
+  const m = /^(\d{2}:\d{2}:\d{2})\s(.*)$/.exec(s);
+  if (m) { ts = m[1]; rest = m[2]; }
+  const t = rest.trim();
+  let cls = "";
+  if (/^▶\s/.test(t)) cls = "step";
+  else if (/^■\s/.test(t)) cls = /退出码 0/.test(t) ? "ok" : "err";
+  else if (/^\[异常\]/.test(t)) cls = "bug";
+  else if (/^\[操作\]/.test(t)) cls = "op";
+  else if (/^\[错误\]|^\[失败\]/.test(t)) cls = "err";
+  else if (/^\[提示\]|^\[注意\]/.test(t)) cls = "warn";
+  else if (/Traceback|Exception|Error\b|错误|失败|出错了|没成功|无法|不存在|超时|未完成/.test(t)) cls = "err";
+  else if (/⚠|没填满|警告|可能未登录/.test(t)) cls = "warn";
+  else if (/完成|成功|已同步|已保存|已就绪|已复用|已切换|已把|已删除|已设为|✓/.test(t)) cls = "ok";
+  else if (/跳过|^[=\-]{8,}$/.test(t)) cls = "dim";
+  return '<span class="jl' + (cls ? " " + cls : "") + '">' + (ts ? '<span class="jl-ts">' + ts + '</span> ' : "") + esc(rest) + '</span>';
+}
+function renderJobLog(lines, placeholder) {
+  const el = $("#joblog"); if (!el) return;
+  JOB_LOG_LINES.length = 0;
+  const all = (lines || []).slice();
+  if (all.length || OPS_LINES.length || LOCAL_LINES.length) {
+    JOB_LOG_LINES.push(...all, ...OPS_LINES, ...LOCAL_LINES);
+    el.innerHTML = JOB_LOG_LINES.map(jobLineHtml).join("\n");
+  } else {
+    el.innerHTML = '<span class="jl dim">' + esc(placeholder || "（还没有运行任务）") + '</span>';
   }
-  const nm = "运行中";
-  for (const id of ["#job-name", "#job-name-2", "#job-name-3"]) { const el = document.querySelector(id); if (el) el.textContent = nm; }
+  el.scrollTop = el.scrollHeight;
+}
+function appendJobLog(lines) {
+  const el = $("#joblog"); if (!el || !lines || !lines.length) return;
+  const first = JOB_LOG_LINES.length === 0;
+  JOB_LOG_LINES.push(...lines);
+  if (first) el.innerHTML = "";
+  el.insertAdjacentHTML("beforeend", (first ? "" : "\n") + lines.map(jobLineHtml).join("\n"));
+  el.scrollTop = el.scrollHeight;
+}
+function reportBug(msg) {
+  const text = String(msg == null ? "" : msg).trim();
+  if (!text) return;
+  const now = Date.now();
+  if (text === BUG_SEEN.text && now - BUG_SEEN.t < 10000) return;   // 同样的报错 10 秒内不重复记
+  BUG_SEEN.text = text; BUG_SEEN.t = now;
+  const line = "[异常] " + text;
+  if (LOCAL_LINES.length >= 200) LOCAL_LINES.shift();
+  LOCAL_LINES.push(line);
+  appendJobLog([line]);
+}
+window.addEventListener("error", (e) => {
+  const m = (e && (e.message || (e.error && e.error.message))) || "未知错误";
+  reportBug("脚本出错：" + m + (e && e.lineno ? "（第 " + e.lineno + " 行）" : ""));
+});
+window.addEventListener("unhandledrejection", (e) => {
+  const r = e && e.reason;
+  if (r && r._reported) return;
+  reportBug("脚本出错：" + ((r && r.message) || r || "未知错误"));
+});
+function updateJobUI(j) {
+  updatePoolSyncHint(j);
+  const has = !!(j && j.name);
+  const cls = !has ? "" : (j.running ? " run" : (j.code === 0 ? " ok" : " bad"));
+  const dot = $("#job-dot");
+  if (dot) {
+    // 卡片上的点只在运行中显示（蓝色脉冲）；完成 / 失败后副标题文字已说明，不再留永远不灭的绿点
+    dot.className = "jdot" + (has && j.running ? " run" : "");
+    dot.style.display = (has && j.running) ? "" : "none";
+  }
+  const nd = $("#nav-job-dot");
+  if (nd) {
+    // 导航上的点 = 未读结果：运行中蓝色脉冲；完成 / 失败后绿 / 红点，进「任务输出」页看过一次就消失
+    let show = false;
+    if (has) {
+      if (j.running) show = TAB !== "jobs";
+      else show = TAB !== "jobs" && j.id !== JOB_SEEN_ID;
+    }
+    nd.className = "nav-dot" + (show ? " on" + cls : "");
+  }
+  const ti = $("#job-title"), sub = $("#job-sub");
+  if (!ti || !sub) return;
+  if (!has) {
+    ti.textContent = "还没有运行过任务";
+    sub.textContent = "点「一键安装 / 更新」「启动游戏」或删歌等操作后，输出会显示在这里";
+  } else if (j.running) {
+    ti.textContent = j.name;
+    sub.textContent = "运行中…（可以切到别的页面，完成后会提示）";
+  } else if (j.code === 0) {
+    ti.textContent = j.name;
+    sub.textContent = "最近一次任务 · 已完成";
+  } else {
+    ti.textContent = j.name;
+    sub.textContent = "最近一次任务 · 没成功" + (j.code != null ? "（退出码 " + j.code + "）" : "");
+  }
+}
+function updatePoolSyncHint(j) {
+  const el = $("#pool-sync-hint"); if (!el) return;
+  const on = !!(j && j.running && j.name);
+  el.style.display = on ? "" : "none";
+  if (on) {
+    const tx = $("#pool-sync-text");
+    if (tx) {
+      const nm = String(j.name || "任务");
+      if (/同步|歌单/.test(nm)) {
+        const n = (POOL_SONGS && POOL_SONGS.songs) ? POOL_SONGS.songs.length : 0;
+        tx.textContent = "正在同步歌曲（已加入 " + n + " 首，完成后自动刷新）…";
+      } else {
+        tx.textContent = "正在执行：" + nm + "（完成后自动刷新）…";
+      }
+    }
+  }
+}
+function markJobSeen(j) {
+  j = j || {};
+  const id = (j.id != null ? j.id : JOB_ID);
+  if (id > 0 && id !== JOB_SEEN_ID) {
+    JOB_SEEN_ID = id;
+    try { sessionStorage.setItem("nr.jobSeen", String(id)); } catch (e) {}
+  }
+  updateJobUI(j);
+}
+async function attachJob() {
+  let j;
+  try { j = await api("/api/job?since=0"); } catch (e) { return; }
+  JOB_ID = j.id; JOB_OFFSET = j.total;
+  OPS_LINES.length = 0;
+  if (Array.isArray(j.ops)) OPS_LINES.push(...j.ops);
+  if (TAB === "jobs" && !j.running && j.id > 0) markJobSeen(j); else updateJobUI(j);
+  renderJobLog(j.lines || [], j.name ? "（这个任务还没有输出）" : "（还没有运行任务）");
+  if (j.running && !JOB_POLL) {
+    clearInterval(JOB_POLL); JOB_POLL = setInterval(pollJob, 600);
+    if (TAB !== "jobs") showJobPill("run", j.name + " · 运行中", 4000);
+  }
 }
 async function pollJob() {
   let j;
@@ -1283,44 +3344,463 @@ async function pollJob() {
   if (j.id !== JOB_ID) { clearInterval(JOB_POLL); JOB_POLL = null; return; }
   if (j.lines && j.lines.length) {
     JOB_OFFSET = j.total;
-    for (const id of ["#joblog", "#joblog-2", "#joblog-3"]) {
-      const el = document.querySelector(id); if (!el) continue;
-      if (el.textContent.indexOf("启动中…") >= 0 || el.textContent.indexOf("还没有运行任务") >= 0) el.textContent = "";
-      el.textContent += j.lines.join("\n") + "\n";
-      el.scrollTop = el.scrollHeight;
-    }
+    appendJobLog(j.lines);
   }
-  for (const id of ["#job-name", "#job-name-2", "#job-name-3"]) {
-    const el = document.querySelector(id);
-    if (el) el.textContent = (j.running ? "运行中：" : "最近：") + j.name + (j.running ? "" : (j.code === 0 ? "（成功）" : "（失败，退出码 " + j.code + "）"));
+  if (Array.isArray(j.ops) && j.ops.length !== OPS_LINES.length) {
+    const add = j.ops.slice(OPS_LINES.length);
+    OPS_LINES.length = 0; OPS_LINES.push(...j.ops);
+    if (add.length) appendJobLog(add);
   }
+  updateJobUI(j);
+  if (j.running && TAB === "pool") {
+    POOL_LIVE_N += 1;
+    if (POOL_LIVE_N % 5 === 0) loadPoolSongs();
+  } else {
+    POOL_LIVE_N = 0;
+  }
+  if (j.done && TAB === "jobs" && j.id > 0) markJobSeen(j);
   if (j.done) {
     clearInterval(JOB_POLL); JOB_POLL = null;
-    toast(j.code === 0 ? ("完成：" + j.name) : ("没成功：" + j.name + "（退出码 " + j.code + "）"), 4000);
+    const el = $("#joblog");
+    if (el && !JOB_LOG_LINES.length && el.textContent.indexOf("启动中…") >= 0) el.innerHTML = '<span class="jl dim">（这个任务没有输出）</span>';
+    showJobPill(j.code === 0 ? "ok" : "bad", j.name + (j.code === 0 ? " · 完成" : " · 失败（退出码 " + j.code + "）"), j.code === 0 ? 5000 : 9000);
     await refresh();
-    if (TAB === "lyrics") loadLyricsInfo();
-    if (TAB === "playlists") loadPlaylists();
+    if (TAB === "overview") loadOverview();
+    if (TAB === "settings" && SUB === "lyrics") loadLyricsInfo();
+    if (TAB === "settings" && SUB === "playlists") loadPlaylists();
+    if (TAB === "pool") loadPoolSongs();
   }
 }
 
-/* ---- 页签 ---- */
-function go(tab) {
+/* ---- 导航（概览 / 歌曲池 / 设置[二级：账号与音源 / 歌单来源 / 歌词 / 工具]） ---- */
+function go(tab, sub) {
+  // 兼容旧页签名 / 旧 hash（#accounts #playlists #lyrics #tools → 设置里的二级页）
+  if (["accounts", "playlists", "lyrics", "tools"].includes(tab)) { sub = tab; tab = "settings"; }
+  if (tab === "settings") { SUB = sub || SUB || "accounts"; }
   TAB = tab;
-  for (const b of document.querySelectorAll("nav button")) b.classList.toggle("on", b.dataset.tab === tab);
-  for (const s of document.querySelectorAll("section")) s.classList.toggle("hide", s.id !== "tab-" + tab);
-  if (tab === "playlists") loadPlaylists();
-  if (tab === "lyrics") loadLyricsInfo();
-  if (tab === "tools") renderEnv();
-  if (tab === "pool") { const j = document.querySelector("#joblog"); if (j) j.scrollTop = j.scrollHeight; }
+  for (const b of document.querySelectorAll(".nav-item")) b.classList.toggle("on", b.dataset.tab === tab);
+  { const ab = $("#about-btn"); if (ab) ab.classList.toggle("on", tab === "about"); }
+  for (const s of document.querySelectorAll("section.tab")) s.classList.toggle("hide", s.id !== "tab-" + tab);
+  if (tab === "settings") {
+    for (const b of document.querySelectorAll(".sub-item")) b.classList.toggle("on", b.dataset.sub === SUB);
+    for (const p of document.querySelectorAll(".subpage")) p.classList.toggle("hide", p.id !== "sub-" + SUB);
+    const meta = SUB_META[SUB] || ["", ""];
+    const st = $("#sub-title"), sd = $("#sub-desc");
+    if (st) st.textContent = meta[0];
+    if (sd) sd.textContent = meta[1];
+    if (SUB === "playlists") loadPlaylists();
+    if (SUB === "lyrics") loadLyricsInfo();
+  }
+  const m = $("#main"); if (m) m.scrollTop = 0;
+  if (tab === "overview") { renderOverview(); loadOverview(); }
+  const mn = $("#main");
+  if (mn) { mn.classList.toggle("pool-lock", tab === "pool"); mn.classList.toggle("jobs-lock", tab === "jobs"); }
+  if (tab === "pool") { loadPoolSongs(); }
+  if (tab === "jobs") {
+    if (!JOB_POLL) attachJob();
+    if (ST && ST.job && ST.job.id > 0 && !ST.job.running) markJobSeen(ST.job);
+  }
+  if (tab === "about") renderEnv();
+  hideSearch();
+  try { history.replaceState(null, "", "#" + (tab === "settings" ? SUB : tab)); } catch (e) {}
 }
-document.querySelectorAll(".modal").forEach(m => m.addEventListener("click", e => { if (e.target === m) closeQr(); }));
-document.addEventListener("keydown", e => { if (e.key === "Escape") closeQr(); });
+
+/* ---- 帮助弹窗 ---- */
+function openHelp() { const m = $("#help-modal"); if (m) m.classList.add("on"); }
+function closeHelp() { const m = $("#help-modal"); if (m) m.classList.remove("on"); }
+
+/* ---- 日志与文件夹弹窗 ---- */
+function openLogs() {
+  const m = $("#logs-modal"); if (!m) return;
+  m.classList.add("on");
+  loadLog();
+}
+function closeLogs() { const m = $("#logs-modal"); if (m) m.classList.remove("on"); }
+
+/* ---- 搜索（页面 / 操作快速跳转） ---- */
+let SEARCH_IDX = -1;
+function renderSearch() {
+  const q = ($("#search").value || "").trim().toLowerCase();
+  const drop = $("#search-drop");
+  if (!q) { drop.classList.remove("on"); drop.innerHTML = ""; SEARCH_IDX = -1; return; }
+  const hits = SEARCH.map(x => ({x, s: Math.max(fuzzyScore(x.n, q), fuzzyScore(x.k, q), fuzzyScore(x.n + " " + x.k, q) - 10)}))
+    .filter(o => o.s >= 0).sort((a, b) => b.s - a.s).slice(0, 7).map(o => o.x);
+  if (!hits.length) { drop.innerHTML = '<div class="muted small" style="padding:8px 10px">没有找到匹配的页面或操作</div>'; drop.classList.add("on"); SEARCH_IDX = -1; return; }
+  SEARCH_IDX = 0;
+  drop.innerHTML = hits.map((x, i) => '<button data-tab="' + x.t + '" data-sub="' + (x.sub || "") + '" class="' + (i === SEARCH_IDX ? "act" : "") + '" onmousedown="pickSearch(this.dataset.tab, this.dataset.sub)"><span>' + esc(x.n) + '</span><span class="sd-tag">跳转</span></button>').join("");
+  drop.classList.add("on");
+}
+function pickSearch(t, sub) { $("#search").value = ""; hideSearch(); go(t, sub || undefined); }
+function hideSearch() { const d = $("#search-drop"); if (d) { d.classList.remove("on"); d.innerHTML = ""; } SEARCH_IDX = -1; }
+
+/* ---- 桌面窗口（pywebview）---- */
+let WIN_MAXED = false;
+function desktopReady() {
+  if (document.body.classList.contains("desktop")) return;
+  if (!(window.pywebview && window.pywebview.api)) return;
+  document.body.classList.add("desktop");
+  for (const z of document.querySelectorAll(".pywebview-drag-region")) z.addEventListener("dblclick", () => winMax());
+  const grip = $("#resize-grip");
+  if (grip) grip.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    const sx = e.screenX, sy = e.screenY;
+    const w0 = window.innerWidth, h0 = window.innerHeight;
+    let raf = 0, nw = w0, nh = h0;
+    const mv = (ev) => {
+      nw = Math.max(1024, w0 + ev.screenX - sx);
+      nh = Math.max(680, h0 + ev.screenY - sy);
+      if (!raf) raf = requestAnimationFrame(() => { raf = 0; try { window.pywebview.api.resize_to(nw, nh); } catch (e) {} });
+    };
+    const up = () => { window.removeEventListener("mousemove", mv); window.removeEventListener("mouseup", up); };
+    window.addEventListener("mousemove", mv);
+    window.addEventListener("mouseup", up);
+  });
+}
+function winMin() { try { window.pywebview.api.minimize(); } catch (e) {} }
+async function winMax() {
+  try {
+    const r = await window.pywebview.api.toggle_maximize();
+    WIN_MAXED = !!r;
+    document.body.classList.toggle("maxed", WIN_MAXED);
+  } catch (e) {}
+}
+function winClose() { try { window.pywebview.api.hide(); } catch (e) {} }
+function quitApp() {
+  confirmDialog({
+    title: "退出面板？",
+    desc: "托盘图标也会消失，下次双击「GTA6云电台.exe」重新打开（正在跑的同步 / 下载任务会被中断）。",
+    okText: "退出",
+  }).then(ok => { if (!ok) return; try { window.pywebview.api.quit(); } catch (e) {} });
+}
+if (window.pywebview && window.pywebview.api) desktopReady();
+else window.addEventListener("pywebviewready", desktopReady);
+setTimeout(desktopReady, 900);
+
+document.querySelectorAll(".modal").forEach(m => m.addEventListener("click", e => {
+  if (e.target !== m) return;
+  if (m.id === "confirm-modal") cfClose(false);
+  else if (m.id === "help-modal") closeHelp();
+  else if (m.id === "logs-modal") closeLogs();
+  else if (m.id === "pl-modal") closePlModal();
+  else closeQr();
+}));
+document.addEventListener("click", e => {
+  const w = document.querySelector(".cap-prov");
+  if (w && !w.contains(e.target)) closeProvDrop();
+  const qd = $("#qbar-drop");
+  if (qd && qd.classList.contains("on") && !qd.contains(e.target) && !(e.target.closest && e.target.closest(".qbar-add"))) qaCloseDrop();
+});
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") {
+    closeProvDrop();
+    qaCloseDrop();
+    if ($("#confirm-modal").classList.contains("on")) cfClose(false);
+    else if ($("#help-modal").classList.contains("on")) closeHelp();
+    else if ($("#logs-modal").classList.contains("on")) closeLogs();
+    else if ($("#pl-modal").classList.contains("on")) closePlModal();
+    else closeQr();
+    hideSearch();
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    const s = $("#search"); if (s) { s.focus(); s.select(); }
+  }
+  if (e.key === "Enter" && document.activeElement === $("#search")) {
+    const b = document.querySelector("#search-drop button");
+    if (b) pickSearch(b.dataset.tab, b.dataset.sub);
+  }
+});
+const si = $("#search");
+if (si) {
+  si.addEventListener("input", renderSearch);
+  si.addEventListener("blur", () => setTimeout(hideSearch, 150));
+}
+/* ---- 深色 / 浅色主题切换（默认跟随系统；点左下角按钮后记住选择，存服务端 panel_ui.json） ---- */
+let UI_THEME = (UI0.theme === "dark" || UI0.theme === "light") ? UI0.theme : "";
+function _sysDark() { try { return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches; } catch (e) { return false; } }
+function _curTheme() {
+  if (UI_THEME === "dark" || UI_THEME === "light") return UI_THEME;
+  return _sysDark() ? "dark" : "light";
+}
+function applyTheme() {
+  const th = _curTheme();
+  document.documentElement.setAttribute("data-theme", th);
+  const moon = document.getElementById("ico-moon"), sun = document.getElementById("ico-sun"), btn = document.getElementById("theme-btn");
+  if (moon) moon.style.display = th === "dark" ? "none" : "";
+  if (sun) sun.style.display = th === "dark" ? "" : "none";
+  if (btn) btn.title = th === "dark" ? "切换到浅色" : "切换到深色";
+}
+function toggleTheme() {
+  const next = _curTheme() === "dark" ? "light" : "dark";
+  UI_THEME = next;
+  saveUi({theme: next});
+  applyTheme();
+  toast(next === "dark" ? "已切换到深色模式" : "已切换到浅色模式");
+}
+try {
+  if (window.matchMedia) window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+    if (!UI_THEME) applyTheme();
+  });
+} catch (e) {}
+applyTheme();
+
+const _h0 = (location.hash || "").replace("#", "");
+if (_h0 === "pool" || _h0 === "overview" || _h0 === "about" || _h0 === "jobs") go(_h0);
+else if (_h0 === "logs") { go("about"); openLogs(); }
+else if (_h0 === "settings") go("settings");
+else if (SUB_META[_h0]) go("settings", _h0);
+else go("overview");
+applyPoolView();
+renderQuickbar();
 refresh();
 setInterval(() => { if (!JOB_POLL && document.visibilityState === "visible") refresh(); }, 6000);
 </script>
 </body>
 </html>
 """
+
+
+# ---------------------------------------------------------------------- 桌面窗口（pywebview + 托盘）
+DESKTOP = {"win": None, "tray": None, "maximized": False, "quitting": False}
+GUI_PKGS = ["pywebview", "pystray"]
+
+
+def _ensure_gui():
+    """确保桌面窗口依赖（pywebview / pystray）可用；缺了自动 pip 装（腾讯云 → 清华）。"""
+    try:
+        import webview  # noqa: F401
+        import pystray  # noqa: F401
+        return True
+    except Exception:
+        pass
+    print("首次启动：正在安装桌面窗口组件（pywebview / pystray，约几 MB）……")
+    for m in PIP_MIRRORS:
+        try:
+            r = subprocess.run(_py("-m", "pip", "install", "--disable-pip-version-check", "-q") + GUI_PKGS + ["-i", m])
+        except Exception:
+            continue
+        if r.returncode == 0:
+            break
+    try:
+        import webview  # noqa: F401
+        import pystray  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+class PanelApi:
+    """暴露给页面的窗口控制（JS：window.pywebview.api.*）。"""
+
+    def minimize(self):
+        w = DESKTOP.get("win")
+        if w is not None:
+            try:
+                w.minimize()
+            except Exception:
+                pass
+
+    def toggle_maximize(self):
+        w = DESKTOP.get("win")
+        if w is None:
+            return False
+        try:
+            if DESKTOP.get("maximized"):
+                w.restore()
+                DESKTOP["maximized"] = False
+            else:
+                # 无边框窗口直接 maximize 会盖住任务栏：先设 MaximizedBounds = 工作区（WinForms）
+                try:
+                    from webview.platforms import winforms as _wf
+                    form = _wf.BrowserView.instances.get(w.uid)
+                    if form is not None:
+                        form.MaximizedBounds = _wf.WinForms.Screen.FromControl(form).WorkingArea
+                except Exception:
+                    pass
+                w.maximize()
+                DESKTOP["maximized"] = True
+        except Exception:
+            pass
+        return bool(DESKTOP.get("maximized"))
+
+    def hide(self):
+        w = DESKTOP.get("win")
+        if w is not None:
+            try:
+                w.hide()
+            except Exception:
+                pass
+
+    def quit(self):
+        _quit_desktop()
+
+    def resize_to(self, width, height):
+        w = DESKTOP.get("win")
+        if w is None:
+            return
+        try:
+            width = max(980, min(5000, int(width)))
+            height = max(640, min(4000, int(height)))
+            w.resize(width, height)
+        except Exception:
+            pass
+
+
+def _tray_image():
+    """托盘 / 任务栏图标：渐变圆角方块 + 白色音符（和顶栏 logo 一致）。"""
+    try:
+        from PIL import Image, ImageDraw
+    except Exception:
+        return None
+    size = 64
+    im = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    grad = Image.new("RGBA", (size, size))
+    px = grad.load()
+    for y in range(size):
+        for x in range(size):
+            t = (x + y) / float(2 * size - 2)
+            px[x, y] = (int(90 + (154 - 90) * t), int(107 + (99 - 107) * t), 255, 255)
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((2, 2, size - 3, size - 3), radius=16, fill=255)
+    im.paste(grad, (0, 0), mask)
+    d = ImageDraw.Draw(im)
+    d.ellipse((14, 38, 27, 51), fill=(255, 255, 255, 255))
+    d.ellipse((35, 33, 48, 46), fill=(255, 255, 255, 255))
+    d.rectangle((23, 22, 27, 44), fill=(255, 255, 255, 255))
+    d.rectangle((44, 17, 48, 39), fill=(255, 255, 255, 255))
+    d.polygon([(23, 22), (48, 16), (48, 22), (23, 28)], fill=(255, 255, 255, 255))
+    return im
+
+
+def _show_desktop_window():
+    w = DESKTOP.get("win")
+    if w is None:
+        return
+    try:
+        w.show()
+    except Exception:
+        pass
+
+
+def _quit_desktop():
+    DESKTOP["quitting"] = True
+    tray = DESKTOP.get("tray")
+    if tray is not None:
+        try:
+            tray.stop()
+        except Exception:
+            pass
+    w = DESKTOP.get("win")
+    if w is not None:
+        try:
+            w.destroy()
+        except Exception:
+            pass
+
+
+def _tray_thread():
+    """右下角托盘图标：打开面板 / 退出（后台 daemon 线程）。"""
+    try:
+        import pystray
+        from pystray import Menu, MenuItem
+        img = _tray_image()
+        if img is None:
+            return
+
+        def _open(icon, item):
+            _show_desktop_window()
+
+        def _quit(icon, item):
+            _quit_desktop()
+
+        icon = pystray.Icon("netease-radio-panel", img, "GTA6云电台", menu=Menu(
+            MenuItem("打开面板", _open, default=True),
+            MenuItem("退出", _quit),
+        ))
+        DESKTOP["tray"] = icon
+        icon.run()
+    except Exception as e:
+        print("[提示] 托盘图标不可用（不影响窗口）：%r" % (e,))
+
+
+def _hide_own_console():
+    """双击 bat 启动时独占的控制台窗口，在窗口出来后自动隐藏；从已有终端运行则不动。"""
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        u32 = ctypes.windll.user32
+        hwnd = k32.GetConsoleWindow()
+        if not hwnd:
+            return
+        buf = (ctypes.c_uint32 * 4)()
+        n = k32.GetConsoleProcessList(buf, 4)
+        if n <= 1:  # 只有本进程 → 双击 bat 开的专用控制台
+            u32.ShowWindow(hwnd, 0)
+    except Exception:
+        pass
+
+
+def _run_desktop(url):
+    """在独立窗口（无边框 + 自绘顶栏）里跑面板，配右下角托盘。正常退出返回 True。"""
+    if not _ensure_gui():
+        print("[提示] 桌面窗口组件不可用，改用浏览器打开面板")
+        return False
+    try:
+        import webview
+    except Exception:
+        return False
+    api = PanelApi()
+    try:
+        win = webview.create_window(
+            "GTA6云电台 v%s" % VERSION, url,
+            width=1300, height=848, min_size=(1024, 680),   # 无边框窗口带阴影边（实测外框比请求小 ~14x38），1300x848 扣完内容区约 1286x810（=1280x800 级）
+            frameless=True, easy_drag=False, shadow=True,
+            background_color="#E9E4FB",
+            js_api=api, confirm_close=False,
+        )
+    except Exception as e:
+        print("[提示] 桌面窗口创建失败：%r" % (e,))
+        return False
+    if win is None:
+        return False
+    DESKTOP["win"] = win
+
+    def _on_closing():
+        if DESKTOP.get("quitting"):
+            return True
+        # 点 × / Alt+F4 → 收进托盘，不退出
+        try:
+            win.hide()
+        except Exception:
+            pass
+        return False
+
+    def _on_shown():
+        _hide_own_console()
+
+    win.events.closing += _on_closing
+    win.events.shown += _on_shown
+
+    def _after_start():
+        threading.Thread(target=_tray_thread, daemon=True).start()
+
+    # 任务栏图标：光设 Form.Icon 还不够 —— Windows 11 会把没有 AppUserModelID 的窗口按
+    # pythonw.exe 归成一组、按钮图标用 pythonw 的 Python 图标。显式声明自己的 AppUserModelID，
+    # 任务栏才会单独成组并用下面 icon= 设的窗口图标（和 exe / 托盘同一份蓝紫音符）。
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("GTA6Radio.Panel")
+    except Exception:
+        pass
+    # 窗口图标 = tools/panel.ico（和 exe、托盘同一份）：不传的话任务栏/Alt-Tab 会显示 pythonw 的 Python 图标
+    ico = os.path.join(HERE, "panel.ico")
+    try:
+        webview.start(_after_start, gui="edgechromium", icon=ico if os.path.isfile(ico) else None)
+    except Exception as e:
+        print("[提示] 桌面窗口启动失败：%r，改用浏览器打开" % (e,))
+        DESKTOP["win"] = None
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------- 入口
@@ -1369,16 +3849,25 @@ def _port_free(port):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="网易云电台 Mod 本地面板")
+    ap = argparse.ArgumentParser(description="GTA6云电台 Mod 本地面板")
     ap.add_argument("--port", type=int, default=0, help="监听端口（默认随机；固定端口被占用会退回随机）")
-    ap.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
+    ap.add_argument("--no-browser", action="store_true", help="只起本地服务，不打开窗口 / 浏览器（调试用）")
+    ap.add_argument("--browser", action="store_true", help="强制用浏览器打开（不启动独立窗口）")
     args = ap.parse_args()
 
-    # 已经开着一个面板 → 直接打开那个地址（双击 bat 两次不会开出两个）
+    # 已经开着一个面板 → 唤起已有窗口（双击 bat 两次不会开出两个）
     old = _existing_panel()
     if old:
         print("面板已在运行：" + old)
-        if not args.no_browser:
+        shown = False
+        try:
+            op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with op.open(old.rstrip("/") + "/api/show", timeout=1.5) as r:
+                d = json.loads(r.read().decode("utf-8"))
+            shown = bool(d.get("desktop"))
+        except Exception:
+            pass
+        if not shown and not args.no_browser:
             try:
                 webbrowser.open(old)
             except Exception:
@@ -1395,20 +3884,38 @@ def main():
     url = "http://127.0.0.1:%d/" % httpd.server_address[1]
     _write_url_file(url)
     print("=" * 60)
-    print(" 网易云电台 Mod v%s - 本地面板" % VERSION)
+    print(" GTA6云电台 Mod v%s - 本地面板" % VERSION)
     print(" 地址：" + url)
-    print(" 关闭这个窗口（或按 Ctrl+C）即可退出面板")
+    print(" 关窗会收进右下角托盘；托盘右键「退出」或关掉这个窗口即可退出")
     print("=" * 60)
-    if not args.no_browser:
-        try:
-            webbrowser.open(url)
-        except Exception:
-            pass
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:
-        httpd.serve_forever()
+        if args.no_browser:
+            while True:
+                time.sleep(0.5)
+        elif args.browser:
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+            while True:
+                time.sleep(0.5)
+        else:
+            ok = _run_desktop(url)
+            if not ok:
+                try:
+                    webbrowser.open(url)
+                except Exception:
+                    pass
+                while True:
+                    time.sleep(0.5)
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            httpd.shutdown()
+        except Exception:
+            pass
         try:
             httpd.server_close()
         except Exception:
@@ -1416,8 +3923,28 @@ def main():
     return 0
 
 
+def _fatal_report(tb):
+    """pythonw（无控制台）下启动失败也要让人看到：写 panel_error.log + 弹窗。"""
+    try:
+        with open(os.path.join(HERE, "panel_error.log"), "w", encoding="utf-8") as f:
+            f.write(tb)
+    except Exception:
+        pass
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, "GTA6云电台面板启动失败：\n\n" + tb[-700:], "GTA6云电台", 0x10)
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except SystemExit:
+        raise
     except KeyboardInterrupt:
         sys.exit(130)
+    except BaseException:
+        import traceback
+        _fatal_report(traceback.format_exc())
+        sys.exit(1)
