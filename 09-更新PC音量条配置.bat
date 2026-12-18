@@ -13,12 +13,13 @@ echo  生成 scripts\lib\radio_pc_config.luau 给音量条脚本用。
 echo.
 echo  什么时候需要跑：
 echo    - 第一次安装之后（一定要跑一次，否则音量条从 45%% 起算）
-echo    - 在游戏里调过音量之后（插件会把新值写回 radio.ini）
+echo    - 改过 radio.ini 的 volume（每次启动的默认音量）之后
+echo      （在游戏里按 = / - 调的只是本次运行；插件不会写回 radio.ini，不用为它重跑）
 echo    - 改过 radio.ini 里的 key_vol_up / key_vol_down 等键位之后
 echo    - 换成新的电脑 / 新的 runner 目录之后
 echo.
 echo  不跑也能用：音量条会从内置默认值起算，按几下就和真实值对齐，
-echo  只是第一次显示的数字可能不准。
+echo  只是第一次显示的数字可能不准（本条只影响显示，不影响实际音量）。
 echo.
 
 call "%~dp0tools\find_python.bat" /auto

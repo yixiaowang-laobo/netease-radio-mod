@@ -61,3 +61,12 @@ jobs:
           PYTHONIOENCODING: utf-8
           PYTHONUTF8: "1"
         run: python tools/check_repo.py
+
+      # check_repo.py 的第 6 项已经会跑 tools/test_*.py；这里单独再跑一次是刻意的：
+      # 让「回归测试」在 CI 里成为一个显眼的独立 step（失败一眼能看出是测试挂了还是自检挂了）。
+      - name: 回归测试（split_song_name 等）
+        shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: python tools/test_split_song_name.py

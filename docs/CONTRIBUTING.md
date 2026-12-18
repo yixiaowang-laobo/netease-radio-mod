@@ -82,7 +82,16 @@ git status -sb
 
 ### 打玩家发布包（纯净版）的规则
 
-给玩家的安装包**不带任何开发文档**：`tools/make_release.py` 的 `EXCLUDE_FILES`（`AGENTS.md`、`docs/AGENTS.md`、`docs/AI协作指南.md`、`docs/工作流.md`、`docs/踩坑记录.md`、`docs/CONTRIBUTING.md`、`docs/README.md`、`docs/CHANGELOG.md`）+ `EXCLUDE_PREFIXES`（`.github/`）+ `is_release_file()` 过滤；**新增开发文档必须同步加进 `EXCLUDE_FILES`**；玩家文档（`README_必读.txt` / `AI安装指令.md`）不要引用被排除的文件。完整打包与校验步骤见 `工作流.md` §7。
+**外发给玩家的「纯净版」用 `python tools\make_clean_pkg.py`**（不是 `make_release.py` —— 后者是完整仓库快照，只给开发者/备份）：
+
+- **前缀全排**：`.github/`、`docs/`（只放行 `KEEP_FILES` = `docs/install-steps.png`、`docs/preview.png`）、`mod/docs/`、`mod/sdk/`、`mod/tools/`、`mod/scripts/examples/`、`mod/mods/`、`release-notes/`（更新说明源在仓库内，只以包内 `更新说明.txt` 出现）
+- **前缀规则与部署共用一份**：`tools/nr/layout.py`（`MOD_DEV_DIRS` / `REPO_DEV_PREFIXES` / `KEEP_FILES`）；`make_clean_pkg.py` 与 `install_mod.py` 都从这里取
+- **文件名全排**：开发文档（`AGENTS.md` / `CONTRIBUTING.md` / `CHANGELOG.md`）、`.gitattributes` / `.gitignore`、开发脚本（`check_repo.py` / `make_sums.py` / `make_release.py` / `make_clean_pkg.py` / `localize_custom_radio.py` / `diagnose_npc_voice.py` / `make_bat_09.py` / `test_split_song_name.py`）、仓库版 `SHA256SUMS.txt`（不拷，按纯净版实际文件重写）、`radio_pc_config.luau` 占位、隐私文件
+- **扩展名 / 目录**：`.pyc/.pyo/.log/.part/.tmp`、`__pycache__/`、`music/`、`removed-music/`、`cache/`
+- **绝不能排**：`mod/profiles/`（VISE 运行时必需）、`mod/scripts/lib/` 全部、歌词库占位 `netease_lyrics_library.luau`、`tools/ensure_deps.bat`、根 11 个 bat、`tools/` 运行脚本与 `tools/nr/*`
+- **额外拼入**：`更新说明.txt`（优先取仓库内 `release-notes/更新说明_v<版本>.txt`，其次仓库根、归档）、`SHA256SUMS.txt`（按纯净版实际文件重写）
+- **新增开发文档或开发脚本必须同步加进 `make_clean_pkg.py` 的排除表**；玩家文档（`README_必读.txt` / `AI安装指令.md`）不要引用纯净版里没有的文件。
+- 完整打包与校验步骤见 `工作流.md` §7；`make_clean_pkg.py` 的 docstring 也写了同样的规则（改规则时两处一起改）。
 
 ## 4. 提 PR
 
@@ -100,7 +109,7 @@ git status -sb
 
 ```
 <repo>/
-├─ AGENTS.md              ← 精简入口（10 行壳）：3 条最要命的规则 + 指向 docs/AGENTS.md
+├─ AGENTS.md              ← 精简入口：3 条最要命的规则 + 指向 docs/AGENTS.md
 ├─ README_必读.txt         ← 给玩家的最短说明
 ├─ AI安装指令.md           ← 给 AI 执行的完整部署步骤（压缩包版也用它）
 ├─ 一键安装.bat            ← 11 个 bat 必须留在根目录（靠 %~dp0 定位 tools\）
@@ -111,8 +120,9 @@ git status -sb
 │   ├─ plugins/gta6-custom-radio/   （radio.ini 里全是游戏内行为参数，改前先读指南）
 │   ├─ scripts/                     （*.luau；歌词 PNG 是生成物，不入库）
 │   └─ tools/                       （vise-manage.py、luau 静态校验器）
-├─ tools/                 ← 安装器、同步、歌词生成、发版打包、自检
-│   └─ nr/                （网易云 API 客户端：api / cookie / config / discover）
+├─ release-notes/         ← 各版本 更新说明_v<版本>.txt（打包时拷成包内 更新说明.txt）
+├─ tools/                 ← 安装器、同步、歌词生成、发版打包（make_clean_pkg 纯净版 / make_release 快照）、自检
+│   └─ nr/                （网易云 API 客户端 + 共用模块：api / cookie / config / discover / upgrade / layout / prefs / song_name）
 └─ docs/                  ← 开发文档都在这里
     ├─ AGENTS.md          ← ★ 完整版硬规则（十条铁律）
     ├─ README.md          ← GitHub 首页（GitHub 原生支持 docs/README.md）

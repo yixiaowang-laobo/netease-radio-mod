@@ -10,8 +10,7 @@ rem  Usage:
 rem    call find_python.bat          -> find only, never download
 rem    call find_python.bat /auto    -> find; if missing, auto-download+install
 rem
-rem  This file is ASCII-only on purpose (no Chinese), so it behaves
-rem  the same under any code page and never mojibakes.
+rem  File is GBK-encoded (chcp 936 at top); keep it GBK + CRLF, do not save as UTF-8.
 rem ============================================================
 set "PYEXE="
 set "PY_AUTOINSTALL="
@@ -105,6 +104,9 @@ rem ============================================================
 set "PYVER=3.12.10"
 set "PYURL=https://www.python.org/ftp/python/%PYVER%/python-%PYVER%-amd64.exe"
 set "PYTMP=%TEMP%\python-%PYVER%-amd64.exe"
+rem  SHA256 of python-3.12.10-amd64.exe (26,964,224 bytes; MD5 5eddb0b6f12c852725de071ae681dde4
+rem  matches the python.org release page). The downloaded file MUST match before we run it.
+set "PY_SHA256=67b5635e80ea51072b87941312d00ec8927c4db9ba18938f7ad2d27b328b95fb"
 
 echo.
 echo   [自动安装] 未检测到 Python，准备自动下载安装 Python %PYVER%
@@ -135,11 +137,9 @@ if not defined PY_GOT (
   exit /b 1
 )
 
-rem  sanity check: a real installer is > 20 MB
-for %%S in ("%PYTMP%") do set "PYSIZE=%%~zS"
-if not defined PYSIZE set "PYSIZE=0"
-if %PYSIZE% LSS 20000000 (
-  echo   [失败] 下载的文件太小（%PYSIZE% 字节），可能不是完整安装包。
+rem  sanity check: a real installer is > 20 MB, and SHA256 must match the pinned hash
+call :VERIFY
+if errorlevel 1 (
   del /f /q "%PYTMP%" >nul 2>&1
   exit /b 1
 )
@@ -161,9 +161,9 @@ exit /b 0
 
 rem ------------------------------------------------------------
 :DOWNLOAD
-rem %1 = url. Sets PY_GOT=1 when the file downloads AND is big enough.
+rem %1 = url. Sets PY_GOT=1 when the file downloads AND passes size + SHA256 check.
 set "DLURL=%~1"
-rem  curl ships with Windows 10 1803+; fall back to PowerShell if absent
+rem  curl ships with Windows 10 1803+; fall back to the PS downloader if absent
 if exist "%SystemRoot%\System32\curl.exe" (
   "%SystemRoot%\System32\curl.exe" -L --fail --connect-timeout 15 --max-time 900 --retry 2 -o "%PYTMP%" "%DLURL%" >nul 2>&1
 ) else (
@@ -171,7 +171,39 @@ if exist "%SystemRoot%\System32\curl.exe" (
 )
 if errorlevel 1 exit /b 0
 if not exist "%PYTMP%" exit /b 0
+rem  a mirror could return a truncated / wrong file: verify here, delete + try next source on mismatch
+call :VERIFY
+if errorlevel 1 (
+  echo   [警告] 下载的文件校验没通过，删掉换下一个源: %DLURL%
+  del /f /q "%PYTMP%" >nul 2>&1
+  exit /b 0
+)
 set "PY_GOT=1"
+exit /b 0
+
+rem ------------------------------------------------------------
+:VERIFY
+rem  Checks %PYTMP%: size > 20 MB AND SHA256 == %PY_SHA256%. Returns 1 on any failure.
+for %%S in ("%PYTMP%") do set "PYSIZE=%%~zS"
+if not defined PYSIZE set "PYSIZE=0"
+if %PYSIZE% LSS 20000000 (
+  echo   [失败] 下载的文件太小（%PYSIZE% 字节），可能不是完整安装包。
+  exit /b 1
+)
+set "PY_HASH="
+rem  certutil prints a header line, then the hash on line 2, then a trailer (locale-independent)
+for /f "skip=1 tokens=*" %%H in ('certutil -hashfile "%PYTMP%" SHA256') do if not defined PY_HASH set "PY_HASH=%%H"
+if not defined PY_HASH (
+  echo   [失败] 无法计算下载文件的 SHA256（certutil 不可用）。
+  exit /b 1
+)
+set "PY_HASH=%PY_HASH: =%"
+if /i not "%PY_HASH%"=="%PY_SHA256%" (
+  echo   [失败] 下载文件的 SHA256 不匹配，可能被篡改或下载不完整。
+  echo     期望: %PY_SHA256%
+  echo     实际: %PY_HASH%
+  exit /b 1
+)
 exit /b 0
 
 rem ------------------------------------------------------------

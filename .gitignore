@@ -4,6 +4,7 @@ tools/runner_paths.json
 tools/sync_state.json
 tools/sync_radio.log
 tools/radio_state.json
+.radio_state.json
 tools/launcher_path.txt
 tools/lyrics_cache.json
 

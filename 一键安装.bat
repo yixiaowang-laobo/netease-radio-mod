@@ -1,9 +1,10 @@
 @echo off
 chcp 936 >nul
 cd /d "%~dp0"
+setlocal enabledelayedexpansion
 title 网易云电台 Mod - 一键安装
 echo ============================================================
-echo   网易云电台 Mod v1.5.3 - 一键安装
+echo   网易云电台 Mod v1.5.4 - 一键安装
 echo ============================================================
 echo.
 echo   本脚本会自动完成下面 4 步（对应 04 / 01 / 02 / 09 四个文件）：
@@ -53,11 +54,34 @@ echo.
 echo [3/4] 同步网易云歌单到游戏电台（并自动预生成歌词）...
 echo    说明：读取本机网易云音乐 PC 客户端的登录态（需已登录），
 echo          把歌曲下载进游戏电台的 music 目录。
+rem  默认值 = 当前歌曲池上限（runner 下 .radio_prefs.json；没有就 30）。
+rem  直接回车 = 沿用现有数量，不会因为新版本默认 30 把 100 首的池子缩回去。
+set "POOL_DEF=30"
+"%PY%" tools\sync_radio.py --show-pool >"%TEMP%\nr_pool.txt" 2>nul
+if exist "%TEMP%\nr_pool.txt" set /p POOL_DEF=<"%TEMP%\nr_pool.txt"
+del /f /q "%TEMP%\nr_pool.txt" >nul 2>&1
+if not defined POOL_DEF set "POOL_DEF=30"
+echo !POOL_DEF!| findstr /r "^[0-9][0-9]*$" >nul
+if errorlevel 1 set "POOL_DEF=30"
 set "POOL="
-set /p "POOL=    要多少首？直接回车=30 首，想装满就输入 100："
-if not defined POOL set "POOL=30"
+set /p "POOL=    要多少首？直接回车=!POOL_DEF! 首（沿用现在的），想装满就输入 100："
+if not defined POOL set "POOL=!POOL_DEF!"
+rem  set /p 在 setlocal enabledelayedexpansion 下不会展开 !var!；回显用 %POOL_DEF%
+echo !POOL!| findstr /r "^[0-9][0-9]*$" >nul
+if errorlevel 1 (
+  echo    [错误] 只能输入数字（例如 100）；直接回车 = 沿用 %POOL_DEF% 首。已取消，什么都没改。
+  echo.
+  pause
+  exit /b 1
+)
+if !POOL! LEQ 0 (
+  echo    [错误] 数量必须大于 0。已取消，什么都没改。
+  echo.
+  pause
+  exit /b 1
+)
 set PYTHONIOENCODING=gbk:replace
-"%PY%" tools\sync_radio.py --pool %POOL%
+"%PY%" tools\sync_radio.py --pool !POOL!
 if errorlevel 1 goto SYNCFAIL
 
 rem ---------- 4. 生成 PC 音量条配置 ----------
@@ -105,6 +129,7 @@ echo ============================================================
 pause
 exit /b 0
 
+:NOPY
 echo.
 echo [错误] 没有找到 Python 3，自动下载安装也没成功。
 echo.

@@ -9,7 +9,8 @@
   2. 所有 .py 语法可编译 ............. 收工自检
   3. .bat 编码规范 .................... 铁律 7（GBK + CRLF + chcp 936）
   4. 隐私文件没被强行入库 ............ 铁律 3
-  5. 版本号五处一致 .................. docs/CONTRIBUTING.md §3
+  5. 版本号六处一致 .................. docs/CONTRIBUTING.md §3
+  6. 回归测试（tools/test_split_song_name.py 等 test_*.py）... 收工自检
 
 用法：
     python tools\\check_repo.py           # 全跑，有 FAIL 则退出码 1
@@ -46,6 +47,7 @@ def _force_utf8_stdout():
 _force_utf8_stdout()
 
 # 隐私文件：出现在 git 索引里就是事故（.example 模板除外）
+# ⚠ 比较时用 basename.lstrip('.') —— 实际状态文件叫 .radio_state.json（带点）。
 PRIVATE_NAMES = {
     "config.json", "runner_paths.json", "sync_state.json",
     "lyrics_cache.json", "sync_radio.log", "launcher_path.txt",
@@ -171,9 +173,10 @@ def check_bat():
 # ---- 4. 隐私文件 ----
 def check_private():
     leaked = []
+    names = {x.lower() for x in PRIVATE_NAMES}
     for rel in tracked_files():
-        base = os.path.basename(rel)
-        if base in PRIVATE_NAMES:
+        base = os.path.basename(rel).lstrip(".").lower()
+        if base in names:
             leaked.append(rel)
     if leaked:
         record(False, "隐私文件未入库", "这些不该在仓库里（其中含 cookie / 本机路径）:\n" +
@@ -228,6 +231,37 @@ def check_version():
         record(True, "版本号一致", "v%s（%d 处）" % (list(vals)[0], len(found)))
 
 
+# ---- 6. 回归测试（test_*.py）----
+def check_tests():
+    """跑 tools/test_*.py（目前是 test_split_song_name.py 21 个用例）。
+
+    2026-12-18 起测试进 CI：以前只跑 check_repo，split_song_name 的用例从没在 CI 跑过。
+    用子进程跑、UTF-8 输出；失败把 stdout 末尾贴出来。
+    """
+    tools = os.path.join(ROOT, "tools")
+    tests = sorted(f for f in os.listdir(tools)
+                   if f.startswith("test_") and f.endswith(".py"))
+    if not tests:
+        record(True, "回归测试", "没有 tools/test_*.py，跳过")
+        return
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    bad = []
+    for t in tests:
+        r = subprocess.run([sys.executable, os.path.join(tools, t)],
+                           cwd=ROOT, capture_output=True, env=env)
+        if r.returncode != 0:
+            out = (r.stdout or b"").decode("utf-8", "replace").strip().splitlines()
+            bad.append((t, "\n".join(out[-6:])))
+    if bad:
+        detail = "\n".join("  %s:\n%s" % (n, "\n".join("     " + l for l in msg.splitlines()))
+                           for n, msg in bad)
+        record(False, "回归测试", "%d 个测试失败:\n%s" % (len(bad), detail))
+    else:
+        record(True, "回归测试", "%d 个测试文件全部通过（%s）" % (len(tests), ", ".join(tests)))
+
+
 def main():
     fast = "--fast" in sys.argv
     check_sums(not fast)
@@ -235,6 +269,7 @@ def main():
     check_bat()
     check_private()
     check_version()
+    check_tests()
 
     print("=" * 62)
     failed = 0

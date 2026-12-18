@@ -75,6 +75,23 @@ if !N! LEQ 0 (
   exit /b 1
 )
 
+rem  歌词库上限护栏：VISE 单模块源码上限 256KB（tools\lyrics_pregen.py 的 LIB_MAX_BYTES），
+rem  实测每首歌约占 1.5~2KB -> 约 120~130 首封顶。超了只影响歌词（歌照常能播）。
+if !N! GTR 120 (
+  echo [提醒] 目标 !N! 首：歌曲超过约 120 首时，歌词库文件（scripts\lib\netease_lyrics_library.luau）
+  echo        可能超过 VISE 单模块 256KB 上限，游戏里可能加载不了歌词（歌本身照常能播）。
+  echo        建议先用 100~120 首；确实要更多，同步完看 tools\sync_radio.log 里的「[警告] library」。
+  echo.
+  set "GO="
+  set /p "GO=仍要继续吗？输入 y 继续，其它取消: "
+  if /i not "!GO!"=="y" (
+    echo 已取消，什么都没改。
+    echo.
+    pause
+    exit /b 0
+  )
+)
+
 echo [执行] 扩充到 !N! 首，保留现有歌曲，把差的补进来...
 echo.
 "%PY%" tools\sync_radio.py --pool !N!

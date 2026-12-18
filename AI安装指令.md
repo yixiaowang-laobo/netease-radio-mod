@@ -1,4 +1,4 @@
-# 网易云电台 Mod v1.5.3 —— 交给 AI 的部署指令
+# 网易云电台 Mod v1.5.4 —— 交给 AI 的部署指令
 
 > **给朋友的用法**：把整个压缩包解压，把 **本文件** 连同压缩包一起发给你的 AI（WorkBuddy），
 > 然后说一句「按这个文件帮我把网易云电台装好」。AI 会自行完成安装、路径探测、账号衔接、同步歌曲和验证。
@@ -12,7 +12,7 @@
 
 1. 解压压缩包到任意目录（路径别太长，不要放 C:\\Program Files）
 2. 确认本机**网易云音乐 PC 客户端已登录**，且 GTA6 + VODKA 已装好（runner 目录里有 `vodka.exe`）
-3. 双击 **`一键安装.bat`** → 按提示输入歌曲数（直接回车 = 30 首，输入 100 = 装满 100 首）
+3. 双击 **`一键安装.bat`** → 按提示输入歌曲数（**直接回车 = 沿用当前数量**，首次装就是 30 首；输入 100 = 装满 100 首）
    - 自动装 Python 依赖 → 自动探测 runner 并部署 Mod → 自动同步歌单
    - **没装 Python 不用手动下载**：脚本会自动下载官方安装包并静默安装（优先国内镜像，约 26MB / 十几秒），只装给当前用户、不需要管理员权限
 4. 双击 `03-启动游戏+同步.bat`（或手动开 VODKA 启动器）→ 上车 → 电台轮盘 → 「网易云电台」
@@ -30,7 +30,7 @@ python tools\sync_radio.py            # 读取本机网易云客户端登录态�
 ```
 
 - 仓库里**不含任何账号 cookie / 缓存 / 歌曲**：`tools\config.json` 由安装器从 `config.example.json` 生成，运行时读你本机网易云客户端的登录态
-- 歌曲池数量在 `tools\config.json` 的 `game_radio.pool_tracks`（默认 30，可改 100 或更多）
+- 歌曲池数量记在 **runner 目录**下的 `.radio_prefs.json`（换包/重装不丢；`tools\config.json` 的 `game_radio.pool_tracks` 只是新装的默认值）
 - 依赖同下方第 1 步：`requests` `mutagen` `cryptography` `pillow`（pillow 用来渲染歌词长条图）
 - 进游戏验证：电台轮盘 → 「网易云电台」（按键 X/B=下一首、十字键上=音量加、十字键下=音量减）
 
@@ -82,8 +82,8 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 | `06-重抓指定歌词.bat` | 修单曲歌词（需交互输入） | ❌ 按需使用 |
 | `07-更新歌单.bat` | 换一批新歌（旧歌移到 `removed-music`）——**换血**，总数不变 | ❌ 按需使用 |
 | `08-找回换掉的歌.bat` | 把 07 移走的歌搬回来 | ❌ 按需使用 |
-| `09-更新PC音量条配置.bat` | 把 `radio.ini` 的真实音量/键位生成给 `radio_pc.luau`（PC 音量条） | ✅ 第 4 步（失败可单独重跑） |
-| `10-扩充歌单.bat` | **扩容**：保留现有歌、把池子加到目标总数（例如 30 → 100；调 `--pool N`） | ❌ 按需使用 |
+| `09-更新PC音量条配置.bat` | 把 `radio.ini` 的默认音量/键位生成给 `radio_pc.luau`（PC 音量条；改过 `radio.ini` 才需要重跑，游戏内按 = / - 不用） | ✅ 第 4 步（失败可单独重跑） |
+| `10-扩充歌单.bat` | **扩容**：保留现有歌、把池子加到目标总数（例如 30 → 100；调 `--pool N`；超过 120 首会提醒歌词库上限） | ❌ 按需使用 |
 
 ---
 
@@ -137,7 +137,7 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 - **Python 3.8+**：没装也行，`tools\find_python.bat /auto` 会从华为云 / npmmirror / python.org 三源下载 3.12.10 并静默安装（`/quiet InstallAllUsers=0 PrependPath=1`，免管理员）。
 - **pip 依赖** `requests` / `mutagen` / `cryptography` / `pillow`：`04` 或一键安装自动装（腾讯云源 → 清华源兜底），装完用 `import` 实跑验证。
 - **VISE**：已打包在 `mod\`（`vise_core.dll` 0.5.2、`xinput1_4.dll` entry_proxy、`ViceHook.dll`、`vise-luau.asi`、`vise-vfs.asi`），不用另外下载安装。
-- **ffmpeg / 解码器 / 管理员权限 / 黑胶 VIP**：都不需要。非 VIP 也能用，只是部分歌会被跳过（`play_trial: false` 不播试听片段）。
+- **ffmpeg / 解码器 / 管理员权限 / 黑胶 VIP**：都不需要。非 VIP 也能用，只是部分歌会被跳过（试听片段固定不播，没有开关）。
 
 > 排错提示：如果同步脚本报「未找到网易云客户端数据目录」，让使用者**先打开网易云客户端并确认已登录**；客户端版本不同，数据目录名可能是 `webapp91x64` 或 `webapp91x32`，`client_cookie.default_client_dir()` 会自动扫 `webapp*` 找同时含 `Cookies` + `LocalPrefs.json` 的那个。
 
@@ -146,7 +146,7 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 ## 3. 包里有什么
 
 ```
-网易云电台Mod_v1.5.3/
+网易云电台Mod_v1.5.4/
 ├─ AI安装指令.md          ← 本文件，先读它
 ├─ README_必读.txt         ← 人类速览版
 ├─ 一键安装.bat            ← 新手只要这一个（11 个 bat 都在根目录）
@@ -160,16 +160,24 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 ├─ 08-找回换掉的歌.bat
 ├─ 09-更新PC音量条配置.bat
 ├─ 10-扩充歌单.bat
+├─ 更新说明.txt            ← 这一版改了什么（先看这个）
+├─ SHA256SUMS.txt          ← 包内文件校验和（按本包实际文件生成）
 ├─ mod/                    ← VISE + Custom Radio 的完整干净文件（music\ 为空）
 ├─ tools/
 │   ├─ install_mod.py      ← 安装器（自动探测路径，你直接运行它）
 │   ├─ sync_radio.py       ← 歌曲同步器（自动跟随探测到的 runner）
 │   ├─ start_game.py       ← 后台同步 + 启动启动器
+│   ├─ lyrics_pregen.py    ← 歌词预生成（同步完自动调用）
+│   ├─ gen_radio_pc_config.py ← PC 音量条配置生成（一键安装末尾调用）
 │   ├─ find_python.bat     ← 找 Python（找不到就自动下载装）
+│   ├─ ensure_deps.bat     ← 依赖自检（缺库自动 pip install）
 │   ├─ config.example.json ← 脱敏配置模板（账户和路径都留空）
-│   └─ nr/                 ← api.py / client_cookie.py / config.py / discover.py / __init__.py
+│   └─ nr/                 ← api.py / client_cookie.py / config.py / discover.py / upgrade.py / layout.py / prefs.py / song_name.py / __init__.py
 └─ docs/                   ← 示意图（preview.png / install-steps.png）
 ```
+
+> 这是**纯净版（外发包）**的目录：只有玩家双击就能用的东西，不含开发文档 /
+> 开发脚本 / SDK / 示例脚本 / 歌曲文件。源码仓库里的开发文档（AGENTS、工作流等）不在包内。
 
 > **bat 必须留在根目录。** 每个 bat 都用 `%~dp0`（自身所在目录）拼 `tools\` 路径，
 > 挪进子目录会全部失效。整理目录时别动它们。
@@ -205,7 +213,7 @@ python -m pip install requests mutagen cryptography pillow -i https://mirrors.cl
 python tools\install_mod.py --yes
 ```
 
-循环：脚本会自动探测所有 runner 目录 → 逐个 `[完成]` → 写入 `tools\config.json` 的 `game_radio.music_dir / extra_music_dirs` → 写 `tools\runner_paths.json` 记录 → 打印 `安装完成`。幂等，可重复运行，只覆盖 Mod 文件、不删已有歌曲。
+循环：脚本会自动探测所有 runner 目录 → 逐个 `[完成]` → 写入 `tools\config.json` 的 `game_radio.music_dir / extra_music_dirs` → 写 `tools\runner_paths.json` 记录 → 打印 `安装完成`。幂等，可重复运行，只覆盖 Mod 文件、不删已有歌曲；升级时会把旧 `config.json` 里的 `pool_tracks` 迁进 runner 的 `.radio_prefs.json`（部署也不会再往游戏目录塞 `tools\ mods\ docs\ sdk\ scripts\examples\`）。
 
 - 只看探测结果：`python tools\install_mod.py --find`
 - 探测不到时，让 AI 向使用者确认路径后手动指定（**目录需含 `vodka.exe`**；注意 `game_scarlett_master.exe` 所在的是游戏本体目录，不是 runner，不要指定错）：
@@ -288,11 +296,13 @@ python tools\sync_radio.py --rotate --yes                     # 换掉全部，�
 `--rotate` 不带数字 = 用当前 `pool_tracks` 的数量。它会先把最旧的 N 首移到 `removed-music`，再从来源歌单里挑**和现有池子不重复**的 N 首补进来；新歌不够时按实际数量换（不会出现退了旧歌补不回来、池子净缩水的情况）。
 
 **扩到更多首（30 → 100）**：双击 `10-扩充歌单.bat`，输入目标总数（或 `a` 直接 100；回车 = 取消）。
-它会**保留现有全部歌曲**、只把差的数量补进来，并把目标数写回 `config.json` 的 `pool_tracks`。
+它会**保留现有全部歌曲**、只把差的数量补进来，并把目标数写进 runner 下的 `.radio_prefs.json`（`config.json` 同步一份）。
 注意别拿 `07-更新歌单.bat` 当扩容用 —— 07 是换血（退 N 补 N，总数不变）。命令行等价写法：
 
 ```
-python tools\sync_radio.py --pool 100          # 目标总数 100（写回 pool_tracks，之后 02 也按 100 同步）
+python tools\sync_radio.py --pool 100          # 目标总数 100（写进 .radio_prefs.json，之后 02 也按 100 同步）
+python tools\sync_radio.py --show-pool         # 只看当前上限（一键安装的「回车默认值」就是它）
+python tools\sync_radio.py --keep-trays 20      # removed-music 保留最近 20 批（默认 10，0=不清理）
 ```
 
 **找回换掉的歌**：
@@ -314,9 +324,10 @@ python tools\sync_radio.py --restore           # 全部找回（池子会变大�
 > **歌单太小填不满池子**：脚本会打印三档补救办法（扩大来源 / 加收藏歌单 ID / 把 `pool_tracks` 改小）。
 > 默认已经带 `daily` 兜底，新账号「我喜欢的音乐」是空的时候也能凑出歌。
 
-- 加歌 / 扩容：双击 `10-扩充歌单.bat`（最省事），或把 `tools\config.json` 的 `game_radio.pool_tracks` 改大（等价 `python tools\sync_radio.py --pool 新数量`，会写回配置），再双击 `02-同步歌单.bat` 同步；同步完会自动预生成歌词。池子满时直接双击 02 不会加歌（只提示已满）。
+- 加歌 / 扩容：双击 `10-扩充歌单.bat`（最省事），或 `python tools\sync_radio.py --pool 新数量`（写进 runner 下 `.radio_prefs.json`），再双击 `02-同步歌单.bat` 同步；同步完会自动预生成歌词。池子满时直接双击 02 不会加歌（只提示已满）。超过 120 首会提醒歌词库单文件上限（256KB）。
 - 改歌单来源：编辑 `tools\config.json` 的 `game_radio.playlists`（`fav` / `daily` / `all_mine` / 歌单数字 id）。
-- 改数量/音质：`game_radio.pool_tracks`、`game_radio.quality`。
+- 改数量/音质：`python tools\sync_radio.py --pool N`（数量，写 `.radio_prefs.json`）、`game_radio.quality`（音质，`config.json`）。
+- 缩池确认：歌曲数超过上限时，交互式运行（02 等双击）会先问 `确认缩池？[y/N]`（默认不缩）；后台/非交互运行只记日志、不动歌。
 - 一键启动：`03-启动游戏+同步.bat`（后台同步歌单 + 自动预生成歌词 + 自动找启动器；找不到时可用 `tools\launcher_path.txt` 指定）。
 - 歌词预生成：双击 `05-预生成歌词.bat`（实际执行 `python tools\sync_radio.py --lyrics-only`，几秒钟；同步歌单/启动游戏后也会自动跑）。换过歌 / 删过歌 / 想重拉歌词时双击一次即可。
 
@@ -342,11 +353,11 @@ python tools\sync_radio.py --restore           # 全部找回（池子会变大�
      文件 `mtime`；玩家从别处拷进来的老歌 `mtime` 可能是几年前的，用 `mtime` 会让它第一个被换血退掉。
   3. **文件名拆分兜住各种写法**。`split_song_name()` 能处理 `歌名 - 歌手` / `01. 歌名 - 歌手` /
      `歌名_歌手` / `歌名(1)` / `歌名（副本）` / `稻香 [1]` / `01、稻香` / `track 05 - ...`，
-     拆不出歌手就整串当歌名（仍然会去搜）。回归测试：`python tools\test_split_song_name.py`（21 例）。
+     拆不出歌手就整串当歌名（仍然会去搜）。
 
-  > ⚠ `split_song_name` 在 `sync_radio.py` 和 `lyrics_pregen.py` 里各有一份，**逻辑必须完全一致**。
-  > 拆错一边，`sync_radio` 登记的歌名和歌词库的查表键就对不上，表现为「歌在池里但没歌词」。
-  > 改一边必须同步改另一边，然后跑一次对照（22 个用例应当逐字相同）。
+  > `split_song_name` 唯一真源在 `tools\nr\song_name.py`（`sync_radio.py` 与 `lyrics_pregen.py` 都从它 import，不再各存一份）。
+  > 拆错会让 `sync_radio` 登记的歌名和歌词库的查表键对不上，表现为「歌在池里但没歌词」。
+  > 改它之后跑 `python tools\test_split_song_name.py`（21 个用例；CI 也会跑）。
 
   > **维护开关**：`python tools\sync_radio.py --unadopt --dry-run`。老版本的 state 里没有真实
   > song id，会把脚本自己下载的歌也标成 `adopted`，导致可退候选变少。这个开关按「文件名符合
@@ -369,10 +380,10 @@ xinput1_4.dll, vise_core.dll, ViceHook.dll, ViceHook.ini, vise.ini, vise-bundle.
 plugins\gta6-custom-radio.asi
 plugins\gta6-custom-radio\
 plugins\vise-luau.asi, plugins\vise-vfs.asi
-profiles\, scripts\, tools\, mods\, licenses\
+profiles\, scripts\, licenses\
 ```
 
-`music\` 里的歌可保留，也可一并删除。
+`music\` 里的歌可保留，也可一并删除。`tools\`、`mods\`、`docs\`、`sdk\`、`scripts\examples\` 是旧版本装进去的开发用目录（当前安装器已不再部署，升级时会提示可删）。
 
 ---
 
@@ -392,5 +403,6 @@ profiles\, scripts\, tools\, mods\, licenses\
 - [ ] `python tools\install_mod.py --yes` 安装；若探测不到，问使用者路径后 `--target`
 - [ ] 确认使用者网易云客户端已登录（必要时改 `client_cookie.py` 的版本目录）
 - [ ] `python tools\sync_radio.py` 同步，`--list` 验证 music 目录有歌
+- [ ] 源码仓库里改过代码：`python tools\check_repo.py`（6 项，含回归测试 `tools\test_split_song_name.py`）
 - [ ] 提示使用者进游戏在电台轮盘选「网易云电台」验证
 - [ ] 提醒：不要外传生成的 `config.json`

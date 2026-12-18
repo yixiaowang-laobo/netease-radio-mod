@@ -45,6 +45,8 @@ USER_CONFIG_FILES = (
 )
 
 # 旧版会在 runner 里留下的开发侧目录（只提示，不删）
+# 2026-12-18：真源已迁到 nr/layout.py 的 MOD_DEV_DIRS（部署与打包共用）；这里留作
+# layout 不可用时的兜底 + 历史参考（profiles 是运行时必需，绝不提示清理）。
 DEV_LEFTOVER_DIRS = (
     "scripts/examples",
     "sdk",
@@ -186,32 +188,28 @@ def backup_user_files(runner, stamp=None):
 # 残留检测（只提示，不删）
 # --------------------------------------------------------------------------
 def find_leftovers(runner, mod_dir=None):
-    """「runner 里有、但当前版本的 mod\\ 不再提供」的开发侧目录。
+    """「runner 里有、但本版不再部署」的开发侧目录。
 
     返回 [(相对路径, 文件数)]，空列表表示干净。
 
-    这里的判据必须是「**mod\\ 源里没有**」，不能只看 runner 里有没有。
-    踩过的坑：`mod\\sdk`、`mod\\docs`、`mod\\tools`、`mod\\mods`、`mod\\scripts\\examples`
-    在仓库里本来就存在，install_to 每次都会原样部署过去。如果只判断
-    「runner 里有这个目录」就报残留，等于安装器刚亲手装的、转头就说它是
-    「旧版留下的垃圾」，让玩家去删 —— 删了下次重装又回来，纯属误导。
+    2026-12-18 起判据改成「**部署排除表**里有的目录」：install_mod 与打包共用
+    nr/layout.py 的 MOD_DEV_DIRS，开发侧目录（sdk / docs / tools / mods /
+    scripts/examples）不再部署进 runner。所以老玩家 runner 里残留的这些目录
+    就是真残留 —— 以前判据是「mod\\ 里还有就不算」，而 install_to 每次都会
+    原样部署它们 → 永远不提示，runner 里白躺 80 个 VISE 示例/文档文件。
 
-    所以只有当这一版**已经不再发布**该目录时才算残留（例如以后把 sdk 从
-    mod\\ 里去掉，老玩家的 sdk\\ 才是真残留）。
-
-    `mod_dir` 不给时返回空列表 —— 无法确认「这一版还发不发」的情况下，
-    宁可不提示。报错的成本是误导玩家删掉正常文件，漏报只是少一句提示。
+    `mod_dir` 保留参数（兼容旧调用），不再参与判断。
     """
-    if not mod_dir:
-        return []
+    try:
+        from . import layout
+        dev_dirs = list(layout.MOD_DEV_DIRS)
+    except Exception:
+        dev_dirs = list(DEV_LEFTOVER_DIRS)
     out = []
-    for rel in DEV_LEFTOVER_DIRS:
+    for rel in dev_dirs:
         # profiles 是 VISE 运行时必需项（hook 的 RVA + 字节签名 + natives 映射表），
-        # 不在提示范围内 —— 删了游戏起不来
+        # 不在提示范围内 —— 删了游戏起不来（layout.MOD_DEV_DIRS 本就不含它，双保险）
         if rel == "profiles":
-            continue
-        # 当前 mod\ 仍在发布这个目录 -> 不是残留，是刚装进去的
-        if os.path.isdir(os.path.join(mod_dir, rel.replace("/", os.sep))):
             continue
         p = os.path.join(runner, rel.replace("/", os.sep))
         if not os.path.isdir(p):

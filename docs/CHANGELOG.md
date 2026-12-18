@@ -9,6 +9,43 @@
 
 ---
 
+## v1.5.4 · 2026-12-18
+
+小版本（补丁 / 小更新）：修「升级 / 换包以后，调好的歌曲数量又被打回 30 首」这类会偷偷改设置的问题，顺手管住旧文件占地方。
+
+### 修复 / 改进
+
+- **歌曲数量等玩家设置迁到 runner 侧**：新增 `tools/nr/prefs.py`，`pool_tracks` 等存在 `<runner>\.radio_prefs.json`（`schema: nr.radio_prefs.v1`）。读取优先级 `--pool` > prefs > `config.json` 的 `game_radio.*`；`--pool N` 双写（prefs 真源 + `config.json` 同步一份）；首次非只读运行把沿用的上限迁进 prefs；`install_mod.py` 升级时把旧 `config.json` 的 `pool_tracks` 迁入 prefs。换包 / 删包 / 重装 / 换电脑都不丢。
+- **`一键安装.bat` 直接回车 = 沿用当前数量**：新增 `sync_radio.py --show-pool`（只读输出 `max(上限, 池内曲目数, 盘上音频数)`），一键安装取它当默认值并显示（如「直接回车=100 首」）；`POOL` 输入加 `findstr` 数字校验；补上缺失的 `:NOPY` 标签（原来的无 Python 提示块是死代码）。
+- **缩池前确认**：歌曲数超过上限时，交互式运行（双击 02 等）先问 `确认缩池？[y/N]`（默认不缩）；非交互（`--quiet` / 管道 / 后台）只记日志、不缩；`--yes` / `--dry-run` 直接执行。
+- **`removed-music` 保留最近 10 批**：`KEEP_TRAYS=10`、`--keep-trays K`（0 = 不清理）；`prune_trays()` 只保留最近 K 个 `tray-*` 整批删最旧，缩池与换血退池后各调一次；`retire_tracks` 的 tray 目录同秒撞名加 `-2/-3` 后缀防 `_retired.json` 互盖。`--summary` 与 `07/08/10` 显示 removed-music 占用（首数 / 批数 / MB，超上限带 ⚠），正常结束也打一行。
+- **`10-扩充歌单.bat` 超 120 首提醒**：歌词库单模块 256KB 上限（约 120~130 首封顶），超了先提醒并问 y 才继续（歌本身照常能播）。
+- **部署不再往游戏目录塞开发目录**：新增 `tools/nr/layout.py`（`MOD_DEV_DIRS` / `REPO_DEV_PREFIXES` / `KEEP_FILES`），`install_mod.install_to()` 顶层跳过 `tools/ mods/ docs/ sdk/ scripts/examples/`、`copytree` 用 `layout.mod_ignore`；`upgrade.find_leftovers()` 判据改为「`layout.MOD_DEV_DIRS` 里有、runner 里也有」；`make_clean_pkg.py` 排除表共用同一份。升级时提示旧版留下的这批目录可删（不删也不影响玩）。
+- **`09-更新PC音量条配置.bat` 文案改对**：插件不会把游戏内调过的音量写回 `radio.ini`，只有改过 `radio.ini` 的 volume / 键位才需要重跑；`make_bat_09.py` 同步改并重新生成。
+- **`find_python.bat` 自动下载加 SHA256 校验**：`PY_SHA256`（Python 3.12.10 amd64，官方 MD5 交叉验证）+ `:VERIFY` 子程序（大小 ≥ 20MB + `certutil -hashfile SHA256` 第 2 行 + 去空格 `/i` 比较）；校验失败删文件换下一个源。
+
+### 内部 / 清理
+
+- 删掉不再使用的 `tools/patch_oneclick_09.py`（09 bat 由 `make_bat_09.py` 生成）。
+- `split_song_name` 收成一份：唯一真源 `tools/nr/song_name.py`，`sync_radio.py` 与 `lyrics_pregen.py` 都 import；`test_split_song_name.py` 改直接 import（21 例）；`check_repo.py` 新增第 6 项「回归测试」（跑 `tools/test_*.py`），CI 也独立跑一遍。
+- 隐私名单匹配改为 `basename.lstrip('.')`（`.radio_state.json` 带点也能拦住），`check_repo` / `make_clean_pkg` / `make_release` 三处 + `.gitignore` 补 `.radio_state.json`。
+- 清理遗留配置字段：`duck / hotkeys / overlay / autostart / play_trial / cache_max_mb` 从 `nr/config.py` 的 `DEFAULTS` 与 `config.example.json` 删除，旧 `config.json` 读到这些字段自动丢弃（`ZOMBIE_KEYS`）。
+- `.radio_state.json` 加 `schema: nr.radio_state.v2`（`load_state` 补、`save_state` 强制写）；本机旧文件无 schema，下次写盘补上。
+- 本机部署 hook `.git/hooks/netease_deploy.py`：锁加 mtime 过期（`LOCK_STALE_SECONDS=3600`，超 1 小时自动清），`finally` 只删自己 pid 写的锁。
+
+### 文档
+
+- `更新说明` 纳入仓库 `release-notes/更新说明_v<版本>.txt`（已迁入 v1.5.3、新写 v1.5.4）；`make_clean_pkg.find_notes` 顺序 `--notes` > `release-notes/` > 仓库根 > 归档；`release-notes/` 加入打包排除（只以包内 `更新说明.txt` 出现）。
+- `README_必读.txt` / `AI安装指令.md` / `docs/README.md` / 根 `AGENTS.md` / `docs/AGENTS.md` / `docs/工作流.md` / `docs/CONTRIBUTING.md` / `docs/AI协作指南.md` 同步：一键安装回车沿用、数量在 `.radio_prefs.json`、缩池确认、10 号超 120 提醒、09 文案、部署不再装开发目录、`split_song_name` 单源、`check_repo` 6 项、`tools/nr` 新模块（`layout.py` / `prefs.py` / `song_name.py`）。
+
+### 打包 / 发布
+
+- `make_clean_pkg.py`：`EXCLUDE_PREFIX` 由 `layout.REPO_DEV_PREFIXES` 拼出并加 `release-notes/`；`KEEP_FILES` 取 `layout.KEEP_FILES`；`DEV_PY_NAMES` / `EXCLUDE_NAME` 去 `patch_oneclick_09.py`；`find_notes` 优先仓库 `release-notes/`；隐私判定统一 `is_private()`。
+- 版本号六处升到 **v1.5.4**（`install_mod.py` / `make_release.py` / `01-安装Mod.bat` / `一键安装.bat` / `README_必读.txt` / `AI安装指令.md`）。
+- 纯净版 `网易云电台Mod_v1.5.4_纯净版.zip`（**145 条目 / 22.64 MB**，顶层 `网易云电台Mod_v1.5.4/`，包内 `SHA256SUMS.txt` 144 条、缺 0 / 多 0 / 不符 0；`更新说明.txt` 取自 `release-notes/更新说明_v1.5.4.txt`，5,625 字节；`tools/nr/` 9 个模块含新增 `layout.py` / `prefs.py` / `song_name.py`）。
+
+---
+
 ## v1.5.3 · 2026-12-18
 
 小版本（补丁 / 小更新）：给「把歌变多」补上玩家入口 —— 以前只能命令行，文档也没写。
@@ -25,6 +62,11 @@
 - `README_必读.txt` 新增【想多装几首（扩容）】一节，并把 bat 清单补成「十一个 bat」（含 10 号）。
 - `AI安装指令.md` 补 10 号 bat 的分工行、目录树、扩容操作说明；`docs/README.md` / `docs/AGENTS.md` / `docs/CONTRIBUTING.md` / `docs/工作流.md` 的 bat 数量同步。
 - `07-更新歌单.bat` 结尾与 `一键安装.bat` 开头提示补 10 号 bat 指引；`sync_radio.py` 池满提示改为指向 `10-扩充歌单.bat`。
+
+### 打包 / 发布
+
+- **新增 `tools/make_clean_pkg.py`（外发纯净版）**：把 12-17 留在仓库外的 `build_clean_pkg.py` 规则迁入仓库并补全 —— 只留玩家双击就能用的最小集（v1.5.3 包 142 条目 / 22.64MB，顶层 `网易云电台Mod_v1.5.3/`），自带 `更新说明.txt`（`--notes` / 自动找 `更新说明_v<版本>.txt`）与按纯净版实际文件重写的 `SHA256SUMS.txt`（141 条），自检含 `mod/profiles/`、歌词库占位、`tools/ensure_deps.bat`、根 bat 11 个等正向断言。
+- 文档（`工作流.md` §7、`docs/AGENTS.md`、`docs/CONTRIBUTING.md`、`docs/AI协作指南.md`、根 `AGENTS.md`）改正：以前把 `make_release.py`（完整仓库快照，只排 8 个开发文档）误标成「纯净版」，现在明确区分两种包：**纯净版（外发）= `make_clean_pkg.py`**、**开发快照 = `make_release.py`**。
 
 ---
 

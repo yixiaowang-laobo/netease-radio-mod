@@ -4,7 +4,9 @@
 为什么要单独一个 bat：radio_pc.luau 里的音量条要显示真实音量，但 VISE 的 Luau
 沙盒没有文件读取 API，读不到 radio.ini。所以靠 tools/gen_radio_pc_config.py
 把 ini 里的事实读出来、写成 scripts/lib/radio_pc_config.luau 给它 require。
-玩家在游戏里调完音量（插件会把新值写回 ini）之后跑一次这个 bat 就同步了。
+玩家改过 radio.ini 里的音量 / 键位之后跑一次这个 bat 就同步了。
+⚠ 插件**不会**把游戏里调过的音量写回 radio.ini（2026-12-17 实测），
+  所以游戏内调的音量不需要重跑本 bat。
 """
 import os
 
@@ -27,12 +29,13 @@ echo  生成 scripts\lib\radio_pc_config.luau 给音量条脚本用。
 echo.
 echo  什么时候需要跑：
 echo    - 第一次安装之后（一定要跑一次，否则音量条从 45%% 起算）
-echo    - 在游戏里调过音量之后（插件会把新值写回 radio.ini）
+echo    - 改过 radio.ini 的 volume（每次启动的默认音量）之后
+echo      （在游戏里按 = / - 调的只是本次运行；插件不会写回 radio.ini，不用为它重跑）
 echo    - 改过 radio.ini 里的 key_vol_up / key_vol_down 等键位之后
 echo    - 换成新的电脑 / 新的 runner 目录之后
 echo.
 echo  不跑也能用：音量条会从内置默认值起算，按几下就和真实值对齐，
-echo  只是第一次显示的数字可能不准。
+echo  只是第一次显示的数字可能不准（本条只影响显示，不影响实际音量）。
 echo.
 
 call "%~dp0tools\find_python.bat" /auto
