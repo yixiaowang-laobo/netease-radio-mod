@@ -26,8 +26,8 @@ Python、VISE、ffmpeg、管理员权限**都不用管**，脚本自己处理。
 python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 ```
 
-> **完整说明看 [`README_必读.txt`](../README_必读.txt)** —— 十个 bat 各干什么、键鼠快捷键、
-> 歌词设置、换歌与找回、隐私提醒，全在里面。
+> **完整说明看 [`README_必读.txt`](../README_必读.txt)** —— 十一个 bat 各干什么、键鼠快捷键、
+> 歌词设置、换歌与找回、扩到 100 首、隐私提醒，全在里面。
 
 ## 键鼠操作
 

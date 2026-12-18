@@ -27,7 +27,7 @@ from nr import discover  # noqa: E402
 from nr import upgrade  # noqa: E402
 
 MOD_DIR = os.path.join(os.path.dirname(HERE), "mod")
-VERSION = "1.5.2"
+VERSION = "1.5.3"
 
 # 这些是「运行时由 tools\ 下的脚本预生成」的文件：仓库里只放占位（给校验器/打包用），
 # 安装时不能拿占位覆盖 runner 里已经生成好的真数据。

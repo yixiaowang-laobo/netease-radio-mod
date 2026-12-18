@@ -97,6 +97,7 @@ echo  进游戏 -^> 上车 -^> 电台轮盘选「网易云电台」就能听到新的一批歌。
 echo  歌词已自动重新生成，不用另外操作。
 echo.
 echo  想找回被换掉的旧歌：双击「08-找回换掉的歌.bat」
+echo  想把歌变多（不是换歌）：双击「10-扩充歌单.bat」，例如 30 首变 100 首
 echo  想改从哪里找歌：编辑 tools\config.json 的 game_radio.playlists
 echo.
 pause
