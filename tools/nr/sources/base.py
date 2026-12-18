@@ -100,6 +100,35 @@ class Source:
         """每日推荐 id 列表；该平台没有就返回 []。"""
         return []
 
+    def playlist_songs(self, pid):
+        """歌单内歌曲（面板预览用）：[{"id","name","artists"}]，只给歌名/歌手，不取流。
+
+        pid 支持 "fav"（我喜欢的音乐）/ "daily"（每日推荐）/ 歌单 id。
+        默认实现 = playlist_info + prefetch_metas + song_meta 兜底；
+        QQ / 酷狗有能一次拿到歌名歌手的批量接口，各自覆写（更快、少请求）。
+        单首元数据取不到时保留占位（name 为空），不让整张歌单预览失败。
+        """
+        pid = str(pid or "").strip()
+        if pid == "fav":
+            ids = self.fav_ids()
+        elif pid == "daily":
+            ids = self.daily_ids()
+        else:
+            ids = self.playlist_info(pid).get("ids") or []
+        ids = [str(i) for i in ids]
+        try:
+            self.prefetch_metas(ids)
+        except Exception:
+            pass
+        out = []
+        for sid in ids:
+            try:
+                m = self.song_meta(sid) or {}
+                out.append({"id": sid, "name": m.get("name", "") or "", "artists": m.get("artists", "") or ""})
+            except Exception:
+                out.append({"id": sid, "name": "", "artists": ""})
+        return out
+
     # ---- 歌曲 ----
     def prefetch_metas(self, ids, chunk=60):
         """批量预取元数据到缓存（不支持的平台可以 no-op）。"""

@@ -151,27 +151,71 @@ def _ignore_for_install(dirpath, names):
     return skip
 
 
+def _same_file(src, dst):
+    """内容完全一致返回 True（大小 + 逐字节；避免每次安装都重写一遍没变的文件）。"""
+    try:
+        if not os.path.isfile(dst):
+            return False
+        if os.path.getsize(src) != os.path.getsize(dst):
+            return False
+        with open(src, "rb") as fa, open(dst, "rb") as fb:
+            while True:
+                a = fa.read(1 << 20)
+                b = fb.read(1 << 20)
+                if a != b:
+                    return False
+                if not a:
+                    return True
+    except Exception:
+        return False
+
+
 def install_to(d):
     """把 mod\\ 部署到 runner 目录 d。幂等，只增不删。
 
     2026-12-18 起与打包共用同一份排除表（nr/layout.py）：
     开发侧目录（mod\\docs、sdk、tools、mods、scripts\\examples）不再部署进 runner ——
     以前玩家装完 runner 里会多出 80 个 VISE 示例/文档文件，升级也从不提示清理。
+
+    2026-12-19 起「缺啥补啥」：目标里已存在且内容完全相同的文件直接跳过（不重写），
+    只复制新增 / 有变化的文件，并打印「更新 N 个，跳过 M 个」。
     """
     _CURRENT_DST[0] = d
+    stats = {"copy": 0, "skip": 0}
+
+    def _copy(src_path, dst_path):
+        if _same_file(src_path, dst_path):
+            stats["skip"] += 1
+            return
+        os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+        shutil.copy2(src_path, dst_path)
+        stats["copy"] += 1
+
     try:
         for name in os.listdir(MOD_DIR):
             src = os.path.join(MOD_DIR, name)
-            dst = os.path.join(d, name)
             if os.path.isdir(src):
                 if layout.is_dev_mod_path(name):
                     continue
-                shutil.copytree(src, dst, dirs_exist_ok=True, ignore=_ignore_for_install)
+                for root, dirs, files in os.walk(src):
+                    ignored = _ignore_for_install(root, dirs + files)
+                    dirs[:] = [x for x in dirs if x not in ignored]
+                    files = [x for x in files if x not in ignored]
+                    rel = os.path.relpath(root, MOD_DIR)
+                    tdir = os.path.join(d, rel)
+                    os.makedirs(tdir, exist_ok=True)
+                    for fn in files:
+                        _copy(os.path.join(root, fn), os.path.join(tdir, fn))
             else:
-                shutil.copy2(src, dst)
+                _copy(src, os.path.join(d, name))
     finally:
         _CURRENT_DST[0] = None
     os.makedirs(os.path.join(d, "plugins", "gta6-custom-radio", "music"), exist_ok=True)
+    if stats["copy"]:
+        print("[部署] 更新 %d 个文件，跳过 %d 个（已是最新）" % (stats["copy"], stats["skip"]))
+    else:
+        print("[部署] Mod 已是最新（%d 个文件都一致，全部跳过）" % stats["skip"])
+    return stats
 
 
 def sync_config_paths(runners):
@@ -180,7 +224,7 @@ def sync_config_paths(runners):
     example = os.path.join(HERE, "config.example.json")
     if not os.path.exists(cfg_path) and os.path.exists(example):
         shutil.copy2(example, cfg_path)
-        print("[配置] 已从 config.example.json 生成 config.json（账号留空，运行时读取客户端登录态）")
+        print("[配置] 已生成配置文件（账号留空，运行时自动读取登录状态）")
     try:
         with open(cfg_path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
@@ -255,7 +299,7 @@ def sync_config_paths(runners):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="安装网易云电台 Mod 到 VODKA runner")
+    ap = argparse.ArgumentParser(description="安装 GTA6云电台 Mod 到 VODKA runner")
     ap.add_argument("--yes", action="store_true", help="自动装到所有探测到的 runner，不询问")
     ap.add_argument("--target", action="append", default=[], help="手动指定 runner 目录（可多次）")
     ap.add_argument("--search", action="append", default=[], help="额外扫描根目录（可多次）")
@@ -263,7 +307,7 @@ def main():
     args = ap.parse_args()
 
     print("=" * 62)
-    print(" 网易云电台 Mod v%s - 安装器" % VERSION)
+    print(" GTA6云电台 Mod v%s - 安装器" % VERSION)
     print("=" * 62)
     if not os.path.isdir(MOD_DIR):
         print("[错误] 找不到 mod 目录:", MOD_DIR)
@@ -275,7 +319,7 @@ def main():
         for t in args.target:
             t = discover.norm(t)
             if not discover.is_runner(t):
-                print("[错误] 不是 VODKA runner 目录（需含 vodka.exe）:", t)
+                print("[错误] 不是 VODKA 启动器目录（需含 vodka.exe）:", t)
                 return 1
             if t not in targets:
                 targets.append(t)
@@ -283,7 +327,7 @@ def main():
         targets = discover.find_runners(extra=args.search)
 
     if args.find:
-        print("找到 %d 个 runner 目录：" % len(targets))
+        print("找到 %d 个 VODKA 启动器目录：" % len(targets))
         for d in targets:
             print("   -", d)
         print("launcher:", discover.find_launcher(targets) or "(未找到)")
@@ -292,15 +336,14 @@ def main():
         return 0
 
     if not targets:
-        print("[错误] 没有自动找到 VODKA runner 目录。")
-        print("  请确认游戏/启动器已安装，然后任选其一：")
-        print('  1) 手动指定 runner 目录（含 vodka.exe / game_scarlett_master.exe 的那个目录）：')
+        print("[错误] 没有自动找到 VODKA 启动器目录。")
+        print("  请确认游戏 / VODKA 启动器已装好，然后重试；")
+        print("  或手动指定启动器目录（含 vodka.exe 的那个目录）：")
         print('       python tools\\install_mod.py --target "E:\\你的VODKA目录"')
-        print("  2) 或让脚本扫描某个根目录： python tools\\install_mod.py --search \"E:\\\"")
         return 1
 
     if len(targets) > 1 and not args.yes:
-        print("找到 %d 个 runner 目录：" % len(targets))
+        print("找到 %d 个 VODKA 启动器目录：" % len(targets))
         for d in targets:
             print("   -", d)
         try:
@@ -310,7 +353,7 @@ def main():
         if s == "n":
             return 1
 
-    print("将安装到以下 %d 个 runner 目录：" % len(targets))
+    print("将安装到以下 %d 个 VODKA 启动器目录：" % len(targets))
     for d in targets:
         print("   -", d)
 
@@ -419,7 +462,7 @@ def main():
     print("安装完成。下一步：把账号里的歌填进电台")
     print("  1. 确认本机网易云音乐 PC 客户端已登录")
     print("  2. 运行: python tools\\sync_radio.py")
-    print("  3. 进游戏 → 上车 → 打开电台轮盘 → 选「网易云电台」")
+    print("  3. 进游戏 → 上车 → 打开电台轮盘 → 选「GTA6云电台」")
     print("=" * 62)
     return 0
 

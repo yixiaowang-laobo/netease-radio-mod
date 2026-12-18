@@ -154,6 +154,33 @@ class NetEaseSource(Source):
         ids = [make_key(PREFIX, i) for i in info.get("ids") or []]
         return {"id": str(pid), "name": info.get("name", ""), "count": info.get("count", len(ids)), "ids": ids}
 
+    def playlist_songs(self, pid):
+        """歌单内歌曲（面板预览）：先批量 /api/v3/song/detail 预取，再逐首取元数据（命中缓存）。
+
+        prefetch_metas 一次 60 首、间隔 0.2s；100 首的歌单约 2 批请求，比逐首 song_meta 快得多，
+        也不会像老接口那样被 405 限流。
+        """
+        pid = str(pid or "").strip()
+        if pid == "fav":
+            ids = self.fav_ids()
+        elif pid == "daily":
+            ids = self.daily_ids()
+        else:
+            ids = self.playlist_info(pid).get("ids") or []
+        raw = [str(i) for i in ids]
+        try:
+            self.api.prefetch_metas(raw)
+        except Exception:
+            pass
+        out = []
+        for sid in raw:
+            try:
+                m = self.song_meta(sid) or {}
+                out.append({"id": sid, "name": m.get("name", "") or "", "artists": m.get("artists", "") or ""})
+            except Exception:
+                out.append({"id": sid, "name": "", "artists": ""})
+        return out
+
     def fav_ids(self):
         acc = self.fetch_account()
         if not acc:

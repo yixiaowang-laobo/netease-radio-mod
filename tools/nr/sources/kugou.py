@@ -27,6 +27,7 @@ from .base import (
     KIND_AUTH, KIND_NETWORK, KIND_NOCOPYRIGHT, KIND_NOTFOUND, KIND_OTHER,
     KIND_RATELIMIT, KIND_RISK, KIND_VIP, Source, SourceError, make_key, strip_prefix,
 )
+from ..song_name import split_song_name
 
 UA_WEB = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
@@ -119,6 +120,23 @@ def _rsa_pub():
     n = max(vals)
     e = next((v for v in vals if v != n and v < 1 << 32), 65537)
     return n, e
+
+
+def _rsa_raw_hex(plain, n=None, e=None):
+    """Raw RSA（无填充：明文左对齐、后面补 0 到 key 长度，hex 小写）。
+
+    酷狗 `/v3/get_my_info` 的 `p` 字段用它（参考实现的 cryptoRSAEncrypt），
+    和云歌单的 `rsaEncrypt2`（PKCS#1 v1.5 + 大写 hex）**不是一回事**：
+    实测拿 PKCS#1 去调 get_my_info 一直返回 20006（被当成登录失效）；
+    换 raw RSA 后立刻通过。大小写也敏感：hex 大写会 20006，必须小写。
+    """
+    if n is None or e is None:
+        n, e = _rsa_pub()
+    k = (n.bit_length() + 7) // 8
+    if len(plain) > k:
+        raise SourceError("RSA 明文过长", KIND_OTHER)
+    m = int.from_bytes(plain + b"\x00" * (k - len(plain)), "big")
+    return pow(m, e, n).to_bytes(k, "big").hex()
 
 
 def _rsa_pkcs1_hex(plain, n=None, e=None):
@@ -245,8 +263,10 @@ class KugouSource(Source):
 
     def _request(self, method, path, params=None, data=None, headers=None,
                  base="https://gateway.kugou.com", encrypt="android", timeout=15,
-                 sign_key_hash=None, mid=None):
+                 sign_key_hash=None, mid=None, no_sign=False, dfid=None):
         p = self._base_params(mid=mid)
+        if dfid:
+            p["dfid"] = dfid
         if self.token:
             p["token"] = self.token
         if self.userid:
@@ -256,14 +276,19 @@ class KugouSource(Source):
         ds = ""
         if data is not None:
             ds = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-        if encrypt == "web":
-            p["signature"] = sign_web(p, ds)
-        else:
-            p["signature"] = sign_android(p, ds)
+        # ⚠ key 必须在 signature 之前算：参考 request.js 的顺序是 encryptKey → 序列化 → signature，
+        #   所以 signature 里包含 key 字段（顺序反了服务端报 err signature，实测）
         if sign_key_hash:
             p["key"] = sign_key(sign_key_hash, p.get("mid") or self._mid,
                                 p.get("userid") or 0, p.get("appid") or APPID)
+        if not no_sign:
+            if encrypt == "web":
+                p["signature"] = sign_web(p, ds)
+            else:
+                p["signature"] = sign_android(p, ds)
         h = self._base_headers(mid=mid, ct=p["clienttime"])
+        if dfid:
+            h["dfid"] = dfid
         if headers:
             h.update(headers)
         url = base.rstrip("/") + path
@@ -295,6 +320,11 @@ class KugouSource(Source):
             raise SourceError("酷狗风控/需要验证（error_code=%s）" % ec, KIND_RISK)
         if ec == 200103:
             raise SourceError("酷狗该功能需要登录（error_code=%s）" % ec, KIND_AUTH)
+        if not ec and st:
+            # status 非 0 但没有 error_code：是业务状态而不是接口错误
+            # （如 /tracker/v5/url 返回 status=2 = 需要 VIP/付费，没有 url）——
+            # 交给上层按 status 判断（参考实现也只在 status===0 或 error_code 非 0 时算失败）
+            return j
         msg = j.get("error") or j.get("errmsg") or j.get("msg") or ("error_code=%s" % ec)
         raise SourceError("酷狗接口失败: %s" % msg, KIND_OTHER)
 
@@ -307,8 +337,10 @@ class KugouSource(Source):
         ct = int(time.time())
         key = md5("%s%s%s%d" % (APPID, SALT_A, CLIENTVER, ct)).lower()
         try:
+            # 和参考实现 JSON.stringify 一样不带空格（compact separators）——带空格的明文服务端解不出
             p = _rsa_pkcs1_hex(json.dumps({"aes": aes, "uid": self.userid,
-                                           "token": self.token}).encode("utf-8"))
+                                           "token": self.token},
+                                          separators=(",", ":")).encode("utf-8"))
         except SourceError:
             raise
         except Exception as e:
@@ -316,7 +348,8 @@ class KugouSource(Source):
         params = {"appid": APPID, "clientver": CLIENTVER, "mid": self._mid,
                   "clienttime": ct, "key": key, "dfid": self._dfid, "p": p}
         try:
-            body = _aes_cbc_encrypt(json.dumps(data, ensure_ascii=False).encode("utf-8"), k, iv)
+            body = _aes_cbc_encrypt(json.dumps(data, ensure_ascii=False,
+                                               separators=(",", ":")).encode("utf-8"), k, iv)
         except Exception as e:
             raise SourceError("酷狗云歌单 AES 加密失败: %r" % (e,), KIND_NETWORK)
         headers = {"x-router": "cloudlist.service.kugou.com", "dfid": self._dfid,
@@ -431,7 +464,8 @@ class KugouSource(Source):
             return None
         ct = int(time.time())
         try:
-            p = _rsa_pkcs1_hex(json.dumps({"token": self.token, "clienttime": ct}).encode("utf-8"))
+            p = _rsa_raw_hex(json.dumps({"token": self.token, "clienttime": ct},
+                                        separators=(",", ":")).encode("utf-8"))
         except Exception:
             p = ""
         try:
@@ -462,9 +496,14 @@ class KugouSource(Source):
     def user_playlists(self, uid):
         if not self._logged_in():
             raise SourceError("未登录酷狗音乐", KIND_AUTH)
-        j = self._cloud_post("/v7/get_all_list",
-                             {"userid": self.userid, "token": self.token,
-                              "total_ver": 979, "type": 2, "page": 1, "pagesize": 100})
+        # ⚠ 用普通 android 签名请求（_request），**不是** _cloud_post 的 AES+RSA 云协议：
+        #   参考实现里 /v7/get_all_list 就是普通网关请求 + x-router: cloudlist.service.kugou.com；
+        #   走云协议会返回 20006（被当成登录失效，实测）。
+        j = self._request("POST", "/v7/get_all_list",
+                          params={"plat": 1, "userid": self.userid, "token": self.token},
+                          data={"userid": self.userid, "token": self.token,
+                                "total_ver": 979, "type": 2, "page": 1, "pagesize": 100},
+                          headers={"x-router": "cloudlist.service.kugou.com"})
         data = j.get("data") or {}
         rows = data.get("info") or data.get("list") or data.get("lists") or []
         if isinstance(rows, dict):
@@ -507,8 +546,11 @@ class KugouSource(Source):
                 ids.append(make_key(PREFIX, str(h).lower()))
         return ids
 
-    def _public_list(self, gid, pagesize=300, max_pages=40):
-        """公开/收藏歌单歌曲：/pubsongs/v2/get_other_list_file_nofilt（不带 x-router）。"""
+    def _public_list(self, gid, pagesize=300, max_pages=40, rows_out=None):
+        """公开/收藏歌单歌曲：/pubsongs/v2/get_other_list_file_nofilt（不带 x-router）。
+
+        rows_out 传 list 时把原始歌曲行也收集进去（面板预览要拿歌名/歌手，不想再逐首查详情）。
+        """
         ids = []
         name = ""
         total = 0
@@ -528,6 +570,8 @@ class KugouSource(Source):
             except Exception:
                 total = 0
             songs = d.get("songs") or []
+            if rows_out is not None:
+                rows_out.extend(songs)
             ids.extend(self._songs_from_rows(songs))
             if not songs or len(songs) < pagesize:
                 break
@@ -536,23 +580,27 @@ class KugouSource(Source):
                 break
         return ids, name, total
 
-    def _cloud_list_tracks(self, list_id, list_type, token=None):
+    def _cloud_list_tracks(self, list_id, list_type, token=None, rows_out=None):
         ids = []
         page = 1
         pagesize = 300
         while page <= 40:
-            j = self._cloud_post("/v4/get_list_all_file_v3",
-                                 {"listid": list_id, "userid": self.userid,
-                                  "type": int(list_type or 0), "page": page,
-                                  "pagesize": pagesize, "area_code": 1,
-                                  "allplatform": 1, "show_cover": 1,
-                                  "token": self.token})
+            # 同 user_playlists：普通 android 签名请求，不用云协议（参考 playlist_track_all_new.js）
+            j = self._request("POST", "/v4/get_list_all_file_v3",
+                              data={"listid": list_id, "userid": self.userid,
+                                    "type": int(list_type or 0), "page": page,
+                                    "pagesize": pagesize, "area_code": 1,
+                                    "allplatform": 1, "show_cover": 1,
+                                    "token": self.token},
+                              headers={"x-router": "cloudlist.service.kugou.com"})
             data = j.get("data") or {}
             rows = data.get("info") or data.get("songs") or data.get("list") or []
             if isinstance(rows, dict):
                 rows = rows.get("info") or []
             if not rows:
                 break
+            if rows_out is not None:
+                rows_out.extend(rows)
             ids.extend(self._songs_from_rows(rows))
             try:
                 total = int(data.get("count") or data.get("total") or 0)
@@ -571,26 +619,114 @@ class KugouSource(Source):
         gid = info.get("gid") or (pid if pid.startswith("collection_") else "")
         lid = info.get("list_id") or 0
         ltype = info.get("list_type") or 0
-        # 自己的云歌单优先走云协议（能读私有歌单）；失败或没有 listid 时退回公开接口
+        # 自己的云歌单先走云接口（能读私有歌单）；云接口被风控（SSA-CODE / 20028，实测
+        # get_list_all_file_v3 经常触发）或没有 listid 时退回公开接口（用 global_collection_id
+        # 读 —— 实测「我喜欢」用公开接口也能读到）。公开接口也失败才抛原错误。
+        err = None
         if lid and self._logged_in():
             try:
                 ids = self._cloud_list_tracks(lid, ltype)
             except SourceError as e:
-                if e.kind == KIND_AUTH:
-                    raise
+                err = e
                 ids = []
         if not ids and gid:
             try:
                 ids, nm, total = self._public_list(gid)
                 if nm and not name:
                     name = nm
-            except SourceError as e:
-                if e.kind in (KIND_AUTH, KIND_RISK):
-                    raise
+            except SourceError:
+                if err:
+                    raise err
                 raise
         elif not ids and not gid and lid and self._logged_in():
             ids = self._cloud_list_tracks(lid, ltype)
         return {"id": pid, "name": name, "count": len(ids), "ids": ids}
+
+    def _row_preview(self, s):
+        """酷狗歌单行 → {"id","name","artists"}；各接口字段名不统一，做多路兜底。
+
+        公开歌单行：name = "歌手 - 歌名"（如「禾一一 - 北京没有你」），singerinfo = [{"name": ...}]；
+        云歌单行：songname / singername / filename 等字段。歌手名优先从 singerinfo / singername 拿，
+        歌名再从 name/filename 里去掉「歌手 - 」前缀。
+        """
+        if not isinstance(s, dict):
+            return None
+        h = s.get("hash") or s.get("FileHash") or ""
+        if not h:
+            return None
+        name = str(s.get("songname") or s.get("song_name") or s.get("audio_name") or "").strip()
+        artist = str(s.get("singername") or s.get("author_name") or "").strip()
+        if not artist and isinstance(s.get("singerinfo"), list):
+            artist = " / ".join(str(x.get("name") or "") for x in s["singerinfo"]
+                                if isinstance(x, dict) and x.get("name"))
+        if not name:
+            fn = str(s.get("filename") or s.get("file_name") or s.get("name") or "").strip()
+            if fn:
+                if artist and fn.startswith(artist + " - "):
+                    name = fn[len(artist) + 3:].strip()
+                else:
+                    t, a = split_song_name(fn)
+                    name = t or fn
+                    artist = artist or a
+        return {"id": make_key(PREFIX, str(h).lower()), "name": name, "artists": artist}
+
+    def playlist_songs(self, pid):
+        """歌单内歌曲（面板预览）：从歌单行直接拿歌名/歌手，不逐首查详情（那要 N 次请求）。
+
+        分支与 playlist_info 一致：自己的云歌单优先云协议（能读私有歌单），否则公开接口；
+        fav / daily 走特殊歌单。行里没有歌名时 name 为空，面板只显示占位。
+        """
+        pid = str(pid or "").strip()
+        if pid == "daily":
+            if not self._logged_in():
+                return []
+            try:
+                j = self._request("POST", "/everyday_song_recommend",
+                                  params={"platform": "ios"},
+                                  headers={"x-router": "everydayrec.service.kugou.com"},
+                                  data={})
+            except Exception:
+                return []
+            d = j.get("data")
+            rows = d if isinstance(d, list) else (
+                (d or {}).get("song_list") or (d or {}).get("info") or (d or {}).get("list") or [])
+            return [p for p in (self._row_preview(s) for s in rows) if p]
+        if pid == "fav":
+            if not self._logged_in():
+                raise SourceError("未登录酷狗音乐", KIND_AUTH)
+            pls = self.user_playlists(self.userid)
+            fav = next((p for p in pls if p.get("kind") == "fav"), None)
+            if not fav:
+                raise SourceError("找不到「我喜欢」歌单", KIND_NOTFOUND)
+            return self.playlist_songs(fav["id"])
+        info = self._list_index.get(pid) or {}
+        rows = []
+        gid = info.get("gid") or (pid if pid.startswith("collection_") else "")
+        lid = info.get("list_id") or 0
+        ltype = info.get("list_type") or 0
+        err = None
+        if lid and self._logged_in():
+            try:
+                self._cloud_list_tracks(lid, ltype, rows_out=rows)
+            except SourceError as e:
+                err = e
+                rows = []
+        if not rows and gid:
+            try:
+                self._public_list(gid, rows_out=rows)
+            except SourceError:
+                if err:
+                    raise err
+                raise
+        elif not rows and not gid and lid and self._logged_in():
+            self._cloud_list_tracks(lid, ltype, rows_out=rows)
+        out, seen = [], set()
+        for s in rows:
+            p = self._row_preview(s)
+            if p and p["id"] not in seen:
+                seen.add(p["id"])
+                out.append(p)
+        return out
 
     def fav_ids(self):
         if not self._logged_in():
@@ -692,22 +828,31 @@ class KugouSource(Source):
         return {"status": st}
 
     def _v5_url(self, h, meta):
-        """登录后的 /v5/url（匿名返回 20028 SSA；登录后能否通待真机验证）。"""
+        """登录后的 /tracker/v5/url（匿名返回 20028 SSA；登录后可用）。
+
+        参数/签名照参考 song_url_auth.js：路径是 /tracker/v5/url、**不带 signature**
+        （notSign）、只带 key=signKey(hash, mid, userid, appid)；dfid 用随机 24 位
+        （参考里 cookie 没 dfid 时也这么干）。之前用 /v5/url + signature 一直 err signature。
+        """
         if not self._logged_in():
             return ""
+        dfid = "".join(random.choice("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+                       for _ in range(24))
         try:
-            j = self._request("GET", "/v5/url",
+            j = self._request("GET", "/tracker/v5/url",
                               params={"album_id": int(meta.get("_album_id") or 0),
-                                      "area_code": 1, "hash": h.lower(),
+                                      "area_code": 1, "module": "",
+                                      "hash": h.lower(), "need_m": 0,
                                       "ssa_flag": "is_fromtrack", "version": 11430,
-                                      "page_id": 151369488, "quality": "128",
+                                      "open_time": 0, "ptype": 0, "need_ogg": 1,
+                                      "page_id": 151369488, "auth": "", "mtype": 0,
+                                      "quality": "128",
                                       "album_audio_id": int(meta.get("_audio_id") or 0),
-                                      "behavior": "play", "pid": 2, "cmd": 26,
-                                      "pidversion": 3001, "IsFreePart": 0,
+                                      "behavior": "play", "pid": 2, "module_id": 51,
+                                      "cmd": 26, "pidversion": 3001,
                                       "ppage_id": "463467626,350369493,788954147",
-                                      "cdnBackup": 1, "module": "", "clientver": 11430},
-                              headers={"x-router": "trackercdn.kugou.com"},
-                              sign_key_hash=h)
+                                      "clientver": 11561, "cdnBackup": 1},
+                              sign_key_hash=h, dfid=dfid)
         except SourceError as e:
             if e.kind == KIND_RISK:
                 raise SourceError("酷狗要求二次验证（SSA），暂时取不到播放地址", KIND_RISK)

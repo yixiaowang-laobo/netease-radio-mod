@@ -27,13 +27,17 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 PREFIX = "qq:"
 SOURCE_ID = "qq"
 
-# 取流前缀链：按音质优先。O801=ogg(约192k) / M500=mp3(128k) / C400=m4a(128k)
+# 取流前缀链：按音质优先。O801=ogg(约192k) / M500=mp3(128k) / C400=m4a(128k) / AI00·Q001·F000=flac
+# ⚠ 不能下 ogg：游戏内 GTA6 Custom Radio 解码不了 ogg（插件 radio.log 实测
+#   "skipped unreadable file ...ogg"，只认 mp3 / wav / m4a / aac / wma / flac），
+#   下成 .ogg 进池后游戏里直接跳过、听不到。所以链里去掉 O801，只取 flac / mp3 / m4a。
+#   （media_mid 取不到 mp3/m4a 时会自动退回用 songmid 再取一次，见 song_url。）
 PREFIX_CHAIN = {
     "lossless": [("AI00", "flac"), ("Q001", "flac"), ("F000", "flac"),
-                 ("O801", "ogg"), ("M500", "mp3"), ("C400", "m4a")],
-    "exhigh": [("O801", "ogg"), ("M500", "mp3"), ("C400", "m4a")],
-    "higher": [("M500", "mp3"), ("C400", "m4a"), ("O801", "ogg")],
-    "standard": [("M500", "mp3"), ("C400", "m4a"), ("O801", "ogg")],
+                 ("M500", "mp3"), ("C400", "m4a")],
+    "exhigh": [("M500", "mp3"), ("C400", "m4a")],
+    "higher": [("M500", "mp3"), ("C400", "m4a")],
+    "standard": [("M500", "mp3"), ("C400", "m4a")],
 }
 
 STREAM_BASE = "https://ws.stream.qqmusic.qq.com/"
@@ -399,6 +403,29 @@ class QQSource(Source):
                 ids.append(make_key(PREFIX, mid))
         return {"id": str(pid), "name": data.get("dissname", ""),
                 "count": data.get("total_song_num") or len(ids), "ids": ids}
+
+    def playlist_songs(self, pid):
+        """歌单内歌曲（面板预览）：CgiGetDiss 的 songlist 自带 name/singer/mid，一次请求就够。"""
+        pid = str(pid or "").strip()
+        if pid == "fav":
+            # 「我喜欢」特殊歌单：disstid=0 + dirid=201（和 fav_ids 同一条路）
+            songs, _data = self._diss_songs(0, 201, 0, 300)
+        else:
+            # 实测「我喜欢」歌单的 tid 直接当 disstid 也能拿到（46 首），不用再查 dirid
+            songs, _data = self._diss_songs(pid, 0, 0, 300)
+        out = []
+        for s in songs or []:
+            mid = s.get("mid") or s.get("songmid")
+            if not mid:
+                continue
+            singers = s.get("singer") or []
+            artists = " / ".join(
+                str(x.get("name") or x.get("title") or "") for x in singers
+                if isinstance(x, dict) and (x.get("name") or x.get("title")))
+            out.append({"id": make_key(PREFIX, mid),
+                        "name": str(s.get("name") or s.get("title") or ""),
+                        "artists": artists})
+        return out
 
     def fav_ids(self):
         if not self._auth():

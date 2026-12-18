@@ -1,13 +1,13 @@
 @echo off
 chcp 936 >nul
 cd /d "%~dp0"
-title 网易云电台 Mod
+title GTA6云电台
 echo ============================================================
-echo   网易云电台 Mod v1.6.0
+echo   GTA6云电台 Mod v1.6.0
 echo ============================================================
 echo.
-echo   正在启动本地面板，浏览器会自动打开操作页面...
-echo   （账号登录 / 歌单来源 / 歌曲池 / 歌词 / 工具 全在面板里）
+echo   正在启动 GTA6云电台（独立窗口 + 右下角托盘图标）...
+echo   （首次启动会自动安装窗口组件；账号登录 / 歌单来源 / 歌曲池 / 歌词 / 工具 全在面板里）
 echo.
 
 call "%~dp0tools\find_python.bat" /auto
@@ -16,6 +16,13 @@ set "PY=%PYEXE%"
 if not defined PY goto NOPY
 set PYTHONIOENCODING=gbk:replace
 set PYTHONUTF8=1
+
+rem 优先用 pythonw.exe（无控制台窗口）：start 后 bat 自己退出，黑窗口不会留着
+set "PYW=%PY:python.exe=pythonw.exe%"
+if not "%PYW%"=="%PY%" if exist "%PYW%" (
+  start "" "%PYW%" "%~dp0tools\panel.py"
+  exit /b 0
+)
 
 "%PY%" tools\panel.py
 if errorlevel 1 goto PANELFAIL

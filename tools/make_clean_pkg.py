@@ -113,6 +113,8 @@ EXCLUDE_NAME = {
     "diagnose_npc_voice.py",
     "test_split_song_name.py",
     "test_sources.py",
+    "launcher.py",         # 启动器源码；玩家用打包好的根目录 GTA6云电台.exe
+    "build_exe.py",        # 打包 exe 的开发脚本（要 PyInstaller，只在开发机用）
     # 生成物占位。这里只排 radio_pc_config.luau：
     #   面板「工具」页会跑 gen_radio_pc_config.py 重新生成它；
     #   但 **不会** 跑 lyrics_pregen.py（那要等面板「歌词」页或 player 自己触发），
@@ -141,7 +143,8 @@ PRIVATE_NAMES = {"config.json", "accounts.json", "runner_paths.json", "sync_stat
 # 开发侧脚本（自检：包内不能出现这些 .py）
 DEV_PY_NAMES = {"check_repo.py", "make_sums.py", "make_release.py", "make_clean_pkg.py",
                 "localize_custom_radio.py", "diagnose_npc_voice.py",
-                "test_split_song_name.py", "test_sources.py"}
+                "test_split_song_name.py", "test_sources.py",
+                "launcher.py", "build_exe.py"}
 
 
 def is_private(name):
@@ -155,6 +158,7 @@ def is_private(name):
 
 SUMS_NAME = "SHA256SUMS.txt"
 NOTES_NAME = "更新说明.txt"
+EXE_NAME = "GTA6云电台.exe"
 
 
 def want(rel):
@@ -324,10 +328,19 @@ def main():
         for need in ("/tools/find_python.bat", "/tools/panel.py",
                      "/tools/install_mod.py", "/tools/sync_radio.py",
                      "/tools/start_game.py", "/tools/lyrics_pregen.py",
-                     "/tools/gen_radio_pc_config.py", "/" + NOTES_NAME,
-                     "/" + SUMS_NAME):
+                     "/tools/gen_radio_pc_config.py", "/" + EXE_NAME,
+                     "/" + NOTES_NAME, "/" + SUMS_NAME):
             if not any(n.endswith(need) for n in names):
                 fails.append("缺少必需文件: %s" % need)
+        root_exes = [n for n in names if n.count("/") == 1 and n.lower().endswith(".exe")]
+        if len(root_exes) != 1:
+            fails.append("根目录 exe 应为 1 个（%s），实际 %d 个: %s"
+                         % (EXE_NAME, len(root_exes), [os.path.basename(x) for x in root_exes]))
+        elif not root_exes[0].endswith("/" + EXE_NAME):
+            fails.append("根目录唯一 exe 应为 %s，实际 %s" % (EXE_NAME, os.path.basename(root_exes[0])))
+        elif zf.getinfo(root_exes[0]).file_size < 3 * 1024 * 1024:
+            fails.append("根目录 %s 太小（可能没打包成功）: %d 字节"
+                         % (EXE_NAME, zf.getinfo(root_exes[0]).file_size))
         for p in KEEP_FILES:
             if (top + "/" + p) not in names:
                 fails.append("缺少玩家文档引用的示意图: %s" % p)
@@ -386,7 +399,7 @@ def main():
         for f in fails:
             print("[错误] " + f)
         return 1
-    print("[自检] ✓ 无隐私/无歌曲/无开发文档无开发脚本/无 pyc/profiles 与歌词库占位齐/根 bat 1 个（网易云电台.bat）")
+    print("[自检] ✓ 无隐私/无歌曲/无开发文档无开发脚本/无 pyc/profiles 与歌词库占位齐/根 exe 1 个（%s）/根 bat 1 个（网易云电台.bat）" % EXE_NAME)
     print("[顶层] " + ", ".join(tops))
     return 0
 

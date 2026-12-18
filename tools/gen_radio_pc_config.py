@@ -201,6 +201,7 @@ def main():
         return 0
 
     written = 0
+    skipped = 0
     for d in targets:
         ini_path = os.path.join(d, "plugins", "gta6-custom-radio", "radio.ini")
         if os.path.exists(ini_path):
@@ -213,6 +214,17 @@ def main():
         text = build_luau(ini)
         out_path = os.path.join(d, OUT_REL)
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        old_text = None
+        if os.path.isfile(out_path):
+            try:
+                with open(out_path, "r", encoding="utf-8", errors="replace") as fh:
+                    old_text = fh.read()
+            except Exception:
+                old_text = None
+        if old_text == text:
+            print("[跳过] %s 已是最新（radio.ini 没改过）" % out_path)
+            skipped += 1
+            continue
         with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
         written += 1
@@ -232,7 +244,12 @@ def main():
               encoding="utf-8", newline="\n") as fh:
         fh.write(PLACEHOLDER)
 
-    print("\n完成：%d 个 runner" % written)
+    if skipped and not written:
+        print("\n完成：%d 个 runner 都已是最新，无需重新生成" % skipped)
+    elif skipped:
+        print("\n完成：生成 %d 个 runner，跳过 %d 个（已是最新）" % (written, skipped))
+    else:
+        print("\n完成：%d 个 runner" % written)
     return 0
 
 
