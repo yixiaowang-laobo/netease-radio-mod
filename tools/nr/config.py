@@ -8,8 +8,11 @@ APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 
 DEFAULTS = {
+    # 音源：全局单选一个。netease=网易云音乐（默认）/ qq=QQ 音乐 / kugou=酷狗音乐
+    # （玩家实际用的值存在 runner 下的 .radio_prefs.json 的 provider，这里只是新装默认值）
+    "provider": "netease",
     "account": {"cookie": "", "uid": 0, "nickname": "", "vip": False, "vip_label": ""},
-    # 歌单来源：fav=我喜欢的音乐, daily=每日推荐, all_mine=我创建的全部歌单, 或者直接写歌单数字 id
+    # 歌单来源：fav=我喜欢的音乐, daily=每日推荐, all_mine=我创建的全部歌单, 或者直接写歌单 id
     # 默认同时取 fav + daily：只取「我喜欢的音乐」的话，歌单少的账号会填不满歌曲池；
     # 每日推荐有 ~30 首且每天刷新，能当兜底把池子慢慢补满。
     "playlists": ["fav", "daily"],

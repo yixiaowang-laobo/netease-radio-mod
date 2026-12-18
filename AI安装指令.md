@@ -1,22 +1,25 @@
-# 网易云电台 Mod v1.5.4 —— 交给 AI 的部署指令
+# 网易云电台 Mod v1.6.0 —— 交给 AI 的部署指令
 
 > **给朋友的用法**：把整个压缩包解压，把 **本文件** 连同压缩包一起发给你的 AI（WorkBuddy），
 > 然后说一句「按这个文件帮我把网易云电台装好」。AI 会自行完成安装、路径探测、账号衔接、同步歌曲和验证。
 > 如果 AI 只收到了这段文字、没收到压缩包，它会检查文件是否存在并明确告诉你缺什么。
 
-## 最省事：不需要 AI、不需要命令行——双击「一键安装.bat」
+## 最省事：不需要 AI、不需要命令行——双击「网易云电台.bat」打开面板
 
 > 适合把包直接发给不懂技术的朋友。
 
 > 效果预览：`docs/preview.png`（游戏内电台轮盘 + 右下角滚动歌词）、`docs/install-steps.png`（4 步安装流程，标出哪两步是自动的）。安装完成后可以用这两张图跟用户确认「是不是这个效果」。
 
 1. 解压压缩包到任意目录（路径别太长，不要放 C:\\Program Files）
-2. 确认本机**网易云音乐 PC 客户端已登录**，且 GTA6 + VODKA 已装好（runner 目录里有 `vodka.exe`）
-3. 双击 **`一键安装.bat`** → 按提示输入歌曲数（**直接回车 = 沿用当前数量**，首次装就是 30 首；输入 100 = 装满 100 首）
-   - 自动装 Python 依赖 → 自动探测 runner 并部署 Mod → 自动同步歌单
-   - **没装 Python 不用手动下载**：脚本会自动下载官方安装包并静默安装（优先国内镜像，约 26MB / 十几秒），只装给当前用户、不需要管理员权限
-4. 双击 `03-启动游戏+同步.bat`（或手动开 VODKA 启动器）→ 上车 → 电台轮盘 → 「网易云电台」
-   - 歌词在同步歌单时会自动预生成（全部歌曲的歌词时间轴打包进 `<runner>\scripts\lib\netease_lyrics_library.luau` + 歌词长条图 `<runner>\scripts\lyrics\*.png`），**不需要任何后台服务**；之后在游戏里电台为「网易云电台」时按手柄 **Y** 开关歌词。换过歌后可双击 `05-预生成歌词.bat` 重新生成。
+2. 确认 GTA6 + VODKA 已装好（runner 目录里有 `vodka.exe`）
+3. 双击 **`网易云电台.bat`** → 浏览器自动打开本地面板（`http://127.0.0.1:<端口>/`）
+   - 首次使用点「工具 → 一键安装 / 更新」：装 Python 依赖 → 自动探测 runner 并部署 Mod → 同步歌单 → 生成 PC 音量条配置（默认 30 首，想改到 100 首到「歌曲池」改上限）
+   - **没装 Python 不用手动下载**：`tools\find_python.bat /auto` 会自动下载官方安装包并静默安装（优先国内镜像，约 26MB / 十几秒），只装给当前用户、不需要管理员权限
+4. 面板「账号与音源」里选音源（网易云音乐 / QQ 音乐 / 酷狗音乐）并登录：
+   - 网易云音乐：本机 PC 客户端已登录就自动复用（不用扫码）；也可以点「扫码登录」
+   - QQ 音乐 / 酷狗音乐：点「扫码登录」，用手机 QQ / 酷狗音乐 App 扫码
+5. 面板「工具 → 启动游戏（后台同步 + VODKA）」→ 上车 → 电台轮盘 → 「网易云电台」
+   - 歌词在同步歌单时会自动预生成（全部歌曲的歌词时间轴打包进 `<runner>\scripts\lib\netease_lyrics_library.luau` + 歌词长条图 `<runner>\scripts\lyrics\*.png`），**不需要任何后台服务**；之后在游戏里电台为「网易云电台」时按手柄 **Y** 开关歌词。换过歌后可在面板「歌词 → 按现有歌曲预生成」重新生成。
 
 ## 从 Git 仓库安装（和压缩包等价）
 
@@ -56,7 +59,7 @@ runner 判据只有一条：**目录里有 `vodka.exe`**。探测按优先级依
 python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 ```
 
-启动器找不到时，在 `tools\launcher_path.txt` 写一行启动器目录或 `vodka-launcher.exe` 全路径，`03-启动游戏+同步.bat` 会优先读它。
+启动器找不到时，在 `tools\launcher_path.txt` 写一行启动器目录或 `vodka-launcher.exe` 全路径，面板「工具 → 启动游戏」会优先读它。
 
 ### 玩家装过别的 VISE / 整合包怎么办（安装器自动处理）
 
@@ -69,23 +72,29 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 
 `vise-menu-settings.json`、`vise-mnk.ini` 这类本包没有的文件不会被覆盖；玩家自己的其他 mod（`plugins\*.asi`、`scripts\*.luau`）也不受影响。
 
-### 十一个 bat 的分工
+### 一个入口 bat + 五个面板页签
 
-| 文件 | 作用 | 一键安装会跑吗 |
+v1.6.0 起根目录只剩 **`网易云电台.bat`** 一个入口（双击打开本地面板 `http://127.0.0.1:<端口>/`），
+原来的 01~10 + 一键安装 共 11 个 bat 全部收进面板。面板只监听 127.0.0.1，关掉黑窗口即退出。
+
+| 面板位置 | 作用 | 对应旧 bat |
 |---|---|---|
-| `一键安装.bat` | 依次执行 04 → 01 → 02 → 09 | 本体 |
-| `01-安装Mod.bat` | 部署 asi + Luau 脚本到 runner | ✅ 第 2 步 |
-| `02-同步歌单.bat` | 下歌 + **自动**预生成歌词（内含 05） | ✅ 第 3 步 |
-| `03-启动游戏+同步.bat` | 拉起游戏；后台补同步+生成歌词 | ❌ 需自行双击 |
-| `04-安装Python依赖.bat` | 装 4 个 Python 库 | ✅ 第 1 步 |
-| `05-预生成歌词.bat` | 重抓歌词：先补登记你自己拖进 `music` 的歌，再抓歌词（`--lyrics-only`） | ⚠️ 由 02 内部调用 |
-| `06-重抓指定歌词.bat` | 修单曲歌词（需交互输入） | ❌ 按需使用 |
-| `07-更新歌单.bat` | 换一批新歌（旧歌移到 `removed-music`）——**换血**，总数不变 | ❌ 按需使用 |
-| `08-找回换掉的歌.bat` | 把 07 移走的歌搬回来 | ❌ 按需使用 |
-| `09-更新PC音量条配置.bat` | 把 `radio.ini` 的默认音量/键位生成给 `radio_pc.luau`（PC 音量条；改过 `radio.ini` 才需要重跑，游戏内按 = / - 不用） | ✅ 第 4 步（失败可单独重跑） |
-| `10-扩充歌单.bat` | **扩容**：保留现有歌、把池子加到目标总数（例如 30 → 100；调 `--pool N`；超过 120 首会提醒歌词库上限） | ❌ 按需使用 |
+| 工具 → 一键安装 / 更新 | 装依赖 → 部署 Mod → 同步歌单 → 生成音量条配置 | `一键安装.bat` |
+| 工具 → 只部署 Mod 到 VODKA | 部署 asi + Luau 脚本到 runner | `01-安装Mod.bat` |
+| 歌曲池 → 同步歌单（补满） | 下歌 + **自动**预生成歌词 | `02-同步歌单.bat` |
+| 工具 → 启动游戏（后台同步 + VODKA） | 拉起游戏；后台补同步 + 生成歌词 | `03-启动游戏+同步.bat` |
+| 工具 → 修复 Python 依赖 | 装 requests / mutagen / cryptography / pillow / qrcode | `04-安装Python依赖.bat` |
+| 歌词 → 按现有歌曲预生成 | 补登记玩家拖进 `music` 的歌，再抓歌词（`--lyrics-only`） | `05-预生成歌词.bat` |
+| 歌词 → 重抓指定歌词 | 修单曲歌词（输入歌名/歌手关键词，`*` = 全部） | `06-重抓指定歌词.bat` |
+| 歌曲池 → 换一批 | 换一批新歌（旧歌移到 `removed-music`）——**换血**，总数不变 | `07-更新歌单.bat` |
+| 歌曲池 → 找回最近一批 / 找回全部 | 把换掉的歌搬回来 | `08-找回换掉的歌.bat` |
+| 工具 → 生成 PC 音量条配置 | 把 `radio.ini` 的默认音量/键位生成给 `radio_pc.luau`（改过 `radio.ini` 才需要重跑，游戏内按 = / - 不用） | `09-更新PC音量条配置.bat` |
+| 歌曲池 → 改上限并同步 | **扩容**：保留现有歌、把池子加到目标总数（例如 30 → 100；调 `--pool N`；超过 120 首会提醒歌词库上限） | `10-扩充歌单.bat` |
+| 账号与音源 | 选音源（网易云 / QQ 音乐 / 酷狗音乐）+ 扫码登录 / 退出登录 | v1.6.0 新增 |
+| 歌单来源 | 勾选从哪些歌单挑歌 / 手动填歌单 ID | 取代手改 `config.json` 的 playlists |
+| 歌曲池 → 清空歌曲池 | 全部移到 `removed-music`（不硬删，可找回） | v1.6.0 新增 |
+| 工具 → 打开文件夹 / 查看日志 / 环境 | 打开 music、removed-music；看 sync_radio.log / lyrics_pregen.log | v1.6.0 新增 |
 
----
 
 ## 0. 一句话目标
 
@@ -128,16 +137,17 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 |---|---|
 | GTA6 游戏本体 | 能正常进游戏，**build 1.0.2.1**。`vise-bundle.json` 里 `target_build: "1.0.2.1"`，版本不符插件不加载 |
 | VODKA 启动器 | 目录里有 **`vodka.exe`** 才算 runner（`install_mod.py` 唯一判据）。runner ≠ 游戏本体目录（游戏本体是 `game_scarlett_master.exe`） |
-| 网易云音乐 PC 客户端，**已登录** | 脚本读 `%LOCALAPPDATA%\Netease\CloudMusic\webapp*\Cookies` 里的 `MUSIC_U`，复用登录态、不用扫码。包里无歌曲、无账号 |
+| 音源账号（三家任选其一） | 网易云音乐：本机 PC 客户端已登录就自动读 `%LOCALAPPDATA%\Netease\CloudMusic\webapp*\Cookies` 里的 `MUSIC_U` 复用登录态；也可在面板扫码。QQ 音乐 / 酷狗音乐：面板「账号与音源 → 扫码登录」，手机 QQ / 酷狗音乐 App 扫码。登录态存 `%APPDATA%\NetEaseRadio\accounts.json`，包里无歌曲、无账号 |
 | Windows 10/11 **64 位** | VISE bundle 是 `windows-x64`；登录态解密用 Windows DPAPI（`CryptUnprotectData`）+ AES-256-GCM |
 | 磁盘空间 ~1.1 GB | 歌曲池 100 首，落在 `<runner>\plugins\gta6-custom-radio\music` |
 
 **不需要操心**：
 
 - **Python 3.8+**：没装也行，`tools\find_python.bat /auto` 会从华为云 / npmmirror / python.org 三源下载 3.12.10 并静默安装（`/quiet InstallAllUsers=0 PrependPath=1`，免管理员）。
-- **pip 依赖** `requests` / `mutagen` / `cryptography` / `pillow`：`04` 或一键安装自动装（腾讯云源 → 清华源兜底），装完用 `import` 实跑验证。
+- **pip 依赖** `requests` / `mutagen` / `cryptography` / `pillow` / `qrcode`：面板「工具 → 修复 Python 依赖」或一键安装自动装（腾讯云源 → 清华源兜底），装完用 `import` 实跑验证；缺依赖时面板会自动先补装再跑动作。
 - **VISE**：已打包在 `mod\`（`vise_core.dll` 0.5.2、`xinput1_4.dll` entry_proxy、`ViceHook.dll`、`vise-luau.asi`、`vise-vfs.asi`），不用另外下载安装。
 - **ffmpeg / 解码器 / 管理员权限 / 黑胶 VIP**：都不需要。非 VIP 也能用，只是部分歌会被跳过（试听片段固定不播，没有开关）。
+- **VIP / 付费歌**：三家音源都会跳过并在日志里明确提示（「VIP / 付费歌不做跨平台找源，直接跳过」），不做跨平台找源。
 
 > 排错提示：如果同步脚本报「未找到网易云客户端数据目录」，让使用者**先打开网易云客户端并确认已登录**；客户端版本不同，数据目录名可能是 `webapp91x64` 或 `webapp91x32`，`client_cookie.default_client_dir()` 会自动扫 `webapp*` 找同时含 `Cookies` + `LocalPrefs.json` 的那个。
 
@@ -146,41 +156,32 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 ## 3. 包里有什么
 
 ```
-网易云电台Mod_v1.5.4/
+网易云电台Mod_v1.6.0/
 ├─ AI安装指令.md          ← 本文件，先读它
 ├─ README_必读.txt         ← 人类速览版
-├─ 一键安装.bat            ← 新手只要这一个（11 个 bat 都在根目录）
-├─ 01-安装Mod.bat          ← 以下为手动兜底
-├─ 02-同步歌单.bat
-├─ 03-启动游戏+同步.bat
-├─ 04-安装Python依赖.bat
-├─ 05-预生成歌词.bat
-├─ 06-重抓指定歌词.bat
-├─ 07-更新歌单.bat
-├─ 08-找回换掉的歌.bat
-├─ 09-更新PC音量条配置.bat
-├─ 10-扩充歌单.bat
+├─ 网易云电台.bat          ← ★唯一入口：双击打开本地面板（账号 / 歌单 / 歌曲池 / 歌词 / 工具）
 ├─ 更新说明.txt            ← 这一版改了什么（先看这个）
 ├─ SHA256SUMS.txt          ← 包内文件校验和（按本包实际文件生成）
 ├─ mod/                    ← VISE + Custom Radio 的完整干净文件（music\ 为空）
 ├─ tools/
+│   ├─ panel.py            ← 本地面板（127.0.0.1，只用标准库；网易云电台.bat 启动的就是它）
 │   ├─ install_mod.py      ← 安装器（自动探测路径，你直接运行它）
-│   ├─ sync_radio.py       ← 歌曲同步器（自动跟随探测到的 runner）
+│   ├─ sync_radio.py       ← 歌曲同步器（多音源：网易云 / QQ 音乐 / 酷狗音乐）
 │   ├─ start_game.py       ← 后台同步 + 启动启动器
-│   ├─ lyrics_pregen.py    ← 歌词预生成（同步完自动调用）
-│   ├─ gen_radio_pc_config.py ← PC 音量条配置生成（一键安装末尾调用）
+│   ├─ lyrics_pregen.py    ← 歌词预生成（同步完自动调用；三家音源依次兜底）
+│   ├─ gen_radio_pc_config.py ← PC 音量条配置生成（面板「工具」页调用）
 │   ├─ find_python.bat     ← 找 Python（找不到就自动下载装）
-│   ├─ ensure_deps.bat     ← 依赖自检（缺库自动 pip install）
 │   ├─ config.example.json ← 脱敏配置模板（账户和路径都留空）
-│   └─ nr/                 ← api.py / client_cookie.py / config.py / discover.py / upgrade.py / layout.py / prefs.py / song_name.py / __init__.py
+│   └─ nr/                 ← accounts.py / sources/（netease / qq / kugou）/ api.py / client_cookie.py /
+│                            config.py / discover.py / upgrade.py / layout.py / prefs.py / song_name.py
 └─ docs/                   ← 示意图（preview.png / install-steps.png）
 ```
 
 > 这是**纯净版（外发包）**的目录：只有玩家双击就能用的东西，不含开发文档 /
 > 开发脚本 / SDK / 示例脚本 / 歌曲文件。源码仓库里的开发文档（AGENTS、工作流等）不在包内。
 
-> **bat 必须留在根目录。** 每个 bat 都用 `%~dp0`（自身所在目录）拼 `tools\` 路径，
-> 挪进子目录会全部失效。整理目录时别动它们。
+> **`网易云电台.bat` 必须留在根目录。** 它用 `%~dp0`（自身所在目录）拼 `tools\` 路径，
+> 挪进子目录会失效。整理目录时别动它。
 
 `mod\plugins\gta6-custom-radio\radio.ini` 已配好：电台名=网易云电台、随机播放、游戏原生音频引擎、台标 `logo.png`，**菜单文案已汉化**。不用再改电台配置。
 
@@ -192,7 +193,7 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 
 ### 第 1 步：确认 Python 环境
 
-运行 `python --version`，需要 Python 3.8+。若没有，**直接执行 `一键安装.bat` 或任一 bat**，它们会自动下载安装（Python 3.12.10，只装当前用户），装完自动继续。
+运行 `python --version`，需要 Python 3.8+。若没有，**直接双击 `网易云电台.bat`**，它会经 `tools\find_python.bat /auto` 自动下载安装（Python 3.12.10，只装当前用户），装完自动继续。
 
 > 判定 Python 一律走 `tools\find_python.bat`，它会按 `py -3` → `python -c` 实跑校验 → 注册表 → 常见安装路径 的顺序找。
 > **不要用 `where python` 判断**：微软商店会在 `%LOCALAPPDATA%\Microsoft\WindowsApps\` 放一个 `python.exe` 假占位符（`AppInstallerPythonRedirector.exe`），`where` 会命中它，而它执行时退出码 49、不输出任何东西，容易被误判成「没装 Python」。
@@ -224,12 +225,19 @@ python tools\install_mod.py --target "E:\另一个runner目录"     # 可多次
 python tools\install_mod.py --search "E:\Games"               # 或让脚本扫一个根目录
 ```
 
-### 第 3 步：让使用者的网易云账号生效
+### 第 3 步：让使用者的账号生效（选音源 + 登录）
 
-**前提**：使用者本机 **网易云音乐 PC 客户端已登录自己的账号**。脚本复用客户端登录态（读 cookie），不需要扫码——扫码接口目前被风控拦截（返回 `code=8821`）。
+**前提**（三家任选其一，面板「账号与音源」里选）：
+- **网易云音乐**（默认）：本机 **网易云音乐 PC 客户端已登录**，脚本复用客户端登录态（读 cookie）；也可以在面板点「扫码登录」。
+- **QQ 音乐**：面板「账号与音源 → QQ 音乐 → 扫码登录」，用手机 QQ 扫码（换 `musickey`）。
+- **酷狗音乐**：面板「账号与音源 → 酷狗音乐 → 扫码登录」，用酷狗音乐 App 扫码（换 `token`）。
+
+登录态统一存在 `%APPDATA%\NetEaseRadio\accounts.json`，三家各自保存、切换音源不用重登、换包/重装不丢。
 
 ```
-python tools\sync_radio.py
+python tools\sync_radio.py                 # 用当前音源的登录态同步
+python tools\sync_radio.py --provider qq   # 切到 QQ 音乐并记住
+python tools\sync_radio.py --login kugou   # 扫码登录酷狗（命令行，不带值 = 当前音源）
 ```
 
 脚本会自动解析要同步的 `music\` 目录（来自 `tools\config.json` + 安装记录 + 启动器配置自动探测），不需要手改路径。期望日志：
@@ -249,10 +257,11 @@ python tools\sync_radio.py
 > `webapp91x64` 改成实际存在的目录（用 `dir "%LOCALAPPDATA%\Netease\CloudMusic"` 查），再重跑同步。
 
 > **音质/版权**：黑胶 VIP 账号能下 320k/FLAC；非 VIP 大多只能拿到试听片段，脚本会跳过。个别歌无版权属正常。
+> 三家音源都这样：**VIP / 付费歌直接跳过并提示**（日志末尾汇总各原因跳过多少首），不做跨平台找源。
 
 ### 第 4 步：进游戏验证
 
-用使用者机器上的 VODKA 启动器进入游戏（若 `03-启动游戏+同步.bat` 找不到启动器，就让使用者手动开，或把启动器所在目录写进 `tools\launcher_path.txt`）。进游戏后上车打开**电台轮盘**，找到 **「网易云电台」**（红底白云 `logo.png`），选中播放。暂停菜单里是中文的「网易云电台设置」。
+用使用者机器上的 VODKA 启动器进入游戏（若面板「工具 → 启动游戏」找不到启动器，就让使用者手动开，或把启动器所在目录写进 `tools\launcher_path.txt`）。进游戏后上车打开**电台轮盘**，找到 **「网易云电台」**（红底白云 `logo.png`），选中播放。暂停菜单里是中文的「网易云电台设置」。
 
 **全电台按键增强**（`mod\scripts\radio_pad_all.luau`，VISE 自动加载）：按住十字键左打开电台轮盘时，
 **X / B = 下一首**、**十字键上 = 音量加**、**十字键下 = 音量减**——对轮盘里的**所有电台**生效（原版电台也一样）；
@@ -260,7 +269,7 @@ python tools\sync_radio.py
 音量调节在车内生效（音量属于车载电台），每次 ±0.1，跨会话记住。首次按键会写 `<runner>\vise.log`
 （搜 `[radio-pad]`），可用于排错。
 
-**PC（键鼠）音量条与操作提示**（`mod\scripts\radio_pc.luau`，VISE 自动加载；配置来自生成模块 `mod\scripts\lib\radio_pc_config.luau`，由 `tools\gen_radio_pc_config.py` 读 `radio.ini` 生成，双击 `09-更新PC音量条配置.bat` 运行）：
+**PC（键鼠）音量条与操作提示**（`mod\scripts\radio_pc.luau`，VISE 自动加载；配置来自生成模块 `mod\scripts\lib\radio_pc_config.luau`，由 `tools\gen_radio_pc_config.py` 读 `radio.ini` 生成，面板「工具 → 生成 PC 音量条配置」运行）：
 
 *背景（为什么需要这个脚本）*：插件其实**已经**给键盘绑好了全套键位（`radio.ini` 第 90-95 / 194-198 行）：`key_vol_up==`、`key_vol_down=-`、`key_next_track=END`、`key_prev_track=HOME`、`key_next_source=PGDN`、`key_prev_source=PGUP`、`key_pause=PAUSE`；这些是**全局绑定**，轮盘内外、车里车外都生效（`radio.log` 实测：轮盘打开期间 `Custom volume` 一路 85→25→45 变化，轮盘内按 `END` 也记录了 `next track`）。**缺的只有可视化**：插件的音量竖条只在「轮盘打开 + `pad_wheel_vol_up/down` 手柄十字键」时才画（`radio.ini` 原注释 "while the wheel is open, the configured buttons change the volume ... A vertical bar under the song bar stays on the open wheel"），键盘的 `=`/`-` 不经过轮盘 → 音量真的变了但屏幕上没有任何反馈，看起来像没生效。
 
@@ -273,7 +282,7 @@ python tools\sync_radio.py
 *键位不写死*：全部从生成模块读，用户在 `radio.ini` 改了 `key_vol_up` 等键，重跑 `09` 即可同步，不会出现「插件响应 A 键、脚本等 B 键」的错位。UI 按屏幕**高度**缩放（`sh/1080`）而非宽度，因为竖条高度是主视觉量，16:9 / 21:9 都能对上。排错：`<runner>\vise.log` 搜 `[radio-pc]`（启动时会打印实际生效的键位与两边音量）。
 
 **歌词**（`mod\scripts\netease_lyrics.luau` + 预生成脚本 `tools\lyrics_pregen.py`，**不需要任何后台常驻进程**）：当前电台是「网易云电台」且**打开电台轮盘（按住十字键左）**时按手柄 **Y** 或键盘 **INSERT** 打开/关闭歌词（**仅限网易云电台**；不打开轮盘时 Y 是游戏通用键，不会误触；别的电台按无效；轮盘左下角控制面板最后一行显示「显示歌词 Y」），开关状态跨会话记住（默认开）。显示在**屏幕右下角**（VISE overlay 自绘）：当前句大字，已唱过的部分按本句时长从左到右染成 GTA6 霓虹粉（卡拉OK 进度），未唱部分是暗白色；下面一行是下一句（小一号半透明）；左边一条粉→橙渐变强调条，背后一块半透明深色圆角底；间奏空行/前奏时暗色预告下一句 + 下方一条细进度条（随时间填满，不会看起来像卡住）。
-歌词预生成（一次性运行，`02-同步歌单.bat` / `03-启动游戏+同步.bat` 会在同步歌单后自动调用，也可双击 `05-预生成歌词.bat`）：扫描 `<runner>\plugins\gta6-custom-radio\music` 里每首歌的标签（歌名/歌手，和游戏轮盘显示的一致），查网易云歌词（`tools\lyrics_cache.json` 缓存，开头「作词/作曲…」制作信息已过滤），用 PIL 渲染透明长条 PNG（`<runner>\scripts\lyrics\<id>_<内容指纹>_pN.png`，白字黑描边，歌词没变就复用旧图），并把**全部歌曲**的歌词时间轴 + 每行宽度 + 分页 + 歌名索引打包成一个 Luau 模块 `<runner>\scripts\lib\netease_lyrics_library.luau`。
+歌词预生成（一次性运行，面板「歌曲池 → 同步歌单」/「工具 → 启动游戏」会在同步歌单后自动调用，也可点「歌词 → 按现有歌曲预生成」）：扫描 `<runner>\plugins\gta6-custom-radio\music` 里每首歌的标签（歌名/歌手，和游戏轮盘显示的一致），查歌词（`tools\lyrics_cache.json` 缓存；网易云主查，QQ 音乐 / 酷狗音乐兜底；开头「作词/作曲…」制作信息已过滤），用 PIL 渲染透明长条 PNG（`<runner>\scripts\lyrics\<id>_<内容指纹>_pN.png`，白字黑描边，歌词没变就复用旧图），并把**全部歌曲**的歌词时间轴 + 每行宽度 + 分页 + 歌名索引打包成一个 Luau 模块 `<runner>\scripts\lib\netease_lyrics_library.luau`。
 游戏里脚本每 0.15 秒用 `VISE::_GET_TEXT_LABEL` 读 Custom Radio 写进游戏文字表的歌曲/歌手标签（它每换一首歌把标签设成 `joaat("9900000+n"+"S"/"A")`，n 每首 +1；脚本按 id 扫描后从上次的 id 往后找，**不调用 `AUDIO::_FIND_ENTITY_RADIO_SONG_TEXT`**——那个会被插件当成音箱界面还在查询，让它的控制面板收不起来），按「歌手 - 歌名」查库、用 `vise.time.clock()` 墙钟增量计时画进度（轮盘打开时游戏减速也不影响；暂停菜单/加载时游戏时钟停走 0.5s 即冻结歌词，恢复后继续）；标签找不到时先扫 0..31（刚打开电台标签编号还小）再线性扫；**快进/快退已整体禁用**（LT/RT 与键盘 O/U 都不再拖动歌曲，左下角控制面板和歌曲进度条两端也不再显示 LT/RT）——**不需要任何后台服务**。切到「网易云电台」（含切走再切回）时**随机换一首新歌从头播**、歌词也从头开始（`radio.ini` 的 `radio_clock=1` + asi 补丁 11/13；离开不足 3 秒再切回来插件不换歌，歌曲原地继续）；切到别的电台 / 关收音机时歌词冻结。轮盘打开时 **RT = 加快歌词、LT = 减慢歌词**（左侧控制面板有「加快歌词 RT」「减慢歌词 LT」两行；LT/RT 已不再快进快退；**这个微调只对当前这一首歌有效**：换歌或重新进游戏都会清零，回到歌词原本的速度）；歌词的位置/大小原本在游戏 **「设置 → 显示」标签页最末尾的 Lyrics 分区**里调（英文 7 行：Show lyrics / Lyrics font ± / Lyrics up·down·left·right）——**当前已屏蔽**（`SETTINGS_UI_ENABLED=false`：注册分区会让设置→显示页出现带锁异常行 701/9701、51/101 之类，先用默认位置/字号，没有 F8 面板；键盘只有 **INSERT** 这一个开关歌词的键）；**分区名与行标签必须是英文 ASCII**——VISE 会把标题算成 32 位 joaat 哈希再去游戏文字表查条目（`vise_core.dll` 日志 `game ui pause row: added id=0x%08X label=0x%08X`），中文串查不到条目会让整行退化成只有锁图标 + `/` + `‹ ›` 的空壳行，分区标题也不显示（v1.4 首发踩过，已修）；单行歌词过长时会自动缩小到不超过屏宽 32%（默认位置也上移到 0.86 屏高，避开右下角游戏 HUD）。轮盘里 B=下一首、X=上一首（网易云电台由插件自己处理，原版电台由 `radio_pad_all.luau` 处理）。歌词里的**制作名单行全部过滤不显示**（作词/作曲/编曲/制作/混音/母带/录音/乐器/封面/策划/统筹/出品 等；`lyrics_pregen.py` 的 `is_credit_line()`）。没预生成 / 歌不在库里就不显示歌词（不影响电台播放）。排错：`<runner>\vise.log`（搜 `[netease-lyrics]`，会打印识别到的歌名和是否命中歌词库）。
 
 若电台没出现或没声音，看这两个日志定位：
@@ -283,7 +292,7 @@ python tools\sync_radio.py
 
 ### 第 5 步：日常使用
 
-**换一批歌（听腻了）**：双击 `07-更新歌单.bat`，直接回车 = 换掉当前全部歌曲、从歌单补同样多的新歌。
+**换一批歌（听腻了）**：面板「歌曲池 → 换一批」，弹窗里 N 留空 = 换掉当前全部歌曲、从歌单补同样多的新歌。
 
 等价的命令行（AI 直接用这个）：
 
@@ -295,9 +304,9 @@ python tools\sync_radio.py --rotate --yes                     # 换掉全部，�
 
 `--rotate` 不带数字 = 用当前 `pool_tracks` 的数量。它会先把最旧的 N 首移到 `removed-music`，再从来源歌单里挑**和现有池子不重复**的 N 首补进来；新歌不够时按实际数量换（不会出现退了旧歌补不回来、池子净缩水的情况）。
 
-**扩到更多首（30 → 100）**：双击 `10-扩充歌单.bat`，输入目标总数（或 `a` 直接 100；回车 = 取消）。
+**扩到更多首（30 → 100）**：面板「歌曲池 → 歌曲池上限填 100 → 改上限并同步」。
 它会**保留现有全部歌曲**、只把差的数量补进来，并把目标数写进 runner 下的 `.radio_prefs.json`（`config.json` 同步一份）。
-注意别拿 `07-更新歌单.bat` 当扩容用 —— 07 是换血（退 N 补 N，总数不变）。命令行等价写法：
+注意别拿「换一批」当扩容用 —— 换一批是换血（退 N 补 N，总数不变）。命令行等价写法：
 
 ```
 python tools\sync_radio.py --pool 100          # 目标总数 100（写进 .radio_prefs.json，之后 02 也按 100 同步）
@@ -324,12 +333,13 @@ python tools\sync_radio.py --restore           # 全部找回（池子会变大�
 > **歌单太小填不满池子**：脚本会打印三档补救办法（扩大来源 / 加收藏歌单 ID / 把 `pool_tracks` 改小）。
 > 默认已经带 `daily` 兜底，新账号「我喜欢的音乐」是空的时候也能凑出歌。
 
-- 加歌 / 扩容：双击 `10-扩充歌单.bat`（最省事），或 `python tools\sync_radio.py --pool 新数量`（写进 runner 下 `.radio_prefs.json`），再双击 `02-同步歌单.bat` 同步；同步完会自动预生成歌词。池子满时直接双击 02 不会加歌（只提示已满）。超过 120 首会提醒歌词库单文件上限（256KB）。
+- 加歌 / 扩容：面板「歌曲池 → 改上限并同步」（最省事），或 `python tools\sync_radio.py --pool 新数量`（写进 runner 下 `.radio_prefs.json`），再点「歌曲池 → 同步歌单」；同步完会自动预生成歌词。池子满时点同步不会加歌（只提示已满）。超过 120 首会提醒歌词库单文件上限（256KB）。
 - 改歌单来源：编辑 `tools\config.json` 的 `game_radio.playlists`（`fav` / `daily` / `all_mine` / 歌单数字 id）。
 - 改数量/音质：`python tools\sync_radio.py --pool N`（数量，写 `.radio_prefs.json`）、`game_radio.quality`（音质，`config.json`）。
-- 缩池确认：歌曲数超过上限时，交互式运行（02 等双击）会先问 `确认缩池？[y/N]`（默认不缩）；后台/非交互运行只记日志、不动歌。
-- 一键启动：`03-启动游戏+同步.bat`（后台同步歌单 + 自动预生成歌词 + 自动找启动器；找不到时可用 `tools\launcher_path.txt` 指定）。
-- 歌词预生成：双击 `05-预生成歌词.bat`（实际执行 `python tools\sync_radio.py --lyrics-only`，几秒钟；同步歌单/启动游戏后也会自动跑）。换过歌 / 删过歌 / 想重拉歌词时双击一次即可。
+- 缩池确认：歌曲数超过上限时，面板「同步歌单」会先弹窗确认（默认不缩）；后台/非交互运行只记日志、不动歌。
+- 一键启动：面板「工具 → 启动游戏」（后台同步歌单 + 自动预生成歌词 + 自动找启动器；找不到时可用 `tools\launcher_path.txt` 指定）。
+- 清空歌曲池：面板「歌曲池 → 清空歌曲池」（音频移到 `removed-music`，不硬删；命令行 `python tools\sync_radio.py --wipe --yes`）。
+- 歌词预生成：面板「歌词 → 按现有歌曲预生成」（实际执行 `python tools\sync_radio.py --lyrics-only`，几秒钟；同步歌单/启动游戏后也会自动跑）。换过歌 / 删过歌 / 想重拉歌词时点一次即可。
 
   > **为什么是 `--lyrics-only` 而不是直接跑 `lyrics_pregen.py`**：`--lyrics-only` 会先调
   > `adopt_existing_files` 把「磁盘上有、state 里没登记」的音频补登记进 `tracks`，再抓歌词。
@@ -337,7 +347,7 @@ python tools\sync_radio.py --restore           # 全部找回（池子会变大�
   > 下次换血时可能被误判。想指定 runner 时用 `python tools\lyrics_pregen.py --runner "D:\你的VODKA目录"`。
 
 - **玩家自己往 music 目录加歌（不需要网易云账号）**：直接把音频文件拖进
-  `<VODKA>\plugins\gta6-custom-radio\music\`，然后双击 `03-启动游戏+同步.bat` 或 `05-预生成歌词.bat`。
+  `<VODKA>\plugins\gta6-custom-radio\music\`，然后面板「工具 → 启动游戏」或「歌词 → 按现有歌曲预生成」。
   脚本会自动识别新文件并抓歌词，命令行等价写法：
 
   ```
@@ -363,7 +373,7 @@ python tools\sync_radio.py --restore           # 全部找回（池子会变大�
   > song id，会把脚本自己下载的歌也标成 `adopted`，导致可退候选变少。这个开关按「文件名符合
   > `track_filename` 格式 + `ts` 呈批量写入节奏」两条判据，把误标的标记清掉。新装用户用不到。
 
-- 单曲歌词不对 / 缺失：双击 `06-重抓指定歌词.bat`，输入歌名或歌手（支持中文，可输入 `*` 重抓全部），会清掉这几个关键词命中的缓存再重新抓。命令行等价写法：`python tools\lyrics_pregen.py --refetch "歌名或歌手"`（可多次 `--refetch`，`--refetch "*"` 清空全部缓存）。
+- 单曲歌词不对 / 缺失：面板「歌词 → 重抓指定歌词」，输入歌名或歌手（支持中文，输入 `*` 重抓全部），会清掉这几个关键词命中的缓存再重新抓。命令行等价写法：`python tools\lyrics_pregen.py --refetch "歌名或歌手"`（可多次 `--refetch`，`--refetch "*"` 清空全部缓存）。
 - 游戏内歌词的边界行为（原 README 有，此处保留）：游戏**暂停时歌词一起停住**；切到别的电台 / 关收音机时歌词停住；离开 **3 秒以上**再切回网易云电台会随机换一首新歌从头播；不足 3 秒则歌曲原地继续（歌词会自动补上离开的秒数）；第一次打开网易云电台时歌曲从头开始播（保证歌词对得上）。轮盘里 RT/LT 微调歌词速度**只对当前这首有效**，换歌或重进游戏即复位。
 - 分发包校验（可选）：`certutil -hashfile <文件名> SHA256`，与包内 `SHA256SUMS.txt` 对照。
 
@@ -398,11 +408,11 @@ profiles\, scripts\, licenses\
 
 ## 7. 给 AI 的执行清单
 
-- [ ] 确认 Python 与四个依赖可用（`requests` / `mutagen` / `cryptography` / `PIL`；注意包名是 `pillow`，模块名是 `PIL`）
+- [ ] 确认 Python 与依赖可用（`requests` / `mutagen` / `cryptography` / `PIL` / `qrcode`；注意包名是 `pillow`，模块名是 `PIL`）
 - [ ] `python tools\install_mod.py --find` 看探测结果（路径因机器而异）
 - [ ] `python tools\install_mod.py --yes` 安装；若探测不到，问使用者路径后 `--target`
-- [ ] 确认使用者网易云客户端已登录（必要时改 `client_cookie.py` 的版本目录）
+- [ ] 让使用者在面板「账号与音源」选音源并登录（网易云可复用 PC 客户端；QQ / 酷狗扫码）
 - [ ] `python tools\sync_radio.py` 同步，`--list` 验证 music 目录有歌
-- [ ] 源码仓库里改过代码：`python tools\check_repo.py`（6 项，含回归测试 `tools\test_split_song_name.py`）
+- [ ] 源码仓库里改过代码：`python tools\check_repo.py`（6 项，含回归测试 `tools\test_split_song_name.py` 与 `tools\test_sources.py`）
 - [ ] 提示使用者进游戏在电台轮盘选「网易云电台」验证
-- [ ] 提醒：不要外传生成的 `config.json`
+- [ ] 提醒：不要外传生成的 `config.json` 与 `%APPDATA%\NetEaseRadio\accounts.json`

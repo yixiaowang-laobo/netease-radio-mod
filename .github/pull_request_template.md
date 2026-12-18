@@ -20,7 +20,7 @@
 
 <!-- 动了用户可见行为就填，否则删掉本节 -->
 
-- [ ] 需要升版本（`tools/install_mod.py` 的 `VERSION`、`tools/make_release.py` 的 `VERSION`、`01-安装Mod.bat` 标题、`README_必读.txt` 首行、`AI安装指令.md` 示例目录名，**五处要一致**）
+- [ ] 需要升版本（`tools/install_mod.py` 的 `VERSION`、`tools/make_release.py` 的 `VERSION`、`网易云电台.bat` 标题、`tools/panel.py` 的 `VERSION`、`README_必读.txt` 首行、`AI安装指令.md` 示例目录名，**六处要一致**）
 - 本次版本：`v1.__` → `v1.__`
 
 ## 关联

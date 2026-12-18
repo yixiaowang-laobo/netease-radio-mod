@@ -9,6 +9,34 @@
 
 ---
 
+## v1.6.0 · 2026-12-18
+
+次版本（新功能）：**多音源**（网易云 / QQ 音乐 / 酷狗音乐，三家都能扫码登录）+ **本地面板**（根目录 11 个 bat 收成唯一入口 `网易云电台.bat`，所有操作收进一个网页）。
+
+### 新功能
+
+- **多音源（全局单选一个音源，默认网易云）**：`tools/nr/sources/`（`base.py` 统一接口 + `netease.py` / `qq.py` / `kugou.py`）；`tools/nr/accounts.py` 统一存登录态到 `%APPDATA%\NetEaseRadio\accounts.json`（三家各存各的、换包/重装不丢、切换音源不用重登）。
+  - 网易云：复用 PC 客户端 cookie 的降级仍在，也可面板扫码（`qr_unikey` / `qr_poll`）。
+  - QQ 音乐：扫码换 `musickey`；酷狗音乐：扫码拿 `token`。
+  - 状态 key 带前缀：网易云纯数字、QQ `qq:<songmid>`、酷狗 `kg:<hash>`。
+  - **VIP / 付费歌跳过并明确提示**（日志汇总「跳过原因：VIP 3 / 无版权 1 …」），不做跨平台找源。
+  - 错误按 `SourceError.kind` 分类：**只有 `PERMANENT_KINDS`（vip / nocopyright / notfound）才写 `seen`**；登录失效 / 风控 / 限流 / 网络是临时错误，重跑会重试。
+  - `sync_radio.py` 新参数：`--provider P`（切换并记住）、`--login [P]`（扫码登录，不带值 = 当前音源）、`--wipe`（清空歌曲池：移到 `removed-music`，可 `--restore` 找回；`--wipe --yes` 非交互）。`--pool 0` 修正为走 `resolve_pool` 夹到 1。
+- **本地面板 `tools/panel.py`**（只用标准库 `http.server`，绑 `127.0.0.1` 随机端口，自动开浏览器，单实例：双击两次直接打开原来的地址）：
+  - 5 个页签：**账号与音源**（选音源 / 扫码登录 / 退出登录）、**歌单来源**（勾选歌单 / 手动填歌单 ID）、**歌曲池**（同步 / 换一批 / 预览 / 找回 / 改上限 / 清空 / 音质）、**歌词**（预生成 / 全部重抓 / 重抓指定）、**工具**（一键安装 / 只部署 Mod / 生成音量条配置 / 启动游戏 / 修复依赖 / 打开文件夹 / 看日志 / 环境信息）。
+  - 安全：只监听本机；所有 POST 要带页面内嵌的 `X-NR-Token`；动作白名单 + 参数校验；`subprocess` 传 argv 列表不拼 shell。
+  - 缺依赖（requests / mutagen / cryptography / PIL）时，动作前自动补装（腾讯云 → 清华源），`qrcode` 加入 `PIP_PKGS`。
+- **根目录只留 1 个入口 bat `网易云电台.bat`**：删除原来 01~10 + 一键安装 共 11 个根 bat、`tools/ensure_deps.bat`、`tools/make_bat_09.py`；面板里每个按钮都能对应到原来的 bat（README_必读.txt 有对照表）。
+- **歌词三家兜底**：`lyrics_pregen.py` 网易云查不到时依次用 QQ 音乐、酷狗音乐公开接口（不用登录）；`_artists_text()` 兼容网易云 `[{"name"}]` 与统一接口的 `"A / B"` 字符串。
+- **`install_mod.py` 迁移 provider**：升级时把 `provider` 在 runner 的 `.radio_prefs.json` 与 `config.json` 间对齐（prefs 为真源）。
+
+### 内部 / 清理
+
+- `check_repo.py` 版本号六处：`tools/install_mod.py`、`tools/make_release.py`、`网易云电台.bat`、`tools/panel.py`、`README_必读.txt`、`AI安装指令.md`。
+- `make_clean_pkg.py`：正向断言「根 bat 恰 1 个且是 `网易云电台.bat`」+ 必需文件加 `tools/panel.py`；排除表加 `test_sources.py`；`ensure_deps.bat` / `make_bat_09.py` 不再断言。
+- 新增 `tools/test_sources.py`（离线单测：keys / errors / qq / kugou / provider / accounts / pool_resolution / lyrics_parse），`check_repo.py` 第 6 项自动跑。
+- 文档全量改写旧 bat 口径：`README_必读.txt`、`AI安装指令.md`、`docs/AGENTS.md`、`AGENTS.md`、`docs/CONTRIBUTING.md`、`docs/AI协作指南.md`、`docs/README.md`、`docs/工作流.md`、`docs/踩坑记录.md`、`.github/*` 模板。
+
 ## v1.5.4 · 2026-12-18
 
 小版本（补丁 / 小更新）：修「升级 / 换包以后，调好的歌曲数量又被打回 30 首」这类会偷偷改设置的问题，顺手管住旧文件占地方。

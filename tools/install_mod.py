@@ -29,7 +29,7 @@ from nr import prefs  # noqa: E402
 from nr import upgrade  # noqa: E402
 
 MOD_DIR = os.path.join(os.path.dirname(HERE), "mod")
-VERSION = "1.5.4"
+VERSION = "1.6.0"
 
 # 这些是「运行时由 tools\ 下的脚本预生成」的文件：仓库里只放占位（给校验器/打包用），
 # 安装时不能拿占位覆盖 runner 里已经生成好的真数据。
@@ -221,6 +221,27 @@ def sync_config_paths(runners):
                 pr = dict(pr)
                 pr["pool_tracks"] = int(gr["pool_tracks"])
                 prefs.save_prefs(d, pr)
+            # 音源（v1.6.0）：同理，prefs.provider 是真源；老版本 config.json 里没有 provider 就默认 netease
+            try:
+                from nr.sources import normalize_provider
+                _np = normalize_provider
+            except Exception:
+                _np = lambda x: "netease"  # noqa: E731
+            if str(pr.get("provider") or "").strip():
+                prov = _np(pr.get("provider"))
+                if pr.get("provider") != prov:
+                    pr = dict(pr)
+                    pr["provider"] = prov
+                    prefs.save_prefs(d, pr)
+                cfg["provider"] = prov
+            elif str(cfg.get("provider") or "").strip():
+                prov = _np(cfg.get("provider"))
+                pr = dict(pr)
+                pr["provider"] = prov
+                prefs.save_prefs(d, pr)
+                cfg["provider"] = prov
+            else:
+                cfg["provider"] = "netease"
         except Exception as e:
             print("[配置] 迁移 runner 设置失败（不影响安装）:", e)
 

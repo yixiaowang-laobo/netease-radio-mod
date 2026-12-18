@@ -26,10 +26,10 @@
 `tools/config.json`（含本机网易云 cookie）、`tools/sync_state.json`、`tools/runner_paths.json`、
 `tools/*.log`、`__pycache__/`、`music/` 歌池、`*.part`；以及 runner 侧的 `.radio_state.json` / `.radio_prefs.json`（不进仓库）。
 
-**另外：根目录 11 个 `.bat` 不要移动。** 它们都用 `%~dp0`（自身所在目录）拼 `tools\` 路径，移进子目录会全部失效。
+**另外：根目录唯一入口 `网易云电台.bat` 不要移动。** 它用 `%~dp0`（自身所在目录）拼 `tools\` 路径，移进子目录会失效。（v1.6.0 起原来的 01~10 + 一键安装 共 11 个 bat 已收进 `tools/panel.py` 本地面板，根目录只留这一个入口。）
 
 **两种发布包，别混**（详见 `docs/工作流.md` §7）：
-- **外发给玩家的「纯净版」= `python tools\make_clean_pkg.py`**（只留玩家双击就能用的最小集：根 11 个 bat + `README_必读.txt` + `AI安装指令.md` + `更新说明.txt` + `mod\` 运行文件 + `tools\` 运行脚本 + `docs\` 两张图 + 包内 `SHA256SUMS.txt`；排掉开发文档、开发脚本、`mod/sdk`、`mod/tools`、`mod/scripts/examples`、`mod/docs`、`mod/mods`、`.github`、`release-notes`、`.gitattributes/.gitignore`）。**排除规则以 `tools/nr/layout.py` 为唯一真源**（部署 `install_mod.py` 与打包共用同一份 `MOD_DEV_DIRS` / `REPO_DEV_PREFIXES` / `KEEP_FILES`），自检有正向断言：`mod/profiles/`、歌词库占位、`tools/ensure_deps.bat`、根 bat 11 个。
+- **外发给玩家的「纯净版」= `python tools\make_clean_pkg.py`**（只留玩家双击就能用的最小集：根唯一入口 `网易云电台.bat` + `README_必读.txt` + `AI安装指令.md` + `更新说明.txt` + `mod\` 运行文件 + `tools\` 运行脚本（含 `panel.py`）+ `docs\` 两张图 + 包内 `SHA256SUMS.txt`；排掉开发文档、开发脚本、`mod/sdk`、`mod/tools`、`mod/scripts/examples`、`mod/docs`、`mod/mods`、`.github`、`release-notes`、`.gitattributes/.gitignore`）。**排除规则以 `tools/nr/layout.py` 为唯一真源**（部署 `install_mod.py` 与打包共用同一份 `MOD_DEV_DIRS` / `REPO_DEV_PREFIXES` / `KEEP_FILES`），自检有正向断言：`mod/profiles/`、歌词库占位、`tools/panel.py`、根 bat 恰 1 个（`网易云电台.bat`）。
 - **开发快照 = `python tools\make_release.py`**（完整仓库快照，只排 8 个开发文档 + `.github/`，给开发者/备份用，**不是外发包**）。
 - 玩家文档（`README_必读.txt` / `AI安装指令.md`）引用的文件必须真在纯净版里；新增开发文档/开发脚本要同步加进 `make_clean_pkg.py` 的排除表。
 
@@ -45,4 +45,4 @@
 | 4 | [`docs/工作流.md`](docs/工作流.md) | 双机同步、asi 补丁流程、发版、排错 |
 
 收工前跑一条命令：`python tools\check_repo.py`（校验和 / 语法 / bat 编码 / 隐私文件 / 版本号一致性 / 回归测试 `tools/test_*.py`，共 6 项）。
-**版本号**：三段 `vX.Y.Z`，补丁 / 修 bug / 小更新只升第三位（v1.5 → v1.5.1），新功能才升次版本；六个位置要一致（见 `docs/CONTRIBUTING.md` §3）。
+**版本号**：三段 `vX.Y.Z`，补丁 / 修 bug / 小更新只升第三位（v1.5 → v1.5.1），新功能才升次版本；六个位置要一致（`tools/install_mod.py`、`tools/make_release.py`、`网易云电台.bat`、`tools/panel.py`、`README_必读.txt`、`AI安装指令.md`，见 `docs/CONTRIBUTING.md` §3）。

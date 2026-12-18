@@ -6,7 +6,7 @@
   玩家解压新版本到新目录 -> install_mod.sync_config_paths 从 config.example.json
   重建 config.json -> pool_tracks 回到默认 30 -> 下一次 02 同步把池子从 100 缩回 30。
   这和歌曲池状态（.radio_state.json）是同一类问题：**玩家资产必须跟 runner 走**。
-  pool_tracks 由 --pool / 10-扩充歌单.bat / 一键安装写入，写入即落这里；
+  pool_tracks 由 --pool / 面板「歌曲池 → 调整池大小」写入，写入即落这里；
   换包、删包、重装、换目录都不影响。config.json 里的 game_radio.pool_tracks
   降级为「没有 prefs 时的初始值」（安装器生成 config 时会用 prefs 的值回填）。
 
@@ -14,10 +14,15 @@
   {
     "schema": "nr.radio_prefs.v1",
     "updated": "2026-12-18 15:00:00",
+    "provider": "netease",           // 可选；netease / qq / kugou（v1.6.0 起，有则覆盖 config.json）
     "pool_tracks": 100,
     "playlists": ["fav", "daily"],   // 可选；有则覆盖 config.json
     "quality": "exhigh"              // 可选；有则覆盖 config.json
   }
+
+provider 为什么也放 runner 侧（v1.6.0）：它跟 pool_tracks 一样是「玩家的选择」——
+玩家在网页面板里切到 QQ 音乐后，换新版本/换目录不该被打回网易云。
+config.json 里的 provider 只是新装默认值；install_mod 回填时会用 prefs 的值覆盖。
 """
 import json
 import os
@@ -27,6 +32,9 @@ PREF_NAME = ".radio_prefs.json"
 PREF_SCHEMA = "nr.radio_prefs.v1"
 POOL_MIN = 1
 POOL_MAX = 5000
+
+# 玩家设置里允许写进 .radio_prefs.json 的字段（文档用；load_prefs 原样读，不强制过滤）
+PREF_KEYS = ("provider", "pool_tracks", "playlists", "quality")
 
 
 def pref_path(runner):

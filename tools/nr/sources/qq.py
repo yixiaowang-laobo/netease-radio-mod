@@ -1,0 +1,530 @@
+# -*- coding: utf-8 -*-
+"""QQ 音乐适配层：扫码登录（ptqrshow/ptqrlogin → OAuth → QQLogin 换 musickey）、
+我的歌单、歌单歌曲、取流（UrlGetVkey）、歌词、搜索。
+
+参考实现：kendu76/dsh-music-player lib/qq.js（纯 QQ 扫码链路）。
+接口实测（2026-12-18）：
+  · 匿名：搜索 client_search_cp / 歌词 fcg_query_lyric_new.fcg / 公开歌单 CgiGetDiss /
+    歌曲详情 get_song_detail_yqq / 免费歌 UrlGetVkey（O801 ogg / M500 mp3 / C400 m4a 可下）
+  · 付费歌：purl 为空 → 按 VIP 跳过并提示
+  · 需登录：GetPlaylistByUin（我的歌单）、CgiGetDiss dirid=201（我喜欢）
+"""
+import json
+import random
+import re
+import time
+from urllib.parse import quote, unquote
+
+import requests
+
+from .base import (
+    KIND_AUTH, KIND_NETWORK, KIND_NOCOPYRIGHT, KIND_NOTFOUND, KIND_OTHER,
+    KIND_RATELIMIT, KIND_VIP, Source, SourceError, make_key, strip_prefix,
+)
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
+PREFIX = "qq:"
+SOURCE_ID = "qq"
+
+# 取流前缀链：按音质优先。O801=ogg(约192k) / M500=mp3(128k) / C400=m4a(128k)
+PREFIX_CHAIN = {
+    "lossless": [("AI00", "flac"), ("Q001", "flac"), ("F000", "flac"),
+                 ("O801", "ogg"), ("M500", "mp3"), ("C400", "m4a")],
+    "exhigh": [("O801", "ogg"), ("M500", "mp3"), ("C400", "m4a")],
+    "higher": [("M500", "mp3"), ("C400", "m4a"), ("O801", "ogg")],
+    "standard": [("M500", "mp3"), ("C400", "m4a"), ("O801", "ogg")],
+}
+
+STREAM_BASE = "https://ws.stream.qqmusic.qq.com/"
+
+
+def hash33(s):
+    """QQ ptqrtoken：h = h*33 + ord(c)，取 31 位。"""
+    h = 0
+    for ch in str(s or ""):
+        h = ((h << 5) + h + ord(ch)) & 0x7FFFFFFF
+    return h
+
+
+def qq_gtk(s):
+    """QQ 音乐 g_tk（CSRF）：seed 5381，h += (h<<5)+ord(c)，取 31 位。"""
+    h = 5381
+    for ch in str(s or ""):
+        h += (h << 5) + ord(ch)
+    return h & 0x7FFFFFFF
+
+
+def parse_ptui(text):
+    """解析 ptuiCB('66','0','','0','二维码未失效。', '') → (code, redirect, msg)。"""
+    vals = re.findall(r"'([^']*)'", str(text or ""))
+    code = vals[0] if len(vals) > 0 else ""
+    redirect = vals[2] if len(vals) > 2 else ""
+    msg = vals[4] if len(vals) > 4 else ""
+    return code, redirect, msg
+
+
+def _cookie_str(cookies):
+    return "; ".join("%s=%s" % (k, cookies[k]) for k in sorted(cookies) if str(cookies[k]).strip())
+
+
+def _cookie_dict(text):
+    out = {}
+    for part in str(text or "").split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            k = k.strip()
+            if k:
+                out[k] = v.strip()
+    return out
+
+
+def _set_cookies(session, resp):
+    """把 Set-Cookie 收进 dict（空值删除标记不覆盖已有真实值）。"""
+    out = {}
+    for c in resp.raw.headers.getlist("Set-Cookie") if hasattr(resp.raw, "headers") else []:
+        p = c.split(";")[0]
+        if "=" not in p:
+            continue
+        k, v = p.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if v == "" and out.get(k):
+            continue
+        out[k] = v
+    return out
+
+
+class QQSource(Source):
+    id = SOURCE_ID
+    name = "QQ 音乐"
+    prefix = PREFIX
+    default_quality = "exhigh"
+
+    def __init__(self, cookie=""):
+        self.http = requests.Session()
+        self.http.headers.update({"User-Agent": UA, "Referer": "https://y.qq.com/",
+                                  "Accept": "*/*"})
+        self._meta_cache = {}
+        self._cookies = _cookie_dict(cookie)
+        self._sync_cookie()
+
+    # ---------------- cookie / 登录态 ----------------
+    def _sync_cookie(self):
+        ck = _cookie_str(self._cookies)
+        if ck:
+            self.http.headers["Cookie"] = ck
+        else:
+            self.http.headers.pop("Cookie", None)
+
+    def set_cookie(self, cookie):
+        self._cookies = _cookie_dict(cookie)
+        self._sync_cookie()
+
+    def reset_login(self):
+        """开始新一轮扫码前清掉上一次的扫码会话（不动 accounts.json 里已保存的登录态）。"""
+        self._cookies = {}
+        self._qr_sig = ""
+        self._sync_cookie()
+
+    @property
+    def cookie(self):
+        return _cookie_str(self._cookies)
+
+    def _auth(self):
+        c = self._cookies
+        uin = c.get("uin") or c.get("musicid") or c.get("ptui_loginuin") or ""
+        uin = str(uin).lstrip("o") if uin else ""
+        key = c.get("qqmusic_key") or c.get("qm_keyst") or c.get("musickey") or c.get("p_skey") or ""
+        if not key:
+            return None
+        login_type = c.get("tmeLoginType") or ("1" if key.startswith("W_X") else "2")
+        return {"uin": uin, "musickey": key, "loginType": str(login_type),
+                "encrypt_uin": c.get("encrypt_uin") or c.get("encuin") or ""}
+
+    def _authed_comm(self):
+        a = self._auth()
+        comm = {"ct": 11, "cv": 14090008, "v": 14090008, "format": "json",
+                "inCharset": "utf-8", "outCharset": "utf-8", "notice": 0,
+                "platform": "yqq.json", "needNewCode": 1, "tmeAppID": "qqmusic"}
+        if a:
+            comm.update({"uid": a["uin"], "qq": a["uin"], "loginUin": a["uin"],
+                         "authst": a["musickey"], "tmeLoginType": a["loginType"]})
+        return comm
+
+    # ---------------- 底层请求 ----------------
+    def _post_musicu(self, body, timeout=15):
+        try:
+            r = self.http.post("https://u.y.qq.com/cgi-bin/musicu.fcg",
+                               data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                               headers={"Content-Type": "application/json",
+                                        "Referer": "https://y.qq.com/"},
+                               timeout=timeout)
+            return r.json()
+        except Exception as e:
+            raise SourceError("QQ 音乐接口请求失败: %r" % (e,), KIND_NETWORK)
+
+    # ---------------- 登录 ----------------
+    def login_qr(self):
+        """纯 QQ 扫码：ptqrshow（不需要先走 xlogin，实测 2026-12-18）。"""
+        try:
+            s = requests.Session()
+            s.headers.update({"User-Agent": UA})
+            p = {"appid": "716027609", "e": "2", "l": "M", "s": "3", "d": "72",
+                 "v": "4", "t": "%.16f" % random.random(), "daid": "383",
+                 "pt_3rd_aid": "100497308"}
+            r = s.get("https://ssl.ptlogin2.qq.com/ptqrshow", params=p,
+                      headers={"Referer": "https://y.qq.com/"}, timeout=15)
+            if r.status_code != 200 or len(r.content) < 50:
+                raise SourceError("获取 QQ 登录二维码失败 (HTTP %s)" % r.status_code, KIND_NETWORK)
+            qrsig = ""
+            for c in s.cookies:
+                if c.name == "qrsig":
+                    qrsig = c.value
+            if not qrsig:
+                qrsig = r.cookies.get("qrsig", "")
+            if not qrsig:
+                raise SourceError("QQ 登录二维码缺少 qrsig", KIND_NETWORK)
+            self._qr_sig = qrsig
+            return {"key": qrsig, "image": r.content,
+                    "url": "https://ssl.ptlogin2.qq.com/ptqrshow?appid=716027609&daid=383",
+                    "expires": 120}
+        except SourceError:
+            raise
+        except Exception as e:
+            raise SourceError("获取 QQ 登录二维码失败: %r" % (e,), KIND_NETWORK)
+
+    def login_poll(self, key):
+        qrsig = str(key or getattr(self, "_qr_sig", "") or "")
+        if not qrsig:
+            return {"status": "error", "message": "缺少 qrsig，请刷新二维码"}
+        try:
+            p = {"u1": "https://graph.qq.com/oauth2.0/login_jump",
+                 "ptqrtoken": str(hash33(qrsig)), "ptredirect": "100",
+                 "h": "1", "t": "1", "g": "1", "from_ui": "1", "ptlang": "2052",
+                 "action": "0-0-%d" % int(time.time() * 1000),
+                 "js_ver": "21072115", "js_type": "1", "login_sig": "",
+                 "pt_uistyle": "40", "aid": "716027609", "daid": "383",
+                 "pt_3rd_aid": "100497308", "has_onekey": "1", "pttype": "1",
+                 "service": "ptqrlogin", "nodirect": "0"}
+            s = requests.Session()
+            s.headers.update({"User-Agent": UA})
+            r = s.get("https://ssl.ptlogin2.qq.com/ptqrlogin", params=p,
+                      headers={"Referer": "https://xui.ptlogin2.qq.com/",
+                               "Cookie": "qrsig=" + qrsig}, timeout=15)
+            code, redirect, msg = parse_ptui(r.text)
+        except Exception as e:
+            return {"status": "error", "message": "轮询失败: %r" % (e,)}
+        if code == "66":
+            return {"status": "waiting", "message": "请用 QQ 手机版扫码"}
+        if code == "67":
+            return {"status": "scanned", "message": "已扫码，请在手机上确认"}
+        if code == "65":
+            return {"status": "expired", "message": "二维码已过期，请刷新"}
+        if code != "0":
+            return {"status": "error", "message": msg or ("扫码失败 code=%s" % code)}
+        # 成功：跟随跳转收集 cookie → OAuth 拿 code → QQLogin 换 musickey
+        try:
+            cookies = _cookie_dict("; ".join(
+                "%s=%s" % (c.name, c.value) for c in s.cookies))
+            cookies.update(_set_cookies(s, r))
+            if redirect:
+                cookies = self._follow_redirects(redirect, cookies)
+            cookies = self._exchange_musickey(cookies, redirect)
+            self._cookies = cookies
+            self._sync_cookie()
+            acc = self.fetch_account()
+            if not acc:
+                return {"status": "error", "message": "扫码成功但未拿到 QQ 音乐登录态（musickey）"}
+            return {"status": "success", "message": "登录成功", "account": acc,
+                    "auth": {"cookie": self.cookie, "uid": acc["uid"],
+                             "nickname": acc["nickname"]}}
+        except Exception as e:
+            return {"status": "error", "message": "换取 QQ 音乐登录态失败: %s" % e}
+
+    def _follow_redirects(self, url, cookies, max_hops=8):
+        cur = url
+        referer = "https://y.qq.com/"
+        s = requests.Session()
+        s.headers.update({"User-Agent": UA})
+        for _ in range(max_hops):
+            if not cur:
+                break
+            try:
+                r = s.get(cur, headers={"Referer": referer, "Cookie": _cookie_str(cookies)},
+                          allow_redirects=False, timeout=15)
+            except Exception:
+                break
+            for c in r.cookies:
+                if c.value or not cookies.get(c.name):
+                    cookies[c.name] = c.value
+            loc = r.headers.get("Location") or ""
+            if not loc or not (300 <= r.status_code < 400):
+                break
+            cur = requests.compat.urljoin(cur, loc)
+            referer = cur
+        return cookies
+
+    def _exchange_musickey(self, cookies, redirect_url):
+        """QQ 扫码拿到的只是 QQ 网页 cookie；要换 QQ 音乐 musickey 需两步：
+        graph.qq.com/oauth2.0/authorize 拿 code → musicu.fcg QQLogin。"""
+        if cookies.get("qqmusic_key") or cookies.get("qm_keyst") or cookies.get("musickey"):
+            return cookies
+        gtk_src = (cookies.get("p_skey") or cookies.get("skey") or cookies.get("p_lskey")
+                   or cookies.get("lskey") or cookies.get("qqmusic_key") or "")
+        oauth = "https://graph.qq.com/oauth2.0/authorize"
+        oauth_redirect = "https://y.qq.com/portal/wx_redirect.html?login_type=1&surl=https://y.qq.com/"
+        form = {"response_type": "code", "client_id": "100497308",
+                "redirect_uri": oauth_redirect, "scope": "all", "state": "state",
+                "switch": "", "from_ptlogin": "1", "src": "1", "update_auth": "1",
+                "openapi": "80901010_1030", "g_tk": str(qq_gtk(gtk_src)),
+                "auth_time": str(int(time.time() * 1000)),
+                "ui": "DFEC5395-9E69-4D3E-96A6-300BB770874D"}
+        s = requests.Session()
+        s.headers.update({"User-Agent": UA})
+        r = s.post(oauth, data=form, allow_redirects=False, timeout=15,
+                   headers={"Referer": "https://xui.ptlogin2.qq.com/",
+                            "Content-Type": "application/x-www-form-urlencoded",
+                            "Cookie": _cookie_str(cookies)})
+        for c in r.cookies:
+            cookies[c.name] = c.value
+        loc = r.headers.get("Location") or ""
+        m = re.search(r"[?&]code=([^&]+)", loc)
+        if not m:
+            m = re.search(r"code%3D([^&]+)", loc)
+        if not m:
+            raise SourceError("OAuth 未返回 code（Location=%s）" % loc[:120], KIND_AUTH)
+        code = unquote(m.group(1))
+        body = {"comm": {"g_tk": 5381, "platform": "yqq", "ct": 24, "cv": 0},
+                "req": {"module": "QQConnectLogin.LoginServer", "method": "QQLogin",
+                        "param": {"code": code}}}
+        r2 = s.post("https://u.y.qq.com/cgi-bin/musicu.fcg",
+                    data=json.dumps(body).encode("utf-8"),
+                    headers={"Referer": "https://y.qq.com/portal/wx_redirect.html?login_type=1&surl=https://y.qq.com/",
+                             "Origin": "https://y.qq.com",
+                             "Content-Type": "application/x-www-form-urlencoded",
+                             "Cookie": _cookie_str(cookies)}, timeout=15)
+        for c in r2.cookies:
+            cookies[c.name] = c.value
+        try:
+            j = r2.json()
+        except Exception:
+            raise SourceError("QQLogin 响应不是 JSON", KIND_NETWORK)
+        if j.get("code") not in (0, None) or (j.get("req") or {}).get("code") not in (0, None):
+            msg = ((j.get("req") or {}).get("message") or (j.get("req") or {}).get("msg")
+                   or j.get("message") or "code=%s" % j.get("code"))
+            raise SourceError("QQLogin 失败: %s" % msg, KIND_AUTH)
+        data = (j.get("req") or {}).get("data") or {}
+        key = data.get("musickey") or data.get("music_key") or data.get("qqmusic_key") or ""
+        if key:
+            cookies["musickey"] = key
+            cookies["qqmusic_key"] = key
+            cookies["qm_keyst"] = key
+        mid = data.get("musicid") or data.get("uin") or data.get("userid") or ""
+        if mid and not cookies.get("uin"):
+            cookies["uin"] = str(mid)
+        if data.get("refresh_key"):
+            cookies["refresh_key"] = data["refresh_key"]
+        if data.get("refresh_token"):
+            cookies["refresh_token"] = data["refresh_token"]
+        if data.get("encrypt_uin"):
+            cookies["encrypt_uin"] = data["encrypt_uin"]
+        return cookies
+
+    def fetch_account(self):
+        """QQ 音乐没有便宜可靠的登录态探测接口（GetLoginUserInfo 对有效会话也返回 500003，
+        见参考实现注释）——这里只做本地判断：有 musickey 就认为已登录，昵称从 cookie 取。"""
+        a = self._auth()
+        if not a:
+            return None
+        nick = (self._cookies.get("qq_nickname") or self._cookies.get("nick")
+                or self._cookies.get("nickname") or "")
+        vip = bool(self._cookies.get("vip") or self._cookies.get("is_vip"))
+        return {"uid": a["uin"], "nickname": nick or ("QQ " + str(a["uin"]) if a["uin"] else "QQ 用户"),
+                "vip": vip, "vip_label": "VIP" if vip else ""}
+
+    # ---------------- 歌单 ----------------
+    def user_playlists(self, uid):
+        a = self._auth()
+        if not a:
+            raise SourceError("未登录 QQ 音乐", KIND_AUTH)
+        comm = self._authed_comm()
+        body = {"comm": comm,
+                "req_0": {"module": "music.musicasset.PlaylistBaseRead",
+                          "method": "GetPlaylistByUin",
+                          "param": {"uin": str(a["uin"])}}}
+        j = self._post_musicu(body)
+        res = j.get("req_0") or {}
+        if int(res.get("code") or 0) != 0:
+            msg = res.get("message") or res.get("msg") or ("code %s" % res.get("code"))
+            if "登录" in str(msg) or str(res.get("code")) in ("80030", "10006"):
+                raise SourceError("读取 QQ 歌单失败（登录态可能失效）: %s" % msg, KIND_AUTH)
+            raise SourceError("读取 QQ 歌单失败: %s" % msg, KIND_OTHER)
+        out = []
+        for x in (res.get("data") or {}).get("v_playlist") or []:
+            if not x.get("tid") or not x.get("dirName"):
+                continue
+            dir_id = int(x.get("dirId") or 0)
+            out.append({"id": str(x.get("tid")), "name": x.get("dirName", ""),
+                        "count": int(x.get("songNum") or 0),
+                        "kind": "fav" if dir_id == 201 else "created",
+                        "dir_id": dir_id})
+        out.sort(key=lambda p: (0 if p["kind"] == "fav" else 1))
+        return out
+
+    def _diss_songs(self, disstid, dirid, song_begin=0, song_num=300):
+        comm = self._authed_comm()
+        param = {"disstid": int(disstid), "dirid": int(dirid), "tag": True,
+                 "song_begin": song_begin, "song_num": song_num,
+                 "userinfo": True, "orderlist": True}
+        a = self._auth()
+        if dirid == 201 and a:
+            param["enc_host_uin"] = a.get("encrypt_uin") or a["uin"]
+        body = {"comm": comm,
+                "req_0": {"module": "music.srfDissInfo.DissInfo",
+                          "method": "CgiGetDiss", "param": param}}
+        j = self._post_musicu(body)
+        res = j.get("req_0") or {}
+        if int(res.get("code") or 0) != 0:
+            raise SourceError("读取歌单失败: %s" % (res.get("message") or res.get("msg") or res.get("code")),
+                              KIND_AUTH if int(res.get("code") or 0) in (10004, 80030) else KIND_OTHER)
+        data = res.get("data") or {}
+        return data.get("songlist") or [], data
+
+    def playlist_info(self, pid):
+        songs, data = self._diss_songs(pid, 0, 0, 300)
+        ids = []
+        for s in songs:
+            mid = s.get("mid") or s.get("songmid")
+            if mid:
+                ids.append(make_key(PREFIX, mid))
+        return {"id": str(pid), "name": data.get("dissname", ""),
+                "count": data.get("total_song_num") or len(ids), "ids": ids}
+
+    def fav_ids(self):
+        if not self._auth():
+            raise SourceError("未登录 QQ 音乐", KIND_AUTH)
+        songs, _ = self._diss_songs(0, 201, 0, 300)
+        ids = [make_key(PREFIX, s.get("mid") or s.get("songmid"))
+               for s in songs if (s.get("mid") or s.get("songmid"))]
+        if not ids:
+            raise SourceError("读取「我喜欢」为空", KIND_NOTFOUND)
+        return ids
+
+    def daily_ids(self):
+        """QQ 音乐没有每日推荐（等价物是「猜你喜欢」需要登录且接口常变）→ 返回 []。"""
+        return []
+
+    # ---------------- 歌曲 ----------------
+    def _track_info(self, mid):
+        j = self._post_musicu({"comm": {"ct": 24, "cv": 0},
+                               "req": {"module": "music.pf_song_detail_svr",
+                                       "method": "get_song_detail_yqq",
+                                       "param": {"song_mid": mid}}})
+        req = j.get("req") or {}
+        ti = (req.get("data") or {}).get("track_info") or {}
+        if not ti:
+            raise SourceError("QQ 歌曲不存在或已下架", KIND_NOTFOUND)
+        return ti
+
+    @staticmethod
+    def _meta_from_track(ti):
+        singers = ti.get("singer") or []
+        album = ti.get("album") or {}
+        return {"id": make_key(PREFIX, ti.get("mid") or ""),
+                "name": ti.get("name") or "?",
+                "artists": " / ".join(s.get("name", "") for s in singers if s.get("name")),
+                "duration": int(ti.get("interval") or 0),
+                "album": album.get("name", ""),
+                "pic": "",
+                "fee": (ti.get("pay") or {}).get("pay_play")}
+
+    def song_meta(self, sid):
+        mid = strip_prefix(sid, PREFIX)
+        if mid in self._meta_cache:
+            return dict(self._meta_cache[mid])
+        ti = self._track_info(mid)
+        m = self._meta_from_track(ti)
+        m["_media_mid"] = (ti.get("file") or {}).get("media_mid") or mid
+        m["_pay_play"] = (ti.get("pay") or {}).get("pay_play") or 0
+        self._meta_cache[mid] = m
+        return dict(m)
+
+    def prefetch_metas(self, ids, chunk=60):
+        # QQ 没有批量详情接口（CgiGetDiss 一次能拿 300 首，但只对歌单内歌曲）
+        return 0
+
+    def _vkey(self, mid, prefixes):
+        filenames = ["%s%s%s.%s" % (p, mid, mid, ext) for p, ext in prefixes]
+        body = {"comm": {"cv": 4747474, "ct": 24, "format": "json",
+                         "inCharset": "utf-8", "outCharset": "utf-8", "notice": 0,
+                         "platform": "yqq.json", "needNewCode": 1, "uin": 0},
+                "req_1": {"module": "music.vkey.GetVkey", "method": "UrlGetVkey",
+                          "param": {"guid": str(random.randint(10 ** 9, 10 ** 10 - 1)),
+                                    "songmid": [mid], "songtype": [0], "uin": "0",
+                                    "loginflag": 1, "platform": "20",
+                                    "filename": filenames}}}
+        j = self._post_musicu(body)
+        infos = ((j.get("req_1") or {}).get("data") or {}).get("midurlinfo") or []
+        by_name = {x.get("filename"): x for x in infos if isinstance(x, dict)}
+        for p, ext in prefixes:
+            fn = "%s%s%s.%s" % (p, mid, mid, ext)
+            info = by_name.get(fn) or {}
+            purl = info.get("purl") or ""
+            if purl:
+                return purl, ext, p
+        return "", "", ""
+
+    def song_url(self, sid, quality=None, play_trial=False):
+        mid = strip_prefix(sid, PREFIX)
+        meta = self.song_meta(mid)
+        media_mid = meta.get("_media_mid") or mid
+        q = str(quality or self.default_quality)
+        chain = PREFIX_CHAIN.get(q, PREFIX_CHAIN["exhigh"])
+        purl, ext, pre = self._vkey(media_mid, chain)
+        if not purl and media_mid != mid:
+            purl, ext, pre = self._vkey(mid, chain)
+        if not purl:
+            # 取不到流：付费歌（pay_play=1）按 VIP 提示；否则按无版权
+            if int(meta.get("_pay_play") or 0) == 1:
+                raise SourceError("需要 VIP / 付费（QQ 音乐）", KIND_VIP)
+            raise SourceError("无版权 / 不可播放（QQ 音乐）", KIND_NOCOPYRIGHT)
+        m = {k: v for k, v in meta.items() if not k.startswith("_")}
+        m["ext"] = ext
+        m["br"] = {"flac": 900000, "ogg": 192000, "m4a": 128000, "mp3": 128000}.get(ext, 128000)
+        return m, STREAM_BASE + purl
+
+    def download_headers(self):
+        return {"Referer": "https://y.qq.com/", "User-Agent": UA}
+
+    def lyric(self, sid):
+        mid = strip_prefix(sid, PREFIX)
+        try:
+            r = self.http.get("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg",
+                              params={"songmid": mid, "format": "json", "nobase64": "1",
+                                      "g_tk": "5381", "loginUin": "0", "hostUin": "0",
+                                      "inCharset": "utf8", "outCharset": "utf-8",
+                                      "notice": "0", "platform": "yqq.json",
+                                      "needNewCode": "0"},
+                              headers={"Referer": "https://y.qq.com/"}, timeout=12)
+            j = r.json()
+            return j.get("lyric") or "" if j.get("retcode") == 0 else ""
+        except Exception:
+            return ""
+
+    def search(self, keyword, page=1, limit=10):
+        try:
+            r = self.http.get("https://c.y.qq.com/soso/fcgi-bin/client_search_cp",
+                              params={"w": keyword, "format": "json", "p": page,
+                                      "n": min(limit, 60), "t": 0, "cr": 1},
+                              headers={"Referer": "https://y.qq.com/"}, timeout=12)
+            j = r.json()
+            out = []
+            for s in ((j.get("data") or {}).get("song") or {}).get("list") or []:
+                out.append({"id": make_key(PREFIX, s.get("songmid")),
+                            "name": s.get("songname", ""),
+                            "artists": " / ".join(x.get("name", "") for x in (s.get("singer") or [])),
+                            "duration": int(s.get("interval") or 0),
+                            "album": s.get("albumname", "")})
+            return out
+        except Exception:
+            return []
