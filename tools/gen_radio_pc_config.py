@@ -131,7 +131,7 @@ def build_luau(ini):
     lines.append("-- 本文件由 tools/gen_radio_pc_config.py 从 radio.ini 生成，不要手改。")
     lines.append("-- 这里的数字是「游戏启动时的默认音量」（radio.ini 的值）；")
     lines.append("-- 插件不会把游戏内调过的音量写回 ini，所以它不代表你上次玩到多少。")
-    lines.append("-- 改了 radio.ini 的音量/键位后，重跑 09-更新PC音量条配置.bat 即可刷新。")
+    lines.append("-- 改了 radio.ini 的音量/键位后，在面板「工具 → 更新 PC 音量条配置」点一下即可刷新。")
     lines.append("return {")
     lines.append("    -- 网易云电台自己的音量（0-100），取自 radio.ini 的 volume")
     lines.append("    custom_volume = %d," % custom)

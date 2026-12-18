@@ -24,10 +24,10 @@
 | GTA6 | build 1.0.2.1 | 经 **VODKA** 兼容层在 Windows 跑 |
 | 网易云音乐 PC 客户端 | 已登录且在运行 | 脚本读它的 cookie，不碰你的密码 |
 
-Python 库（`04-安装Python依赖.bat` 就是干这个的）：
+Python 库（面板「工具 → 修复 Python 依赖」或 `python tools\panel.py` 里的一键安装就是干这个的）：
 
 ```bat
-python -m pip install requests mutagen cryptography pillow
+python -m pip install requests mutagen cryptography pillow qrcode
 ```
 
 ## 2. 环境准备
@@ -75,8 +75,8 @@ git status -sb
 
 1. `tools/install_mod.py` 的 `VERSION`
 2. `tools/make_release.py` 的 `VERSION`
-3. `01-安装Mod.bat` 的标题行
-4. `一键安装.bat` 的标题行
+3. `网易云电台.bat` 的标题行（v1.6.0 起根目录唯一入口 bat）
+4. `tools/panel.py` 的 `VERSION`
 5. `README_必读.txt` 首行
 6. `AI安装指令.md` 首行（及示例目录名 `网易云电台Mod_vX.Y[.Z]/`）
 
@@ -86,9 +86,9 @@ git status -sb
 
 - **前缀全排**：`.github/`、`docs/`（只放行 `KEEP_FILES` = `docs/install-steps.png`、`docs/preview.png`）、`mod/docs/`、`mod/sdk/`、`mod/tools/`、`mod/scripts/examples/`、`mod/mods/`、`release-notes/`（更新说明源在仓库内，只以包内 `更新说明.txt` 出现）
 - **前缀规则与部署共用一份**：`tools/nr/layout.py`（`MOD_DEV_DIRS` / `REPO_DEV_PREFIXES` / `KEEP_FILES`）；`make_clean_pkg.py` 与 `install_mod.py` 都从这里取
-- **文件名全排**：开发文档（`AGENTS.md` / `CONTRIBUTING.md` / `CHANGELOG.md`）、`.gitattributes` / `.gitignore`、开发脚本（`check_repo.py` / `make_sums.py` / `make_release.py` / `make_clean_pkg.py` / `localize_custom_radio.py` / `diagnose_npc_voice.py` / `make_bat_09.py` / `test_split_song_name.py`）、仓库版 `SHA256SUMS.txt`（不拷，按纯净版实际文件重写）、`radio_pc_config.luau` 占位、隐私文件
+- **文件名全排**：开发文档（`AGENTS.md` / `CONTRIBUTING.md` / `CHANGELOG.md`）、`.gitattributes` / `.gitignore`、开发脚本（`check_repo.py` / `make_sums.py` / `make_release.py` / `make_clean_pkg.py` / `localize_custom_radio.py` / `diagnose_npc_voice.py` / `test_split_song_name.py` / `test_sources.py`）、仓库版 `SHA256SUMS.txt`（不拷，按纯净版实际文件重写）、`radio_pc_config.luau` 占位、隐私文件
 - **扩展名 / 目录**：`.pyc/.pyo/.log/.part/.tmp`、`__pycache__/`、`music/`、`removed-music/`、`cache/`
-- **绝不能排**：`mod/profiles/`（VISE 运行时必需）、`mod/scripts/lib/` 全部、歌词库占位 `netease_lyrics_library.luau`、`tools/ensure_deps.bat`、根 11 个 bat、`tools/` 运行脚本与 `tools/nr/*`
+- **绝不能排**：`mod/profiles/`（VISE 运行时必需）、`mod/scripts/lib/` 全部、歌词库占位 `netease_lyrics_library.luau`、根目录唯一入口 `网易云电台.bat`、`tools/panel.py`、`tools/` 运行脚本与 `tools/nr/*`
 - **额外拼入**：`更新说明.txt`（优先取仓库内 `release-notes/更新说明_v<版本>.txt`，其次仓库根、归档）、`SHA256SUMS.txt`（按纯净版实际文件重写）
 - **新增开发文档或开发脚本必须同步加进 `make_clean_pkg.py` 的排除表**；玩家文档（`README_必读.txt` / `AI安装指令.md`）不要引用纯净版里没有的文件。
 - 完整打包与校验步骤见 `工作流.md` §7；`make_clean_pkg.py` 的 docstring 也写了同样的规则（改规则时两处一起改）。
@@ -112,8 +112,8 @@ git status -sb
 ├─ AGENTS.md              ← 精简入口：3 条最要命的规则 + 指向 docs/AGENTS.md
 ├─ README_必读.txt         ← 给玩家的最短说明
 ├─ AI安装指令.md           ← 给 AI 执行的完整部署步骤（压缩包版也用它）
-├─ 一键安装.bat            ← 11 个 bat 必须留在根目录（靠 %~dp0 定位 tools\）
-├─ 01~10-*.bat
+├─ 网易云电台.bat          ← 唯一入口 bat，必须留在根目录（靠 %~dp0 定位 tools\，启动 tools/panel.py）
+├─ tools/panel.py         ← 本地面板（5 个页签，原来 01~10 + 一键安装 共 11 个 bat 都收进这里）
 ├─ SHA256SUMS.txt         ← 所有入库文件的校验和（make_sums.py 生成）
 ├─ .github/               ← CI、PR 模板、issue 表单、dependabot
 ├─ mod/                   ← 源：VISE 插件 + Luau 脚本 + 汉化产物
@@ -122,7 +122,7 @@ git status -sb
 │   └─ tools/                       （vise-manage.py、luau 静态校验器）
 ├─ release-notes/         ← 各版本 更新说明_v<版本>.txt（打包时拷成包内 更新说明.txt）
 ├─ tools/                 ← 安装器、同步、歌词生成、发版打包（make_clean_pkg 纯净版 / make_release 快照）、自检
-│   └─ nr/                （网易云 API 客户端 + 共用模块：api / cookie / config / discover / upgrade / layout / prefs / song_name）
+│   └─ nr/                （多音源与共用模块：api / client_cookie / config / discover / upgrade / layout / prefs / song_name / accounts / sources/）
 └─ docs/                  ← 开发文档都在这里
     ├─ AGENTS.md          ← ★ 完整版硬规则（十条铁律）
     ├─ README.md          ← GitHub 首页（GitHub 原生支持 docs/README.md）

@@ -10,7 +10,7 @@
   3. .bat 编码规范 .................... 铁律 7（GBK + CRLF + chcp 936）
   4. 隐私文件没被强行入库 ............ 铁律 3
   5. 版本号六处一致 .................. docs/CONTRIBUTING.md §3
-  6. 回归测试（tools/test_split_song_name.py 等 test_*.py）... 收工自检
+  6. 回归测试（tools/test_sources.py 等 test_*.py）... 收工自检
 
 用法：
     python tools\\check_repo.py           # 全跑，有 FAIL 则退出码 1
@@ -49,7 +49,7 @@ _force_utf8_stdout()
 # 隐私文件：出现在 git 索引里就是事故（.example 模板除外）
 # ⚠ 比较时用 basename.lstrip('.') —— 实际状态文件叫 .radio_state.json（带点）。
 PRIVATE_NAMES = {
-    "config.json", "runner_paths.json", "sync_state.json",
+    "config.json", "accounts.json", "runner_paths.json", "sync_state.json",
     "lyrics_cache.json", "sync_radio.log", "launcher_path.txt",
     "radio_state.json",
 }
@@ -207,11 +207,13 @@ def read_first_version(path):
 
 
 def check_version():
+    # v1.6.0 起根目录只剩 1 个入口 bat（网易云电台.bat），版本号六处：
+    # install_mod.py（真源）/ make_release.py / 入口 bat / panel.py / README_必读.txt / AI安装指令.md
     sources = {
         "tools/install_mod.py": None,
         "tools/make_release.py": None,
-        "01-安装Mod.bat": None,
-        "一键安装.bat": None,
+        "网易云电台.bat": None,
+        "tools/panel.py": None,
         "README_必读.txt": None,
         "AI安装指令.md": None,
     }
@@ -233,7 +235,7 @@ def check_version():
 
 # ---- 6. 回归测试（test_*.py）----
 def check_tests():
-    """跑 tools/test_*.py（目前是 test_split_song_name.py 21 个用例）。
+    """跑 tools/test_*.py（目前是 test_split_song_name.py 与 test_sources.py）。
 
     2026-12-18 起测试进 CI：以前只跑 check_repo，split_song_name 的用例从没在 CI 跑过。
     用子进程跑、UTF-8 输出；失败把 stdout 末尾贴出来。

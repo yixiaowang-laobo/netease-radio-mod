@@ -1,9 +1,18 @@
 # -*- coding: utf-8 -*-
-"""把网易云账号歌单里的随机歌曲同步进游戏内「网易云电台」。
+"""把账号歌单里的随机歌曲同步进游戏内「网易云电台」（v1.6.0 起支持三家音源）。
+
+音源（全局单选一个，存在 runner 下 .radio_prefs.json 的 provider；默认 netease）：
+  · netease 网易云音乐（沿用既有 nr/api.py；可扫码登录，也可复用本机 PC 客户端登录态）
+  · qq      QQ 音乐（扫码登录 → musickey）
+  · kugou   酷狗音乐（扫码登录 → token）
+三家都走 tools/nr/sources/ 的统一接口（Source）；VIP/付费歌跳过并提示，不做跨平台找源。
 
 游戏内电台 = VISE + GTA6 Custom Radio 插件（<runner>\\plugins\\gta6-custom-radio\\music）。
-本脚本负责把账号歌单里随机挑的歌下载成 mp3/flac，写成「歌名 - 歌手.ext」并补齐 ID3/标签，
+本脚本负责把账号歌单里随机挑的歌下载成 mp3/flac/ogg，写成「歌名 - 歌手.ext」并补齐 ID3/标签，
 游戏开着时它会几秒内自动发现新歌（不打断正在播的歌）。
+
+状态 key：网易云保持纯数字（老 state 零迁移）；QQ 为 `qq:<songmid>`；酷狗为 `kg:<hash 小写>`。
+这样同一个 state 文件里三家互不冲突，seen 也天然按源隔离。
 
 目标目录：默认跟随 VODKA 启动器配置（%APPDATA%\\app.skuza.vodka\\launcher-config.json 的
 paths.larpExe 所在目录）+ config.json 的 game_radio.music_dir；两个 runner 目录都装了本 mod 时
@@ -16,6 +25,9 @@ paths.larpExe 所在目录）+ config.json 的 game_radio.music_dir；两个 run
     python sync_radio.py --dry-run      # 只看会下载什么，不落盘
     python sync_radio.py --list         # 查看当前歌曲池
     python sync_radio.py --restore NAME # 把 removed-music 里被游戏内移除的歌移回（NAME 可省略=全部）
+    python sync_radio.py --provider qq  # 切换音源（netease / qq / kugou）
+    python sync_radio.py --login qq     # 扫码登录某个音源（不带值 = 当前 provider）
+    python sync_radio.py --wipe         # 清空歌曲池（移到 removed-music，可 --restore 找回）
 """
 import argparse
 import json
@@ -26,17 +38,24 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+from nr import accounts as A  # noqa: E402
 from nr import config as C  # noqa: E402
 from nr import prefs as P  # noqa: E402
-from nr.api import ApiError, NetEase, RateLimitError  # noqa: E402
 # 文件名拆分（歌名/歌手）只有一份真源，在 nr/song_name.py；lyrics_pregen.py 也 import 它
 from nr.song_name import split_song_name  # noqa: E402,F401
+from nr.sources import (  # noqa: E402
+    KIND_AUTH, KIND_LABEL, KIND_NETWORK, KIND_NOCOPYRIGHT, KIND_NOTFOUND,
+    KIND_OTHER, KIND_RATELIMIT, KIND_RISK, KIND_VIP, PERMANENT_KINDS,
+    PROVIDER_META, SourceError, err_kind, is_valid_provider, normalize_provider,
+    open_source, provider_name,
+)
 
 STATE_NAME = ".radio_state.json"
 STATE_SCHEMA = "nr.radio_state.v2"
@@ -194,13 +213,13 @@ def link_or_copy(src, dst):
 
 
 # ---------------------------------------------------------------------- 登录态
-def try_client_login(cfg, api, log):
-    """复用本机网易云音乐客户端已登录的会话（免扫码），成功返回账号信息。
+def try_client_login(src, log):
+    """复用本机网易云音乐客户端已登录的会话（免扫码），成功返回账号信息并写进 accounts。
 
-    这里是独立实现，不依赖外挂 HUD 版 netease_radio.py；
-    因此分发给别人时只需要 requests / mutagen / cryptography 三个依赖。
+    只在网易云音源上尝试（QQ / 酷狗没有本机客户端 cookie 读取）；是「没扫码但装了客户端」老用户的
+    降级路径。写入走 accounts.set_account（accounts.json 为真源，config.json 的 account 段镜像）。
     """
-    old = cfg["account"].get("cookie", "")
+    old = getattr(src, "cookie", "") or ""
     try:
         from nr.client_cookie import read_client_cookie_string
         ck = read_client_cookie_string()
@@ -210,20 +229,108 @@ def try_client_login(cfg, api, log):
     if not ck:
         return None
     try:
-        api.set_cookie(ck)
-        acc = api.fetch_account()
+        src.set_cookie(ck)
+        acc = src.fetch_account()
     except Exception as e:
         log.info("校验客户端登录态失败: %r", e)
         acc = None
     if not acc:
-        api.set_cookie(old)
+        src.set_cookie(old)
         return None
-    cfg["account"].update(acc)
-    cfg["account"]["cookie"] = ck
-    C.save_config(cfg)
+    A.set_account("netease", acc, ck)
     log.info("已复用本机网易云客户端的登录会话：%s (uid=%s, %s)",
              acc.get("nickname", ""), acc.get("uid"), acc.get("vip_label") or "普通用户")
     return acc
+
+
+def _pick_provider(args, prefs, cfg, log=None):
+    """决定本次用哪个音源：--provider > prefs.provider > config.provider > netease。"""
+    raw = args.provider
+    src = "--provider"
+    if not raw:
+        raw = prefs.get("provider")
+        src = "runner 设置"
+    if not raw:
+        raw = cfg.get("provider")
+        src = "config.json"
+    if not raw:
+        raw = "netease"
+        src = "默认"
+    p = normalize_provider(raw)
+    if log and str(raw).strip().lower() not in ("", p) and raw != p:
+        # 中文别名（网易云/酷狗…）是合法写法，不算「不认识」
+        from nr.sources import is_valid_provider
+        if not is_valid_provider(raw):
+            log.info("[注意] 音源 %r 不认识（来自 %s），已按默认 %s 处理", raw, src, p)
+    return p
+
+
+def _do_login(provider, log, poll_interval=2.0, timeout=300):
+    """扫码登录（CLI 用）：终端打印二维码链接 + 轮询状态。成功返回 0，失败 1。"""
+    from nr.accounts import qr_login
+    p = normalize_provider(provider)
+    # 用 accounts 里已有的 cookie 创建 source（QQ / 酷狗 需要保留 mid / 设备信息）；没有就空 cookie
+    src = _make_source(p)
+    meta = PROVIDER_META.get(p, {})
+    log.info("准备扫码登录：%s（%s）", provider_name(p), meta.get("login", ""))
+
+    def on_qr(qr):
+        url = qr.get("url") or ""
+        img = qr.get("image") or b""
+        tmp = ""
+        if img:
+            try:
+                tmp = os.path.join(tempfile.gettempdir(), "nr_login_%s.png" % p)
+                with open(tmp, "wb") as f:
+                    f.write(img)
+            except Exception:
+                tmp = ""
+        log.info("=" * 62)
+        log.info("请用 %s 扫码：", meta.get("login", "手机 App"))
+        if tmp:
+            log.info("  二维码图片：%s", tmp)
+        log.info("  二维码链接：%s", url)
+        log.info("  （链接可在手机浏览器打开；或直接在 App 里扫上面的图片）")
+        log.info("=" * 62)
+
+    def on_status(st):
+        msg = st.get("message") or ""
+        if msg:
+            log.info("  [扫码] %s", msg)
+
+    res = qr_login(src, p, on_qr=on_qr, on_status=on_status,
+                   poll_interval=poll_interval, timeout=timeout)
+    if res.get("status") == "success":
+        acc = res.get("account") or {}
+        log.info("登录成功：%s（uid=%s，%s）", acc.get("nickname", ""), acc.get("uid"),
+                 acc.get("vip_label") or "普通用户")
+        log.info("登录态已保存：%s", A.accounts_path())
+        return 0
+    log.info("登录未完成：%s（%s）", res.get("message") or "", res.get("status"))
+    return 1
+
+
+def _make_source(provider):
+    """按 accounts 里存的 cookie 创建 source；没有 cookie 时也返回一个空会话的 source。"""
+    p = normalize_provider(provider)
+    cookie = ""
+    try:
+        cookie = A.get_cookie(p) or ""
+    except Exception:
+        cookie = ""
+    return open_source(p) if cookie else _empty_source(p)
+
+
+def _empty_source(provider):
+    from nr.sources import get_source
+    return get_source(provider, "")
+
+
+def _try_netease_client(src, log):
+    """只有网易云才有「复用本机 PC 客户端登录态」这条路。"""
+    if getattr(src, "id", "") != "netease":
+        return None
+    return try_client_login(src, log)
 
 
 # ---------------------------------------------------------------------- 状态
@@ -490,60 +597,107 @@ def _warn_if_pool_short(now_count, pool_target, source_total, log):
     log.info("=" * 62)
     log.info("歌曲池没填满：%d/%d 首（你的歌单里一共只有 %d 首可选）",
              now_count, pool_target, source_total)
-    log.info("想凑够数量，任选一种（改完再双击 02-同步歌单.bat）：")
-    log.info("  1) 扩大歌单来源 —— 把 tools\\config.json 里 game_radio.playlists 改成：")
+    log.info("想凑够数量，任选一种（改完再双击 %s → 歌曲池 → 同步歌单）：", ENTRY_BAT)
+    log.info("  1) 扩大歌单来源 —— 在面板「歌单来源」里多勾几个歌单，")
+    log.info("     或把 tools\\config.json 里 game_radio.playlists 改成：")
     log.info('       ["fav", "daily", "all_mine"]')
     log.info("     fav=我喜欢的音乐  daily=每日推荐(~30 首，每天刷新，跑几次就攒够)")
     log.info("     all_mine=你自己建的全部歌单（不含收藏别人的）")
     log.info("  2) 想用收藏的别人的歌单 —— 把它的歌单 ID 加进同一个列表，例如：")
     log.info('       ["fav", "daily", "123456789"]')
-    log.info("     （歌单 ID 是网易云歌单链接里 id= 后面那串数字）")
-    log.info("  3) 或者把数量改小到和你歌单匹配 —— 双击 10-扩充歌单.bat 填更小的数（等价 --pool N）")
+    log.info("     （歌单 ID 是歌单链接里 id= 后面那串；QQ / 酷狗 可在面板「歌单来源」直接勾选）")
+    log.info("  3) 或者把数量改小到和你歌单匹配 —— 在面板「歌曲池」把上限填小（等价 --pool N）")
     log.info("     当前上限是 %d，歌单里只有 %d 首，可以改成 %d",
              pool_target, source_total, max(1, min(source_total, pool_target)))
     log.info("=" * 62)
 
 
-def collect_candidates(api, uid, tokens, log):
-    pls = api.user_playlists(uid)
-    mine = [p for p in pls if p.get("creator_id") == uid]
-    fav = next((p for p in mine if p["name"].endswith("喜欢的音乐")), None) or (mine[0] if mine else None)
+def collect_candidates(src, uid, tokens, log):
+    """按 tokens 收集候选歌曲 id（三家统一语义，v1.6.0）。
+
+    tokens 里的每个词：
+      · fav        我喜欢的音乐（三家都需要登录）
+      · daily      每日推荐（网易云有；QQ 没有→跳过；酷狗有但接口不稳→失败当空）
+      · all_mine   我创建的全部歌单
+      · 歌单 id    直接取该歌单（网易云纯数字；QQ 是歌单 tid；酷狗是 collection_… 或 list:…）
+    返回 (ids, labels)：ids 已去重保序，labels 是给日志看的中文来源名。
+
+    ⚠ 单条 token 失败只记日志继续 —— 比如 QQ 没有「每日推荐」，不该让整个同步失败。
+    """
     ids, labels = [], []
+
+    def _add(part_ids, label):
+        if part_ids:
+            ids.extend(part_ids)
+            labels.append(label)
+
+    pls = None
+    if any(str(t).strip() in ("fav", "all_mine") for t in tokens):
+        try:
+            pls = src.user_playlists(uid)
+        except SourceError as e:
+            log.info("读取账号歌单列表失败: %s（%s）", e, KIND_LABEL.get(e.kind, ""))
+            if e.kind == KIND_AUTH:
+                raise
+            pls = []
     for tok in tokens:
         tok = str(tok).strip()
         if not tok:
             continue
         try:
             if tok == "fav":
+                fav = next((p for p in (pls or []) if p.get("kind") == "fav"), None)
                 if not fav:
-                    raise ApiError("找不到「我喜欢的音乐」歌单")
-                info = api.playlist_info(fav["id"])
-                ids += info["ids"]
-                labels.append("我喜欢的音乐")
+                    log.info("找不到「我喜欢的音乐」歌单（可能未登录或该账号没有）")
+                    continue
+                info = src.playlist_info(fav["id"])
+                _add(info["ids"], "我喜欢的音乐")
             elif tok == "daily":
-                d = api.recommend_ids()
-                if d:
-                    ids += d
-                    labels.append("每日推荐")
+                _add(src.daily_ids(), "每日推荐")
             elif tok == "all_mine":
-                for p in mine:
-                    info = api.playlist_info(p["id"])
-                    ids += info["ids"]
-                    labels.append(p["name"])
+                for p in (pls or []):
+                    if p.get("kind") != "created":
+                        continue
+                    info = src.playlist_info(p["id"])
+                    _add(info["ids"], p["name"])
             else:
-                info = api.playlist_info(tok)
+                info = src.playlist_info(tok)
                 if not info["ids"]:
                     continue
-                ids += info["ids"]
-                labels.append(info["name"] or ("歌单 " + tok))
-        except ApiError as e:
-            log.info("歌单 %s 读取失败: %s", tok, e)
+                _add(info["ids"], info["name"] or ("歌单 " + tok))
+        except SourceError as e:
+            log.info("歌单 %s 读取失败: %s（%s）", tok, e, KIND_LABEL.get(e.kind, ""))
+        except Exception as e:
+            log.info("歌单 %s 读取异常: %r", tok, e)
     seen, uniq = set(), []
     for i in ids:
         if i not in seen:
             seen.add(i)
             uniq.append(i)
     return uniq, labels
+
+
+def resolve_pool(args_pool, prefs, gr, default=30):
+    """算出本次沿用的歌曲池上限（--pool 的优先级最高）。
+
+    ⚠ 这里必须用 `is not None` 判断，不能写 `args.pool or prefs.get(...)` ——
+      那样 `--pool 0` 会被 falsy 吞掉，退回 prefs 里的旧值（v1.5.4 遗留 bug，v1.6.0 修）。
+      0 / 负数按 POOL_MIN 处理（池子至少 1 首）；超过 POOL_MAX 截到 5000。
+    """
+    val = None
+    if args_pool is not None:
+        val = args_pool
+    elif prefs.get("pool_tracks") not in (None, ""):
+        val = prefs.get("pool_tracks")
+    elif gr.get("pool_tracks") not in (None, ""):
+        val = gr.get("pool_tracks")
+    else:
+        val = default
+    try:
+        n = int(val)
+    except Exception:
+        n = int(default)
+    return max(P.POOL_MIN, min(P.POOL_MAX, n))
 
 
 def retire_tracks(state, tracks, dirs, n_remove, log, dry_run=False):
@@ -683,8 +837,88 @@ def removed_stats(removed_root, audio_exts=AUDIO_EXTS):
 
 
 # ---------------------------------------------------------------------- 主流程
+# 根目录唯一入口 bat 的名字（玩家双击它打开本地面板；提示文案里统一引用这里）
+ENTRY_BAT = "网易云电台.bat"
+
+
+def wipe_pool(state, dirs, log, dry_run=False):
+    """清空歌曲池：把 music 目录里的音频移到 removed-music/tray-<时间>，清空 tracks/seen。
+
+    不硬删：被移走的文件 + 它们原来的状态记录（_retired.json）都留在 tray 里，
+    之后 --restore / --restore-latest 能原样找回（ts / 歌名 / 不标 adopted）。
+    pool_tracks（池子上限）不动 —— 清空只是把池子腾空，上限是玩家自己的设置。
+    返回被移走的音频数（dry_run 时返回「会移走多少」）。
+    """
+    tracks = state.setdefault("tracks", {})
+    primary = dirs[0]
+    removed_root = os.path.join(os.path.dirname(primary), "removed-music")
+    tray = os.path.join(removed_root, "tray-" + time.strftime("%Y%m%d-%H%M%S"))
+    if os.path.isdir(tray):
+        i = 2
+        while os.path.isdir("%s-%d" % (tray, i)):
+            i += 1
+        tray = "%s-%d" % (tray, i)
+
+    # state 里登记的 sid -> file（只接受纯文件名，防被改过的路径带出 music 目录）
+    by_file = {}
+    for sid, it in tracks.items():
+        fn = it.get("file", "")
+        if fn and os.path.basename(fn) == fn:
+            by_file.setdefault(fn, []).append(sid)
+
+    moved_files = set()
+    moved = 0
+    for idx, d in enumerate(dirs):
+        try:
+            names = sorted(os.listdir(d))
+        except Exception:
+            continue
+        for fn in names:
+            if os.path.splitext(fn)[1].lower() not in AUDIO_EXTS:
+                continue
+            src = os.path.join(d, fn)
+            if not os.path.isfile(src):
+                continue
+            if dry_run:
+                if idx == 0:
+                    moved_files.add(fn)
+                    moved += 1
+                continue
+            try:
+                os.makedirs(tray, exist_ok=True)
+                dst = os.path.join(tray, fn)
+                if os.path.exists(dst):
+                    # 副目录里的同名文件（硬链接 / 副本）：tray 里已经有一份，删掉这份即可
+                    os.remove(src)
+                else:
+                    shutil.move(src, dst)
+                if idx == 0:
+                    moved_files.add(fn)
+                    moved += 1
+            except Exception as e:
+                log.info("  清理失败 %s: %r", fn, e)
+    if dry_run:
+        return moved
+
+    records = {}
+    for fn in moved_files:
+        for sid in by_file.get(fn, []):
+            records[sid] = tracks[sid]
+    if records:
+        try:
+            os.makedirs(tray, exist_ok=True)
+            with open(os.path.join(tray, RETIRED_MANIFEST), "w", encoding="utf-8") as f:
+                json.dump(records, f, ensure_ascii=False, indent=1)
+        except Exception:
+            pass
+    tracks.clear()
+    state["seen"] = []
+    return moved
+
+
 def main():
-    ap = argparse.ArgumentParser(description="同步网易云账号歌单到游戏内网易云电台")
+    ap = argparse.ArgumentParser(
+        description="同步账号歌单到游戏内「网易云电台」（支持 网易云音乐 / QQ 音乐 / 酷狗音乐）")
     ap.add_argument("--count", type=int, default=None, help="最多新增多少首（默认补满歌曲池）")
     ap.add_argument("--quiet", action="store_true", help="不往控制台输出")
     ap.add_argument("--dry-run", action="store_true", help="只看会下载什么，不写文件")
@@ -697,16 +931,22 @@ def main():
     ap.add_argument("--pool", type=int, default=None,
                     help="覆盖歌曲池数量（写进 runner 下的 .radio_prefs.json，换包/重装不丢；config.json 同步一份）")
     ap.add_argument("--show-pool", action="store_true",
-                    help="只输出一个数字 = 当前应沿用的歌曲池上限（给 一键安装.bat 的「回车默认值」用，不写任何文件）")
+                    help="只输出一个数字 = 当前应沿用的歌曲池上限（给面板的默认值用，不写任何文件）")
+    ap.add_argument("--provider", default=None, metavar="P",
+                    help="音源：netease（网易云）/ qq（QQ 音乐）/ kugou（酷狗音乐）；给了就切换并记住")
+    ap.add_argument("--login", nargs="?", const="", default=None, metavar="P",
+                    help="扫码登录某个音源（不带值 = 当前 provider）；不需要 music 目录")
+    ap.add_argument("--wipe", action="store_true",
+                    help="清空歌曲池：把 music 里的音频移到 removed-music（可 --restore 找回），清空状态")
     ap.add_argument("--keep-trays", type=int, default=None, metavar="K",
                     help="removed-music 只保留最近 K 批 tray（默认 %d，0=不自动清理）" % KEEP_TRAYS)
     ap.add_argument("--rotate", type=int, nargs="?", const=-1, default=None, metavar="N",
                     help="换血：退掉最旧的 N 首，再从歌单补同样多的新歌（只取和现有池子不重复的）。"
-                         "不带数字 = 用当前 pool_tracks 的数量（一键更新歌单就是这么调的）")
+                         "不带数字 = 用当前 pool_tracks 的数量（面板「换一批」就是这么调的）")
     ap.add_argument("--source", default=None,
                     help="换血时从哪里找歌：fav（我喜欢的音乐）/ daily / all_mine / 歌单ID，"
-                         "多个用逗号分隔。不填 = 用 config 里的 playlists")
-    ap.add_argument("--yes", action="store_true", help="不询问，直接执行")
+                         "多个用逗号分隔。不填 = 用设置里的 playlists")
+    ap.add_argument("--yes", action="store_true", help="不询问，直接执行（缩池 / --wipe 等）")
     ap.add_argument("--no-lyrics", action="store_true",
                     help="不同步/不预生成歌词（只维护歌曲文件）")
     ap.add_argument("--lyrics-only", action="store_true",
@@ -717,7 +957,7 @@ def main():
                          "让它们重新参与换血。老版本（state 里还没有真实 song id 时）会把脚本"
                          "自己下的歌也标成 adopted，导致可退候选变少。新装用户用不到这个。")
     args = ap.parse_args()
-    # --show-pool 的 stdout 必须只有那个数字（bat 用 for /f 取），日志只进文件
+    # --show-pool 的 stdout 必须只有那个数字（面板用 subprocess 取），日志只进文件
     log = setup_log(args.quiet or args.show_pool)
 
     # 置位 --no-lyrics（_run_lyrics_pregen 里统一拦截，见那里的注释）
@@ -725,12 +965,38 @@ def main():
     NO_LYRICS = bool(args.no_lyrics)
     READ_ONLY = bool(args.summary or args.dry_run or args.show_pool)
 
+    # --provider / --login 的显式取值不认识就直接报错退出（不静默回默认，免得以为切过去了）
+    if args.provider is not None and not is_valid_provider(args.provider):
+        log.error("[错误] 不认识的音源 %r；可选：netease（网易云）/ qq（QQ 音乐）/ kugou（酷狗音乐）",
+                  args.provider)
+        return 2
+    if args.login is not None and args.login.strip() and not is_valid_provider(args.login):
+        log.error("[错误] --login 不认识的音源 %r；可选：netease / qq / kugou", args.login)
+        return 2
+
     cfg = C.load_config()
     gr = cfg.get("game_radio") or {}
     dirs = resolve_music_dirs(gr)
+
+    # ---- --login：扫码登录（不需要 music 目录、不需要 state、不需要已有登录态）
+    if args.login is not None:
+        cur = {}
+        if dirs:
+            _r = _runner_from_music_dir(dirs[0])
+            if _r and os.path.isdir(_r):
+                try:
+                    cur = P.load_prefs(_r)
+                except Exception:
+                    cur = {}
+        if args.login.strip():
+            p = normalize_provider(args.login)
+        else:
+            p = _pick_provider(args, cur, cfg, log)
+        return _do_login(p, log)
+
     if not dirs:
         if args.show_pool:
-            print(int(gr.get("pool_tracks") or 30))
+            print(resolve_pool(args.pool, {}, gr, 30))
             return 0
         log.info("找不到游戏电台 music 目录（follow_launcher=%s，配置=%s）",
                  gr.get("follow_launcher", True), gr.get("music_dir"))
@@ -742,7 +1008,7 @@ def main():
     state = load_state()
     tracks = state["tracks"]
 
-    # 玩家设置（pool_tracks / playlists / quality）也跟 runner 走：
+    # 玩家设置（provider / pool_tracks / playlists / quality）也跟 runner 走：
     # 读 runner 下的 .radio_prefs.json，没有就回退到 config.json 的 game_radio.*
     # （config.json 是跟包走的，新版本解压到新目录后它的 pool_tracks 会回到 30）
     runner = _runner_from_music_dir(primary)
@@ -752,11 +1018,31 @@ def main():
     keep_trays = args.keep_trays if args.keep_trays is not None else KEEP_TRAYS
 
     def _eff_pool():
-        return int(args.pool or prefs.get("pool_tracks") or gr.get("pool_tracks") or 30)
+        # 必须走 resolve_pool：--pool 0 不能被 `or` 吞掉（v1.6.0 修）
+        return resolve_pool(args.pool, prefs, gr, 30)
+
+    # ---- 音源：--provider > runner 设置 > config.json > netease
+    provider = _pick_provider(args, prefs, cfg, log)
+    if not READ_ONLY and args.provider is not None:
+        if runner and prefs.get("provider") != provider:
+            try:
+                prefs = dict(prefs)
+                prefs["provider"] = provider
+                P.save_prefs(runner, prefs)
+            except Exception as e:
+                log.info("写入 runner 音源设置失败（不影响本次同步）: %r", e)
+        if args.provider is not None:
+            try:
+                if cfg.get("provider") != provider:
+                    cfg["provider"] = provider
+                    C.save_config(cfg)
+                log.info("音源已切换为：%s（%s）", provider_name(provider), provider)
+            except Exception as e:
+                log.info("写入 config.json 音源设置失败（不影响本次同步）: %r", e)
 
     if args.show_pool:
-        # 给 一键安装.bat 的「回车默认值」：沿用现有池子。
-        # 上限、state 里登记数、盘上实际音频数三者取大 —— 保证「直接回车」不会缩池。
+        # 给面板的「默认值」：沿用现有池子。
+        # 上限、state 里登记数、盘上实际音频数三者取大 —— 保证「不改数量」不会缩池。
         try:
             n_disk = sum(1 for f in os.listdir(primary) if f.lower().endswith(AUDIO_EXTS))
         except Exception:
@@ -765,7 +1051,7 @@ def main():
         return 0
 
     # ---- --lyrics-only：只按现有文件重抓歌词（玩家自己加歌的主路径）
-    # 不下载、不碰 song pool、不需要网易云登录。adopt 仍要跑，这样新加的歌
+    # 不下载、不碰 song pool、不需要登录。adopt 仍要跑，这样新加的歌
     # 既会进 state（不会被当无主文件），又能被歌词预生成扫到。
     if args.lyrics_only:
         adopted = adopt_existing_files(state, primary, log)
@@ -845,6 +1131,37 @@ def main():
                  "（下次换歌可能会被退到 removed-music）", len(targets))
         return 0
 
+    # ---- --wipe：清空歌曲池（不硬删：移到 removed-music，可 --restore 找回）
+    # 和缩池一样：把歌移出池子必须有玩家明确的同意 —— 交互式会问一句 y/N（默认 N），
+    # 非交互（后台/管道）没 --yes 不执行；--dry-run 只预览。
+    if args.wipe:
+        n_before = len(tracks)
+        if not args.dry_run and not args.yes:
+            if sys.stdin is not None and hasattr(sys.stdin, "isatty") and sys.stdin.isatty():
+                log.info("将清空歌曲池：把 %s 里的音频（状态里登记 %d 首）移到 removed-music（可用 --restore 找回）",
+                         primary, n_before)
+                try:
+                    ans = input("  确认清空？[y/N] ").strip().lower()
+                except Exception:
+                    ans = ""
+                if ans not in ("y", "yes"):
+                    log.info("已取消清空")
+                    return 0
+            else:
+                log.info("[注意] --wipe 是非交互运行：需要加 --yes 才会真的清空（--dry-run 只预览）")
+                return 1
+        moved = wipe_pool(state, dirs, log, dry_run=args.dry_run)
+        if args.dry_run:
+            log.info("[dry-run] 会清空 %d 首音频 + 清空状态记录（seen 也清空），没有实际修改", moved)
+            return 0
+        save_state(state)
+        prune_trays(os.path.join(os.path.dirname(primary), "removed-music"), log, keep_trays)
+        log.info("歌曲池已清空：%d 首移到 removed-music（可 --restore 找回）；池子上限仍是 %d 首",
+                 moved, _eff_pool())
+        log.info("想重新补歌：再同步一次即可（面板 → 歌曲池 → 同步歌单）")
+        _run_lyrics_pregen(dirs, log)
+        return 0
+
     # 把「磁盘上有、state 没登记」的歌补进 tracks（--restore 恢复过的、state 被删过的都属这类），
     # 否则 want 会按 0 基数算，把已经存在的歌再下一遍。
     #
@@ -860,7 +1177,7 @@ def main():
         if adopt_existing_files(state, dirs[0], log):
             save_state(state)
 
-    # ---- --summary（给 07-更新歌单.bat / 08 / 10 用：只说结论，不刷屏）
+    # ---- --summary（给面板「歌曲池」页用：只说结论，不刷屏）
     if args.summary:
         cap = _eff_pool()
         items = sorted(tracks.items(), key=lambda kv: kv[1].get("ts", 0))
@@ -959,7 +1276,7 @@ def main():
             log.info("（其中 %d 首是清单里没有的新文件，已补登记）", adopted_now)
         if total and len(tracks) > pool_cap:
             log.info("[注意] 现在池子里有 %d 首，超过配置的 %d 首。"
-                     "下次双击 02-同步歌单.bat 会自动把最旧的 %d 首再移回 removed-music。",
+                     "下次同步会自动把最旧的 %d 首再移回 removed-music（面板 → 歌曲池 → 同步歌单）。",
                      len(tracks), pool_cap, len(tracks) - pool_cap)
         _run_lyrics_pregen(dirs, log)
         return 0
@@ -974,34 +1291,42 @@ def main():
     fixed = 0
     for it in tracks.values():
         fn = it.get("file", "")
-        src = os.path.join(primary, fn)
-        if not os.path.exists(src):
+        src_path = os.path.join(primary, fn)
+        if not os.path.exists(src_path):
             continue
         for d in extra_dirs:
             dst = os.path.join(d, fn)
             if not os.path.exists(dst):
                 try:
-                    link_or_copy(src, dst)
+                    link_or_copy(src_path, dst)
                     fixed += 1
                 except Exception as be:
                     log.info("  [警告] 复制到 %s 失败: %r", d, be)
     if fixed:
         log.info("副目录补齐 %d 个文件", fixed)
 
-    # ---- 登录态
-    api = NetEase(cfg["account"].get("cookie", ""))
+    # ---- 登录态（按音源：netease / qq / kugou）
+    pname = provider_name(provider)
+    src = _make_source(provider)
     acc = None
     try:
-        acc = api.fetch_account()
-    except Exception:
+        acc = src.fetch_account()
+    except Exception as e:
+        log.info("校验登录态失败: %r", e)
         acc = None
     if not acc:
         try:
-            acc = try_client_login(cfg, api, log)
+            acc = _try_netease_client(src, log)
         except Exception as e:
             log.info("读取客户端登录态失败: %r", e)
     if not acc:
-        log.info("未登录/登录失效：请先在本机登录网易云音乐 PC 客户端，再重新运行本脚本")
+        if provider == "netease":
+            log.info("未登录/登录失效：请先在本机登录网易云音乐 PC 客户端，"
+                     "或在面板里扫码登录（双击 %s → 账号与音源；命令行：sync_radio.py --login netease）",
+                     ENTRY_BAT)
+        else:
+            log.info("未登录/登录失效：%s 需要扫码登录（双击 %s → 账号与音源；命令行：sync_radio.py --login %s）",
+                     pname, ENTRY_BAT, provider)
         # ⚠ 关键：不能直接返回。玩家自己往 music 里拖的歌不需要登录也能抓歌词
         #   （歌词走的是公开搜索接口，不用账号）。这里是「启动游戏」那条路最常走进来的
         #   分支 —— 很多人根本不登录客户端，就在手动管理音乐文件夹。直接 return
@@ -1010,17 +1335,24 @@ def main():
             return 1
         log.info("先给音乐文件夹里现有的歌跑一遍歌词预生成（不需要登录）...")
         _run_lyrics_pregen(dirs, log)
-        log.info("歌词已按现有文件更新。想从网易云歌单补新歌，才需要登录客户端。")
+        log.info("歌词已按现有文件更新。想从%s歌单补新歌，才需要先登录。", pname)
         return 1
     uid = acc["uid"]
 
     # ---- 歌单候选
-    # --source 优先：换血时想指定「就从我喜欢的音乐里找」，不受 config 影响的临时覆盖。
+    # --source 优先：换血时想指定「就从我喜欢的音乐里找」，不受设置影响的临时覆盖。
     if args.source:
         playlists = [t.strip() for t in str(args.source).split(",") if t.strip()]
     else:
         playlists = prefs.get("playlists") or gr.get("playlists") or cfg.get("playlists") or ["fav"]
-    all_ids, labels = collect_candidates(api, uid, playlists, log)
+    try:
+        all_ids, labels = collect_candidates(src, uid, playlists, log)
+    except SourceError as e:
+        if e.kind == KIND_AUTH:
+            log.info("登录已失效（%s）：请在面板里重新扫码登录，或命令行：sync_radio.py --login %s",
+                     pname, provider)
+            return 1
+        raise
     if not all_ids:
         log.info("歌单里没有歌曲")
         return 1
@@ -1059,23 +1391,23 @@ def main():
 
     # ---- 先缩池（多了把最旧的移到 removed-music，不硬删，可用 --restore 找回）
     #
-    # ⚠ 这里用 len(tracks)（总量）而不是「只数网易云的」，是刻意的：
+    # ⚠ 这里用 len(tracks)（总量）而不是「只数下载的」，是刻意的：
     #   游戏里能播的总量就是 pool_target，玩家自己加的歌**要算在总量里**。
     #   如果让 adopted 的歌不占配额，want 会变成 (pool_target - 少数几首)，
-    #   脚本就会去下载一大批新歌把池子撑爆 —— 试过一次，40 首网易云 + 61 首
+    #   脚本就会去下载一大批新歌把池子撑爆 —— 试过一次，40 首下载 + 61 首
     #   补登记，want 算成 60，差点下 60 首。
     #
     #   所以：总量按 pool_target 控制不变；但 retire_tracks 内部只从「非 adopted」
-    #   里挑退的歌，玩家的歌永远不动。玩家加 5 首 → 总量 105 → 退 5 首网易云的旧歌
+    #   里挑退的歌，玩家的歌永远不动。玩家加 5 首 → 总量 105 → 退 5 首旧的
     #   → 总量回到 100。这个行为是合理的（游戏总共就播 100 首），而且退掉的都能找回。
     #
     # 2026-12-18 加护栏：缩池（把歌移出池子）必须玩家明确同意 ——
-    #   · --yes 直接执行（bat 里明确要缩的场景）
-    #   · 交互式控制台（02 双击）会问一句 y/N，默认 N
+    #   · --yes 直接执行（面板/脚本里明确要缩的场景）
+    #   · 交互式控制台会问一句 y/N，默认 N
     #   · 非交互（--quiet 后台 / 管道）不缩池，只记日志 —— 绝不静默缩池
     n_mine = sum(1 for it in tracks.values() if it.get("adopted"))
     if n_mine:
-        log.info("池子构成：%d 首自网易云下载 + %d 首补登记/你自己加的（后者不会被退）",
+        log.info("池子构成：%d 首自动下载 + %d 首补登记/你自己加的（后者不会被退）",
                  len(tracks) - n_mine, n_mine)
     if len(tracks) > pool_target:
         n_remove = len(tracks) - pool_target
@@ -1091,7 +1423,8 @@ def main():
                 ok_shrink = ans in ("y", "yes")
             else:
                 log.info("[注意] 歌曲数量 %d 首超过上限 %d 首，但当前是非交互运行：不自动缩池。"
-                         "（交互运行会先询问；想缩就双击 02 或加 --yes）", len(tracks), pool_target)
+                         "（交互运行会先询问；想缩就在面板里点「同步歌单」或加 --yes）",
+                         len(tracks), pool_target)
         if ok_shrink:
             log.info("歌曲超过上限 %d 首，把最旧的 %d 首移到 removed-music（可用 --restore 找回）",
                      pool_target, n_remove)
@@ -1134,7 +1467,7 @@ def main():
         seen = set()
         fresh = [i for i in all_ids if i not in in_pool]
 
-    # ---- 换血：池子满的时候想换一批歌（「07-更新歌单」走的这条路）
+    # ---- 换血：池子满的时候想换一批歌（面板「换一批」走的这条路）
     # 关键约束：退多少必须由「真有多少新歌可补」决定。否则歌单已被掏空时，
     # 退了 20 首却补不回来，池子会净缩水 —— 那比不换更糟。
     dry_retired = 0          # dry-run 下虚拟退掉的歌数（不真删文件，只为让 want 算对）
@@ -1171,14 +1504,13 @@ def main():
     #   那样 want 会偏大，脚本会下载一大批新歌把池子撑爆（见缩池处的注释）。
     want = (pool_target - (len(tracks) - dry_retired)) if args.count is None else max(0, args.count)
     if want <= 0:
-        log.info("歌曲已满 %d 首。想换一批歌就双击 07-更新歌单.bat；"
-                 "想扩容就双击 10-扩充歌单.bat（或加 --pool 新数量；上限存在 runner 下的 "
+        log.info("歌曲已满 %d 首。想换一批歌就在面板里点「换一批」；"
+                 "想扩容就改歌曲池上限（或加 --pool 新数量；上限存在 runner 下的 "
                  ".radio_prefs.json，tools\\config.json 的 game_radio.pool_tracks 只是新装默认值）",
                  pool_target)
         save_state(state)
         _run_lyrics_pregen(dirs, log)
         return 0
-
 
     # 候选池比目标还小：这一轮注定填不满，提前说一声（完整的补救办法在结尾统一给）
     if len(fresh) < want:
@@ -1187,19 +1519,23 @@ def main():
     random.shuffle(fresh)
     candidates = fresh
 
-    log.info("账号: %s | 来源: %s（%d 首可选）| 歌曲池: %d 首 | 本次要加: %d 首 | 同步目录: %d 个",
-             acc.get("nickname", ""), src_label, len(candidates), pool_target, want, len(dirs))
+    log.info("账号: %s | 音源: %s | 来源: %s（%d 首可选）| 歌曲池: %d 首 | 本次要加: %d 首 | 同步目录: %d 个",
+             acc.get("nickname", ""), pname, src_label, len(candidates), pool_target, want, len(dirs))
     for d in dirs:
         log.info("   -> %s", d)
 
     added, failed = 0, 0
     tried = set()
     attempts = 0
+    skip_counts = {}        # kind -> 次数（结尾汇总「为什么跳过」）
+    auth_streak = 0
     max_attempts = max(60, want * 6)
-    # 批量预取候选歌曲的元数据（一次几十首），避免逐首查询触发接口限流
+    # 批量预取候选歌曲的元数据（一次几十首），避免逐首查询触发接口限流。
+    # QQ / 酷狗的 prefetch_metas 是 no-op（返回 0），不报错。
     try:
-        got = api.prefetch_metas(candidates[:max_attempts])
-        log.info("  已批量预取 %d 首歌曲元数据", got)
+        got = src.prefetch_metas(candidates[:max_attempts])
+        if got:
+            log.info("  已批量预取 %d 首歌曲元数据", got)
     except Exception as e:
         log.info("  元数据批量预取失败（将逐首查询）: %r", e)
     for sid in candidates:
@@ -1210,23 +1546,35 @@ def main():
         tried.add(sid)
         attempts += 1
         try:
-            meta, url = api.song_url(sid, quality, play_trial=False)
-        except RateLimitError as e:
+            meta, url = src.song_url(sid, quality, play_trial=False)
+        except SourceError as e:
             failed += 1
-            log.info("  限流跳过 %s (%s)（不记入 seen，下次会重试）", sid, e)
-            time.sleep(1.5)
+            k = e.kind
+            skip_counts[k] = skip_counts.get(k, 0) + 1
+            label = KIND_LABEL.get(k, "不可播放")
+            detail = str(e)
+            log.info("  跳过 %s（%s%s）", sid, label,
+                     ("：" + detail) if detail and detail != label else "")
+            # 只有永久不可用（VIP / 无版权 / 不存在）才记进 seen；限流/网络/风控/未登录不能拉黑
+            if e.permanent and sid not in seen:
+                seen.add(sid)
+                state["seen"].append(sid)
+            if k == KIND_RATELIMIT:
+                time.sleep(1.5)
+            if k == KIND_AUTH:
+                auth_streak += 1
+                if auth_streak >= 3:
+                    log.info("  连续 %d 首都提示未登录/登录失效，停止本轮（重新登录后再同步）", auth_streak)
+                    break
+            else:
+                auth_streak = 0
             continue
-        except ApiError as e:
+        except Exception as e:
             failed += 1
-            msg = str(e)
-            log.info("  跳过 %s (%s)", sid, msg)
-            # 只把永久不可用（下架/无版权/VIP）记入 seen；限流/网络问题不能拉黑
-            if "限流" not in msg and "频繁" not in msg and any(
-                    k in msg for k in ("不存在", "已下架", "无版权", "不可播放", "VIP", "试听")):
-                if sid not in seen:
-                    seen.add(sid)
-                    state["seen"].append(sid)
+            skip_counts[KIND_OTHER] = skip_counts.get(KIND_OTHER, 0) + 1
+            log.info("  跳过 %s（取流异常: %r）", sid, e)
             continue
+        auth_streak = 0
         time.sleep(0.12)  # 轻微节流，降低取流接口被限流的概率
         ext = (meta.get("ext") or "mp3").lower()
         fname = track_filename(meta, ext)
@@ -1249,7 +1597,7 @@ def main():
             continue
         part = dest + ".part"
         try:
-            with api.http.get(url, stream=True, timeout=40, headers={"Referer": "https://music.163.com/"}) as r:
+            with src.http.get(url, stream=True, timeout=40, headers=src.download_headers()) as r:
                 r.raise_for_status()
                 with open(part, "wb") as f:
                     for chunk in r.iter_content(64 * 1024):
@@ -1297,6 +1645,13 @@ def main():
     extra = ("（其中 %d 首是你自己加的）" % n_mine_end) if n_mine_end else ""
     log.info("完成：新增 %d 首，跳过/失败 %d 首；当前歌曲池 %d/%d 首%s，占 %.0f MB",
              added, failed, len(tracks), pool_target, extra, total_mb)
+    # 跳过原因汇总：VIP / 付费 明确提示（不做跨平台找源）
+    if skip_counts:
+        parts = ["%s %d 首" % (KIND_LABEL.get(k, k), n)
+                 for k, n in sorted(skip_counts.items(), key=lambda kv: -kv[1])]
+        log.info("跳过原因：%s", "；".join(parts))
+        if skip_counts.get(KIND_VIP):
+            log.info("  （VIP / 付费歌不做跨平台找源，直接跳过；想听可以在对应平台客户端里听）")
     # 池子还是没满 —— 说明可选歌曲不够（或大量被跳过），给出补救办法
     _warn_if_pool_short(len(tracks), pool_target, len(all_ids), log)
     # 结尾再提一句 removed-music 占用（超上限时提醒下次会自动清最旧的）
@@ -1340,9 +1695,9 @@ if __name__ == "__main__":
                 print(" 位置：" + loc[-1])
         print()
         print(" 常见原因和办法：")
-        print("   1) 网络不通 / 网易云接口暂时不可用 -> 稍后重试，或换网络环境")
-        print("   2) 网易云客户端没登录 / 登录失效   -> 打开客户端确认已登录，再双击 02-同步歌单.bat")
-        print("   3) 缺 Python 库                    -> 双击 04-安装Python依赖.bat")
+        print("   1) 网络不通 / 音源接口暂时不可用 -> 稍后重试，或换网络环境")
+        print("   2) 没登录 / 登录失效              -> 双击 %s 打开面板，在「账号与音源」里扫码登录" % ENTRY_BAT)
+        print("   3) 缺 Python 库                  -> 双击 %s 打开面板，在「工具」里修复依赖" % ENTRY_BAT)
         print()
         print(" 详细信息已写入 tools\\sync_radio.log")
         print("=" * 60)

@@ -1,5 +1,6 @@
 # ---- 机器专属 / 隐私（绝对不要入库）----
 tools/config.json
+tools/accounts.json
 tools/runner_paths.json
 tools/sync_state.json
 tools/sync_radio.log

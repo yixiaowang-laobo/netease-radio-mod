@@ -32,7 +32,7 @@
 4. **不直接改 `<runner>` 里的产物**。要改就改 `<repo>\mod\...` 的源，然后 `python tools\install_mod.py --yes` 重新部署。
 5. **改 `.asi` 必须走生成流程**：改 `tools/localize_custom_radio.py` → `python tools\localize_custom_radio.py --build`（从 `.asi.orig` 重建）→ 提交脚本 + 生成物。禁止用十六进制编辑器直接改 `.asi`。
 6. **不要改换行**：`.gitattributes` 是 `* -text`（保留原始字节），改了换行 `SHA256SUMS.txt` 全部对不上。仓库文件有增删改后必须 `python tools\make_sums.py` 重算。
-7. **改 bat 注意编码**：中文 bat 必须 **GBK + `chcp 936` + `set PYTHONIOENCODING=gbk:replace`**；用 UTF-8 + `chcp 65001` 会让 cmd 把中文 echo 当命令执行。11 个根目录 bat（再加 `tools/` 下 `find_python.bat` / `ensure_deps.bat` 共 13 个）已统一，写入工具默认给 LF，**事后要转 CRLF**。
+7. **改 bat 注意编码**：中文 bat 必须 **GBK + `chcp 936` + `set PYTHONIOENCODING=gbk:replace`**；用 UTF-8 + `chcp 65001` 会让 cmd 把中文 echo 当命令执行。v1.6.0 起根目录只有 1 个入口 bat `网易云电台.bat`（再加 `tools/` 下 `find_python.bat` 共 2 个）已统一，写入工具默认给 LF，**事后要转 CRLF**。
    > **⚠ 用 Python 脚本生成 bat 的致命陷阱（2026-12-17 踩过）**：三引号字符串里的 `\f`、`\t`、`\n`、`\b` 会被转义成控制字符。
    > 实例：`tools\find_python.bat` 的 `\f` 变成 0x0C 换页符，`05-预生成歌词.bat` 直接跑不起来、双击必失败。
    > **做法**：反斜杠一律用 `bytes([0x5c])` 或 `chr(92)` 拼；写完必须扫控制字符（0x00-0x1F 排除 0x09/0x0A/0x0D）确认为空。
@@ -43,13 +43,13 @@
 ### 发布包规则（两种包；外发用「纯净版」，2026-12-17 起长期有效，2026-12-18 补齐入库）
 
 - **⚠ 两种包别混**（以前文档把 `make_release.py` 的窄排除误叫「纯净版」，真正外发的最小集规则只活在仓库外的 `build_clean_pkg.py` → 已作废，2026-12-18 迁入仓库）：
-  - **外发纯净版 = `tools/make_clean_pkg.py`**（玩家外发，唯一权威）：排除前缀 `.github/`、`docs/`（只放行 `KEEP_FILES` 两张图 `docs/install-steps.png`、`docs/preview.png`）、`mod/docs/`、`mod/sdk/`、`mod/tools/`、`mod/scripts/examples/`、`mod/mods/`；排除文件名 = 开发文档 / 开发脚本（`check_repo` `make_sums` `make_release` `make_clean_pkg` `localize_custom_radio` `diagnose_npc_voice` `make_bat_09` `test_split_song_name`）/ `.gitattributes` `.gitignore` / 仓库版 `SHA256SUMS.txt` / `radio_pc_config.luau` 占位 / 隐私文件；排除 `.pyc .pyo .log .part .tmp` 与 `__pycache__ music removed-music cache`。**前缀规则与 `install_mod.py` 部署共用同一份**（`tools/nr/layout.py` 的 `MOD_DEV_DIRS` / `REPO_DEV_PREFIXES` / `KEEP_FILES`）。**包内额外拼入** `更新说明.txt`（优先取仓库内 `release-notes/更新说明_v<版本>.txt`，其次仓库根、归档）+ 按纯净版实际文件重写的 `SHA256SUMS.txt`；版本号读 `install_mod.VERSION`，不另维护。
+  - **外发纯净版 = `tools/make_clean_pkg.py`**（玩家外发，唯一权威）：排除前缀 `.github/`、`docs/`（只放行 `KEEP_FILES` 两张图 `docs/install-steps.png`、`docs/preview.png`）、`mod/docs/`、`mod/sdk/`、`mod/tools/`、`mod/scripts/examples/`、`mod/mods/`；排除文件名 = 开发文档 / 开发脚本（`check_repo` `make_sums` `make_release` `make_clean_pkg` `localize_custom_radio` `diagnose_npc_voice` `test_split_song_name` `test_sources`）/ `.gitattributes` `.gitignore` / 仓库版 `SHA256SUMS.txt` / `radio_pc_config.luau` 占位 / 隐私文件；排除 `.pyc .pyo .log .part .tmp` 与 `__pycache__ music removed-music cache`。**前缀规则与 `install_mod.py` 部署共用同一份**（`tools/nr/layout.py` 的 `MOD_DEV_DIRS` / `REPO_DEV_PREFIXES` / `KEEP_FILES`）。**包内额外拼入** `更新说明.txt`（优先取仓库内 `release-notes/更新说明_v<版本>.txt`，其次仓库根、归档）+ 按纯净版实际文件重写的 `SHA256SUMS.txt`；版本号读 `install_mod.VERSION`，不另维护。
   - **开发快照 = `tools/make_release.py`**：完整仓库快照，只排 `EXCLUDE_FILES` 8 个开发文档 + `.github/`；给开发者 / 备份，**不是外发包**。
-- **⚠ 纯净版绝不能排（排了玩家直接用不了，脚本有正向断言）**：`mod/profiles/`（VISE 运行时配置：hook RVA + 字节签名 + natives 映射表，**不是文档**；少了进游戏不生效）、`mod/scripts/lib/` 全部（少一个白屏）、`mod/scripts/lib/netease_lyrics_library.luau` 占位（一键安装不跑 `lyrics_pregen.py`）、`tools/ensure_deps.bat`（02/03/05/06/07/08/10 都 `call` 它）、根 11 个 bat、`tools/` 运行脚本与 `tools/nr/*`。
-- **保留**：`README_必读.txt`、`AI安装指令.md`、`docs/` 两张示意图、`mod/licenses/*`、`mod/plugins/*`、`mod/profiles/*`、`mod/scripts/*`、`mod/*.dll`、`tools/config.example.json`、`tools/find_python.bat`、`tools/gen_radio_pc_config.py`、`tools/install_mod.py`、`tools/lyrics_pregen.py`、`tools/start_game.py`、`tools/sync_radio.py`、`tools/nr/*`。
+- **⚠ 纯净版绝不能排（排了玩家直接用不了，脚本有正向断言）**：`mod/profiles/`（VISE 运行时配置：hook RVA + 字节签名 + natives 映射表，**不是文档**；少了进游戏不生效）、`mod/scripts/lib/` 全部（少一个白屏）、`mod/scripts/lib/netease_lyrics_library.luau` 占位（面板不跑歌词预生成时靠它）、根目录唯一入口 `网易云电台.bat`、`tools/panel.py`（唯一入口 bat 启动的面板）、`tools/` 运行脚本与 `tools/nr/*`。
+- **保留**：`README_必读.txt`、`AI安装指令.md`、`docs/` 两张示意图、`mod/licenses/*`、`mod/plugins/*`、`mod/profiles/*`、`mod/scripts/*`、`mod/*.dll`、`网易云电台.bat`、`tools/panel.py`、`tools/config.example.json`、`tools/find_python.bat`、`tools/gen_radio_pc_config.py`、`tools/install_mod.py`、`tools/lyrics_pregen.py`、`tools/start_game.py`、`tools/sync_radio.py`、`tools/nr/*`（含 `accounts.py`、`sources/`）。
 - **新增开发文档 / 开发脚本必须同步加进 `make_clean_pkg.py` 的排除表**；玩家文档（`README_必读.txt` / `AI安装指令.md`）不要引用纯净版里没有的文件。
-- **版本号用三段 `vX.Y.Z`**（用户 2026-12-18 要求）：新功能 / 大改动升次版本（v1.5 → v1.6），**补丁 / 修 bug / 小更新只升第三位**（v1.5 → v1.5.1）；改完版本号六处一起改（`tools/install_mod.py`、`tools/make_release.py`、`01-安装Mod.bat`、`一键安装.bat`、`README_必读.txt`、`AI安装指令.md`），`check_repo.py` 会校验；`make_clean_pkg.py` 直接读 `install_mod.VERSION`；CHANGELOG 按版本加条目。
-- 打包后必须校验（脚本内置自检，任一不过返回 1）：`testzip` OK；中文名全带 0x800；无隐私文件/无歌曲；无开发目录残留（`docs/` 只许两张图）；无 pyc；无开发文档/开发脚本；根 bat 11 个；`mod/profiles/` ≥2；歌词库占位在；必需文件齐；包内 `SHA256SUMS.txt` 与包内文件 缺 0 / 多 0 / 不符 0；顶层目录唯一。并解压到临时目录冒烟（`py` 语法、bat GBK+CRLF+chcp 936、工具 `--help`、`install_mod.py --find`）。详见 `工作流.md` §7。
+- **版本号用三段 `vX.Y.Z`**（用户 2026-12-18 要求）：新功能 / 大改动升次版本（v1.5 → v1.6），**补丁 / 修 bug / 小更新只升第三位**（v1.5 → v1.5.1）；改完版本号六处一起改（`tools/install_mod.py`、`tools/make_release.py`、`网易云电台.bat`、`tools/panel.py`、`README_必读.txt`、`AI安装指令.md`），`check_repo.py` 会校验；`make_clean_pkg.py` 直接读 `install_mod.VERSION`；CHANGELOG 按版本加条目。
+- 打包后必须校验（脚本内置自检，任一不过返回 1）：`testzip` OK；中文名全带 0x800；无隐私文件/无歌曲；无开发目录残留（`docs/` 只许两张图）；无 pyc；无开发文档/开发脚本；根目录 bat 恰 1 个且是 `网易云电台.bat`；`mod/profiles/` ≥2；歌词库占位在；必需文件齐（含 `tools/panel.py`）；包内 `SHA256SUMS.txt` 与包内文件 缺 0 / 多 0 / 不符 0；顶层目录唯一。并解压到临时目录冒烟（`py` 语法、bat GBK+CRLF+chcp 936、工具 `--help`、`install_mod.py --find`）。详见 `工作流.md` §7。
 
 ## 2. 判断"当前行为什么这样"之前的必读清单
 
@@ -63,7 +63,7 @@
 | `tools/nr/client_cookie.py` | 读 `%LOCALAPPDATA%\Netease\CloudMusic\webapp91x64\Cookies` |
 | `tools/nr/discover.py` | runner 判定只认目录里有 `vodka.exe` |
 | `tools/nr/upgrade.py` | 版本记录写在 **runner** 目录（`.mod_install.json`），不写包目录；`profiles/` 绝不能当残留删（VISE 运行时必需）；新增迁移只往 `MIGRATIONS` 追加，不动老逻辑 |
-| `tools/make_clean_pkg.py` | **外发纯净版唯一权威**：排除前缀 / 文件名 / 扩展名 + `KEEP_FILES` 两张图；额外拼 `更新说明.txt` + 包内重写 `SHA256SUMS.txt`；正向断言 `mod/profiles` / 歌词库占位 / `ensure_deps.bat` / 根 bat 11 个；新增开发文档或开发脚本要同步加进排除表 |
+| `tools/make_clean_pkg.py` | **外发纯净版唯一权威**：排除前缀 / 文件名 / 扩展名 + `KEEP_FILES` 两张图；额外拼 `更新说明.txt` + 包内重写 `SHA256SUMS.txt`；正向断言 `mod/profiles` / 歌词库占位 / `tools/panel.py` / 根 bat 恰 1 个（`网易云电台.bat`）；新增开发文档或开发脚本要同步加进排除表 |
 | `tools/make_release.py` | **开发快照（非外发）**：`EXCLUDE_FILES` / `EXCLUDE_PREFIXES` + `is_release_file()`，只排 8 个开发文档 + `.github/` |
 | `tools/install_mod.py` | `_skip_generated` 只在**目标已存在**时才跳过，否则全新安装会永久缺文件（v1.3 升级没歌词就是这个 bug）；`install_to` **只增不删**；部署顶层跳过 `layout.is_dev_mod_path`（`tools/ mods/ docs/ sdk/ scripts/examples/` 不再往游戏目录塞），`copytree` 用 `layout.mod_ignore` + `_skip_generated`；`sync_config_paths` 在升级时把 `config.json` 的 `pool_tracks` 迁入 runner 的 `.radio_prefs.json`（prefs 已有则以 prefs 为准回填 config） |
 | `tools/nr/layout.py` | **开发侧目录唯一真源**：`MOD_DEV_DIRS` / `REPO_DEV_PREFIXES` / `KEEP_FILES` / `is_dev_mod_path()` / `mod_ignore()`；`install_mod.py`（部署跳过）与 `make_clean_pkg.py`（打包排除）共用，改规则只改这里 |
@@ -94,7 +94,7 @@ git log --oneline -5
 python tools\check_repo.py
 ```
 
-它查 6 项：`SHA256SUMS.txt` 是否过期、所有 `.py` 能否编译、`.bat` 是否合规（GBK + CRLF + `chcp 936` + 无控制字符）、隐私文件是否误入库、版本号是否一致（六处，支持 `vX.Y.Z` 小版本号）、回归测试（`tools/test_*.py`，目前是 `test_split_song_name.py` 21 例）。全过才输出「全部通过」。
+它查 6 项：`SHA256SUMS.txt` 是否过期、所有 `.py` 能否编译、`.bat` 是否合规（GBK + CRLF + `chcp 936` + 无控制字符）、隐私文件是否误入库、版本号是否一致（六处，支持 `vX.Y.Z` 小版本号）、回归测试（`tools/test_*.py`，目前是 `test_split_song_name.py` 21 例 + `test_sources.py`）。全过才输出「全部通过」。
 > 本地和 CI 跑的是同一份脚本（`.github/workflows/ci.yml`）。**别在 yml 里另写一套检查逻辑** —— 两套必然漂移。
 > `--fast` 跳过 `SHA256SUMS` 重算（只读，不改工作区）。
 
@@ -103,7 +103,7 @@ python tools\check_repo.py
 - `git status` 干净，没有未跟踪的敏感文件
 - 改了 `mod/` 或 `tools/`：`python tools\install_mod.py --yes` 真跑过，游戏里验证过
 - 改了 `.asi`：`--build` 重新生成过
-- 要出玩家外发包：按 `工作流.md` §7 跑 `python tools\make_clean_pkg.py`（纯净版），确认自检全过「无开发文档/开发脚本、无隐私、profiles 与歌词库占位齐、根 bat 11 个、包内 SHA256SUMS 缺/多/不符 0」
+- 要出玩家外发包：按 `工作流.md` §7 跑 `python tools\make_clean_pkg.py`（纯净版），确认自检全过「无开发文档/开发脚本、无隐私、profiles 与歌词库占位齐、根 bat 1 个（网易云电台.bat）、包内 SHA256SUMS 缺/多/不符 0」
 - 汇报时说清：改了什么 / 为什么 / 怎么验证的 / **还在等用户验证，没有推送**
 
 ---

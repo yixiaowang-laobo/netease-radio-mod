@@ -304,5 +304,5 @@ def run_migration(runner, from_version, to_version, mod_dir):
     # 必须跑一次 05 才会有歌词。这里判断的是「库文件是否为空壳」，
     # 而不是「文件是否存在」—— 占位存在≠有歌词。
     if from_version and version_key(from_version) < version_key("1.4"):
-        todo.append("双击 05-预生成歌词.bat 生成歌词（升级后歌词库是空的）")
+        todo.append("双击 网易云电台.bat → 面板「歌词」页 → 生成歌词（升级后歌词库是空的）")
     return done, todo

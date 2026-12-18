@@ -24,15 +24,15 @@
   · mod/scripts/lib/ 全部 —— VISE 自动加载 lib 下的模块，netease_lyrics.luau 依赖
                             netease_lyrics_library.luau / netease_lyrics_settings.luau，
                             少一个就白屏。**不要"优化"掉看着没用到的 lib 文件。**
-  · lib/netease_lyrics_library.luau 占位 —— 一键安装.bat 不跑 lyrics_pregen.py，占位必须在。
-  · tools/ensure_deps.bat —— 02/03/05/06/07/08/10 都 call 它；排掉后直接双击这些 bat 会报错。
+  · lib/netease_lyrics_library.luau 占位 —— 玩家可能没跑过歌词预生成，占位必须在。
   · docs/preview.png、docs/install-steps.png —— README_必读.txt / AI安装指令.md 引用的效果图。
-  · 根目录 11 个 bat、tools/ 下的运行脚本（install_mod/sync_radio/start_game/lyrics_pregen/
-    gen_radio_pc_config/find_python.bat）与 tools/nr/*。
+  · 根目录唯一入口 网易云电台.bat、tools/ 下的运行脚本（panel/install_mod/sync_radio/
+    start_game/lyrics_pregen/gen_radio_pc_config/find_python.bat）与 tools/nr/*。
+  · tools/panel.py —— v1.6.0 起唯一入口 bat 启动的本地面板，玩家所有操作都在里面。
 
 不打包 / 包里额外补的（与仓库不同）：
-  · mod/scripts/lib/radio_pc_config.luau（仓库只在放占位）→ 一键安装.bat 末尾跑
-    gen_radio_pc_config.py 重新生成；install_mod 的 GENERATED_REL 也会跳过占位不覆盖。
+  · mod/scripts/lib/radio_pc_config.luau（仓库只在放占位）→ 面板「工具 → 更新 PC 音量条配置」
+    跑 gen_radio_pc_config.py 重新生成；install_mod 的 GENERATED_REL 也会跳过占位不覆盖。
   · 更新说明.txt   ← 玩家版更新说明：--notes 指定 > 仓库内 release-notes/更新说明_v<版本>.txt
                     > 仓库根 > 归档（2026-12-18 起优先取仓库内 release-notes/）
   · SHA256SUMS.txt ← 按纯净版**实际文件**重新生成（仓库那份含被排掉的开发文件条目，不能直接用）
@@ -42,7 +42,7 @@
 用法：
     python tools\\make_clean_pkg.py                       # 默认写到 K:\\全部产物归档\\<今天>\\其他_未分类\\
     python tools\\make_clean_pkg.py --out "D:\\xx.zip" --top 网易云电台Mod_vX.Y.Z
-    python tools\\make_clean_pkg.py --notes "K:\\...\\更新说明_v1.5.4.txt"
+    python tools\\make_clean_pkg.py --notes "K:\\...\\更新说明_v1.6.0.txt"
 """
 import argparse
 import hashlib
@@ -111,15 +111,16 @@ EXCLUDE_NAME = {
     "make_clean_pkg.py",
     "localize_custom_radio.py",
     "diagnose_npc_voice.py",
-    "make_bat_09.py",
     "test_split_song_name.py",
+    "test_sources.py",
     # 生成物占位。这里只排 radio_pc_config.luau：
-    #   一键安装.bat 会跑 gen_radio_pc_config.py 重新生成它；
-    #   但 **不会** 跑 lyrics_pregen.py（那要等 02/03/05 或 player 自己触发），
+    #   面板「工具」页会跑 gen_radio_pc_config.py 重新生成它；
+    #   但 **不会** 跑 lyrics_pregen.py（那要等面板「歌词」页或 player 自己触发），
     #   所以 netease_lyrics_library.luau 的占位必须留在包里，否则引擎加载时报缺文件。
     "radio_pc_config.luau",
     # 隐私（匹配用 _is_private()：basename.lstrip('.') —— .radio_state.json 带点也拦得住）
     "config.json",
+    "accounts.json",
     "runner_paths.json",
     "sync_state.json",
     "lyrics_cache.json",
@@ -133,14 +134,14 @@ EXCLUDE_EXT = {".pyc", ".pyo", ".log", ".part", ".tmp"}
 EXCLUDE_DIRNAME = {"__pycache__", "music", "removed-music", "cache"}
 
 # 隐私文件名（不带前导点；比较时用 basename.lstrip('.') —— 实际状态文件叫 .radio_state.json）
-PRIVATE_NAMES = {"config.json", "runner_paths.json", "sync_state.json",
+PRIVATE_NAMES = {"config.json", "accounts.json", "runner_paths.json", "sync_state.json",
                  "lyrics_cache.json", "sync_radio.log", "launcher_path.txt",
                  "radio_state.json"}
 
 # 开发侧脚本（自检：包内不能出现这些 .py）
 DEV_PY_NAMES = {"check_repo.py", "make_sums.py", "make_release.py", "make_clean_pkg.py",
                 "localize_custom_radio.py", "diagnose_npc_voice.py",
-                "make_bat_09.py", "test_split_song_name.py"}
+                "test_split_song_name.py", "test_sources.py"}
 
 
 def is_private(name):
@@ -320,7 +321,7 @@ def main():
         profiles = [n for n in names if "/mod/profiles/" in "/" + n]
         lib_placeholder = [n for n in names
                            if n.endswith("/lib/netease_lyrics_library.luau")]
-        for need in ("/tools/ensure_deps.bat", "/tools/find_python.bat",
+        for need in ("/tools/find_python.bat", "/tools/panel.py",
                      "/tools/install_mod.py", "/tools/sync_radio.py",
                      "/tools/start_game.py", "/tools/lyrics_pregen.py",
                      "/tools/gen_radio_pc_config.py", "/" + NOTES_NAME,
@@ -331,8 +332,11 @@ def main():
             if (top + "/" + p) not in names:
                 fails.append("缺少玩家文档引用的示意图: %s" % p)
         root_bats = [n for n in names if n.count("/") == 1 and n.lower().endswith(".bat")]
-        if len(root_bats) != 11:
-            fails.append("根目录 bat 应为 11 个，实际 %d 个" % len(root_bats))
+        if len(root_bats) != 1:
+            fails.append("根目录 bat 应为 1 个（网易云电台.bat），实际 %d 个: %s"
+                         % (len(root_bats), [os.path.basename(x) for x in root_bats]))
+        elif not root_bats[0].endswith("/网易云电台.bat"):
+            fails.append("根目录唯一 bat 应为 网易云电台.bat，实际 %s" % os.path.basename(root_bats[0]))
         if len(profiles) < 2:
             fails.append("mod/profiles 缺失（VISE 运行时必需）: 只有 %d 个" % len(profiles))
         if not lib_placeholder:
@@ -382,7 +386,7 @@ def main():
         for f in fails:
             print("[错误] " + f)
         return 1
-    print("[自检] ✓ 无隐私/无歌曲/无开发文档无开发脚本/无 pyc/profiles 与歌词库占位齐/根 bat 11 个")
+    print("[自检] ✓ 无隐私/无歌曲/无开发文档无开发脚本/无 pyc/profiles 与歌词库占位齐/根 bat 1 个（网易云电台.bat）")
     print("[顶层] " + ", ".join(tops))
     return 0
 

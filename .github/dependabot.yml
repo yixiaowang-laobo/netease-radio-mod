@@ -1,13 +1,13 @@
 # 只盯 GitHub Actions 生态。
 #
 # 为什么没有 pip 生态：
-#   本项目没有 requirements.txt / pyproject.toml —— Python 依赖是 `04-安装Python依赖.bat`
-#   里一行 `pip install requests mutagen cryptography pillow` 直接装的，没有版本锁定。
+#   本项目没有 requirements.txt / pyproject.toml —— Python 依赖是面板「工具 → 修复 Python 依赖」
+#   （`tools/panel.py` 的 `_pip_steps()`）里一行 `pip install requests mutagen cryptography pillow qrcode` 直接装的，没有版本锁定。
 #   Dependabot 的 pip 生态需要依赖清单文件才能工作，硬加会报 "no dependency files found"。
 #
 #   如果哪天想要依赖升级提醒，正确做法是：
 #     1. 生成 requirements.txt 并锁定版本
-#     2. 把 bat 改成 `pip install -r requirements.txt`
+#     2. 把 panel.py 的 _pip_steps() 改成 `pip install -r requirements.txt`
 #     3. 再在下面加一段 pip 配置
 #   在那之前，依赖就在 `pip install` 时自然拿到最新版，没有「过期」问题。
 

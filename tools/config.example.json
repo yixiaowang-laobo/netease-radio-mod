@@ -1,4 +1,5 @@
 {
+  "provider": "netease",
   "account": {
     "cookie": "",
     "uid": 0,
@@ -6,14 +7,20 @@
     "vip": false,
     "vip_label": ""
   },
-  "playlists": ["fav", "daily"],
+  "playlists": [
+    "fav",
+    "daily"
+  ],
   "quality": "exhigh",
   "volume": 0.85,
   "game_radio": {
     "music_dir": "",
     "follow_launcher": true,
     "extra_music_dirs": [],
-    "playlists": ["fav", "daily"],
+    "playlists": [
+      "fav",
+      "daily"
+    ],
     "pool_tracks": 30,
     "quality": "exhigh"
   }

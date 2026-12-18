@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""后台同步歌单 + 拉起 VODKA 启动器。被 03-启动游戏+同步.bat 调用。
+"""后台同步歌单 + 拉起 VODKA 启动器。被面板「工具 → 启动游戏」调用。
 
 启动器路径不写死：先看 tools\\launcher_path.txt（可手动填目录或 exe），
 再交给 nr.discover 自动探测（安装记录 / VODKA 配置 / runner 同目录等）。
