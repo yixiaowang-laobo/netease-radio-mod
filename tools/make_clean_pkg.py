@@ -28,7 +28,7 @@
   · docs/preview.png、docs/install-steps.png —— README_必读.txt / AI安装指令.md 引用的效果图。
   · 根目录唯一入口 网易云电台.bat、tools/ 下的运行脚本（panel/install_mod/sync_radio/
     start_game/lyrics_pregen/gen_radio_pc_config/find_python.bat）与 tools/nr/*。
-  · tools/panel.py —— v1.6.0 起唯一入口 bat 启动的本地面板，玩家所有操作都在里面。
+  · tools/panel.py —— v2.0 起唯一入口 bat 启动的本地面板，玩家所有操作都在里面。
 
 不打包 / 包里额外补的（与仓库不同）：
   · mod/scripts/lib/radio_pc_config.luau（仓库只在放占位）→ 面板「工具 → 更新 PC 音量条配置」
@@ -42,7 +42,7 @@
 用法：
     python tools\\make_clean_pkg.py                       # 默认写到 K:\\全部产物归档\\<今天>\\其他_未分类\\
     python tools\\make_clean_pkg.py --out "D:\\xx.zip" --top 网易云电台Mod_vX.Y.Z
-    python tools\\make_clean_pkg.py --notes "K:\\...\\更新说明_v1.6.0.txt"
+    python tools\\make_clean_pkg.py --notes "K:\\...\\更新说明_v2.0.txt"
 """
 import argparse
 import hashlib

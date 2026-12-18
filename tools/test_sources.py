@@ -9,7 +9,7 @@
   · 酷狗云歌单 AES-CBC：加密→解密能还原（PKCS7 padding）
   · normalize_provider 各种写法归一
   · accounts：读写落在临时目录（用 NR_ACCOUNTS_DIR 覆盖），不碰真实 %APPDATA%
-  · sync_radio 的池上限解析：--pool 0 不能被 or 吞掉（回归 v1.6.0 修复）
+  · sync_radio 的池上限解析：--pool 0 不能被 or 吞掉（回归 v2.0 修复）
 
 跑法：python tools\\test_sources.py   （check_repo.py 的 check_tests 会自动跑它）
 """
@@ -281,7 +281,7 @@ def test_accounts():
 
 # ---------------------------------------------------------------- 7. 池上限解析（--pool 0 回归）
 def test_pool_resolution():
-    """sync_radio 的池上限：--pool 0 不能被 `or` 吞掉（v1.6.0 修）。"""
+    """sync_radio 的池上限：--pool 0 不能被 `or` 吞掉（v2.0 修）。"""
     import sync_radio
     f = getattr(sync_radio, "resolve_pool", None)
     check_true("sync_radio.resolve_pool 存在", callable(f))
@@ -321,7 +321,7 @@ def test_lyrics_parse():
 
 # ---------------------------------------------------------------- 9. 状态与磁盘对账（幽灵记录）
 def test_state_reconcile():
-    """state 里文件已不在的记录要清掉、磁盘上多出来的要补登记（v1.6.0 修）。"""
+    """state 里文件已不在的记录要清掉、磁盘上多出来的要补登记（v2.0 修）。"""
     import sync_radio as S
     tmp = tempfile.mkdtemp(prefix="nr_reconcile_")
     try:
@@ -445,7 +445,7 @@ def test_provider_of_key():
 
 
 def test_skip_label():
-    """跳过日志带歌名：有 meta 写「歌名 - 歌手 [id]」，取不到退回只写 id（v1.6.0 加）。"""
+    """跳过日志带歌名：有 meta 写「歌名 - 歌手 [id]」，取不到退回只写 id（v2.0 加）。"""
     import sync_radio as S
 
     class _Src:

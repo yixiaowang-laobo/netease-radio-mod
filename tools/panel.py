@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""GTA6云电台 Mod 本地面板（v1.6.0）：所有操作收进一个独立桌面窗口（+ 托盘），根目录只留 1 个总入口 bat。
+"""GTA6云电台 Mod 本地面板（v2.0）：所有操作收进一个独立桌面窗口（+ 托盘），根目录只留 1 个总入口 bat。
 
 为什么做成桌面面板（2026-12-18 用户决定，参考 Foundation Sunshine 的布局）：
   · 以前根目录 11 个 bat（01~10 + 一键安装），玩家要记住「哪个是干嘛的」，还要在 cmd 里
@@ -52,7 +52,7 @@ from nr.sources import (  # noqa: E402
 
 import sync_radio as S  # noqa: E402
 
-VERSION = "1.6.0"
+VERSION = "2.0"
 TOKEN = secrets.token_urlsafe(18)
 JOB_LOCK = threading.Lock()
 JOB = {"id": 0, "name": "", "lines": [], "running": False, "done": True, "code": None}
@@ -1443,7 +1443,7 @@ hr.sep{border:0;border-top:1px solid var(--line);margin:14px 0}
   transition:background-color var(--m-spring-default-effects-duration) var(--m-spring-default-effects),
     border-radius var(--m-spring-fast-spatial-duration) var(--m-spring-fast-spatial),box-shadow .18s,filter .15s}
 .qbtn svg{width:17px;height:17px;flex:none}
-.qbtn > span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.qbtn > span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;line-height:1.5;padding:1px 0}
 .qbtn:hover{filter:brightness(1.03);box-shadow:0 4px 12px rgba(62,70,140,.12)}
 .qbtn:active{border-radius:14px}
 .qbtn.primary{background:var(--primary);color:var(--on-primary);box-shadow:0 6px 16px rgba(63,79,230,.26);font-weight:600}

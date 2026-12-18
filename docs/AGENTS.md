@@ -32,7 +32,7 @@
 4. **不直接改 `<runner>` 里的产物**。要改就改 `<repo>\mod\...` 的源，然后 `python tools\install_mod.py --yes` 重新部署。
 5. **改 `.asi` 必须走生成流程**：改 `tools/localize_custom_radio.py` → `python tools\localize_custom_radio.py --build`（从 `.asi.orig` 重建）→ 提交脚本 + 生成物。禁止用十六进制编辑器直接改 `.asi`。
 6. **不要改换行**：`.gitattributes` 是 `* -text`（保留原始字节），改了换行 `SHA256SUMS.txt` 全部对不上。仓库文件有增删改后必须 `python tools\make_sums.py` 重算。
-7. **改 bat 注意编码**：中文 bat 必须 **GBK + `chcp 936` + `set PYTHONIOENCODING=gbk:replace`**；用 UTF-8 + `chcp 65001` 会让 cmd 把中文 echo 当命令执行。v1.6.0 起根目录只有 1 个入口 bat `网易云电台.bat`（再加 `tools/` 下 `find_python.bat` 共 2 个）已统一，写入工具默认给 LF，**事后要转 CRLF**。
+7. **改 bat 注意编码**：中文 bat 必须 **GBK + `chcp 936` + `set PYTHONIOENCODING=gbk:replace`**；用 UTF-8 + `chcp 65001` 会让 cmd 把中文 echo 当命令执行。v2.0 起根目录只有 1 个入口 bat `网易云电台.bat`（再加 `tools/` 下 `find_python.bat` 共 2 个）已统一，写入工具默认给 LF，**事后要转 CRLF**。
    > **⚠ 用 Python 脚本生成 bat 的致命陷阱（2026-12-17 踩过）**：三引号字符串里的 `\f`、`\t`、`\n`、`\b` 会被转义成控制字符。
    > 实例：`tools\find_python.bat` 的 `\f` 变成 0x0C 换页符，`05-预生成歌词.bat` 直接跑不起来、双击必失败。
    > **做法**：反斜杠一律用 `bytes([0x5c])` 或 `chr(92)` 拼；写完必须扫控制字符（0x00-0x1F 排除 0x09/0x0A/0x0D）确认为空。

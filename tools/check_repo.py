@@ -207,7 +207,7 @@ def read_first_version(path):
 
 
 def check_version():
-    # v1.6.0 起根目录只剩 1 个入口 bat（网易云电台.bat），版本号六处：
+    # v2.0 起根目录只剩 1 个入口 bat（网易云电台.bat），版本号六处：
     # install_mod.py（真源）/ make_release.py / 入口 bat / panel.py / README_必读.txt / AI安装指令.md
     sources = {
         "tools/install_mod.py": None,

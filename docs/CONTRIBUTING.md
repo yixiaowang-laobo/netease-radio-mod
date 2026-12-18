@@ -75,7 +75,7 @@ git status -sb
 
 1. `tools/install_mod.py` 的 `VERSION`
 2. `tools/make_release.py` 的 `VERSION`
-3. `网易云电台.bat` 的标题行（v1.6.0 起备用入口 bat；主入口是 `GTA6云电台.exe`）
+3. `网易云电台.bat` 的标题行（v2.0 起备用入口 bat；主入口是 `GTA6云电台.exe`）
 4. `tools/panel.py` 的 `VERSION`
 5. `README_必读.txt` 首行
 6. `AI安装指令.md` 首行（及示例目录名 `网易云电台Mod_vX.Y[.Z]/`）
