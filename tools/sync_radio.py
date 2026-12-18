@@ -1058,8 +1058,8 @@ def main():
     want = (pool_target - (len(tracks) - dry_retired)) if args.count is None else max(0, args.count)
     if want <= 0:
         log.info("歌曲已满 %d 首。想换一批歌就双击 07-更新歌单.bat；"
-                 "想扩容就把 tools\\config.json 的 game_radio.pool_tracks 改大"
-                 "（或命令行 --pool 新数量）后再双击 02-同步歌单.bat", pool_target)
+                 "想扩容就双击 10-扩充歌单.bat（或把 tools\\config.json 的 game_radio.pool_tracks 改大，"
+                 "等价命令行 --pool 新数量）", pool_target)
         save_state(state)
         _run_lyrics_pregen(dirs, log)
         return 0

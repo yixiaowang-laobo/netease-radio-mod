@@ -1,4 +1,4 @@
-# 网易云电台 Mod v1.5.2 —— 交给 AI 的部署指令
+# 网易云电台 Mod v1.5.3 —— 交给 AI 的部署指令
 
 > **给朋友的用法**：把整个压缩包解压，把 **本文件** 连同压缩包一起发给你的 AI（WorkBuddy），
 > 然后说一句「按这个文件帮我把网易云电台装好」。AI 会自行完成安装、路径探测、账号衔接、同步歌曲和验证。
@@ -69,7 +69,7 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 
 `vise-menu-settings.json`、`vise-mnk.ini` 这类本包没有的文件不会被覆盖；玩家自己的其他 mod（`plugins\*.asi`、`scripts\*.luau`）也不受影响。
 
-### 十个 bat 的分工
+### 十一个 bat 的分工
 
 | 文件 | 作用 | 一键安装会跑吗 |
 |---|---|---|
@@ -80,9 +80,10 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 | `04-安装Python依赖.bat` | 装 4 个 Python 库 | ✅ 第 1 步 |
 | `05-预生成歌词.bat` | 重抓歌词：先补登记你自己拖进 `music` 的歌，再抓歌词（`--lyrics-only`） | ⚠️ 由 02 内部调用 |
 | `06-重抓指定歌词.bat` | 修单曲歌词（需交互输入） | ❌ 按需使用 |
-| `07-更新歌单.bat` | 换一批新歌（旧歌移到 `removed-music`） | ❌ 按需使用 |
+| `07-更新歌单.bat` | 换一批新歌（旧歌移到 `removed-music`）——**换血**，总数不变 | ❌ 按需使用 |
 | `08-找回换掉的歌.bat` | 把 07 移走的歌搬回来 | ❌ 按需使用 |
 | `09-更新PC音量条配置.bat` | 把 `radio.ini` 的真实音量/键位生成给 `radio_pc.luau`（PC 音量条） | ✅ 第 4 步（失败可单独重跑） |
+| `10-扩充歌单.bat` | **扩容**：保留现有歌、把池子加到目标总数（例如 30 → 100；调 `--pool N`） | ❌ 按需使用 |
 
 ---
 
@@ -145,10 +146,10 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 ## 3. 包里有什么
 
 ```
-网易云电台Mod_v1.5.2/
+网易云电台Mod_v1.5.3/
 ├─ AI安装指令.md          ← 本文件，先读它
 ├─ README_必读.txt         ← 人类速览版
-├─ 一键安装.bat            ← 新手只要这一个（10 个 bat 都在根目录）
+├─ 一键安装.bat            ← 新手只要这一个（11 个 bat 都在根目录）
 ├─ 01-安装Mod.bat          ← 以下为手动兜底
 ├─ 02-同步歌单.bat
 ├─ 03-启动游戏+同步.bat
@@ -158,6 +159,7 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 ├─ 07-更新歌单.bat
 ├─ 08-找回换掉的歌.bat
 ├─ 09-更新PC音量条配置.bat
+├─ 10-扩充歌单.bat
 ├─ mod/                    ← VISE + Custom Radio 的完整干净文件（music\ 为空）
 ├─ tools/
 │   ├─ install_mod.py      ← 安装器（自动探测路径，你直接运行它）
@@ -285,6 +287,14 @@ python tools\sync_radio.py --rotate --yes                     # 换掉全部，�
 
 `--rotate` 不带数字 = 用当前 `pool_tracks` 的数量。它会先把最旧的 N 首移到 `removed-music`，再从来源歌单里挑**和现有池子不重复**的 N 首补进来；新歌不够时按实际数量换（不会出现退了旧歌补不回来、池子净缩水的情况）。
 
+**扩到更多首（30 → 100）**：双击 `10-扩充歌单.bat`，输入目标总数（或 `a` 直接 100；回车 = 取消）。
+它会**保留现有全部歌曲**、只把差的数量补进来，并把目标数写回 `config.json` 的 `pool_tracks`。
+注意别拿 `07-更新歌单.bat` 当扩容用 —— 07 是换血（退 N 补 N，总数不变）。命令行等价写法：
+
+```
+python tools\sync_radio.py --pool 100          # 目标总数 100（写回 pool_tracks，之后 02 也按 100 同步）
+```
+
 **找回换掉的歌**：
 
 ```
@@ -304,7 +314,7 @@ python tools\sync_radio.py --restore           # 全部找回（池子会变大�
 > **歌单太小填不满池子**：脚本会打印三档补救办法（扩大来源 / 加收藏歌单 ID / 把 `pool_tracks` 改小）。
 > 默认已经带 `daily` 兜底，新账号「我喜欢的音乐」是空的时候也能凑出歌。
 
-- 加歌 / 扩容：把 `tools\config.json` 的 `game_radio.pool_tracks` 改大（或跑 `python tools\sync_radio.py --pool 新数量`，会写回配置），再双击 `02-同步歌单.bat` 同步；同步完会自动预生成歌词。池子满时直接双击 02 不会加歌（只提示已满）。
+- 加歌 / 扩容：双击 `10-扩充歌单.bat`（最省事），或把 `tools\config.json` 的 `game_radio.pool_tracks` 改大（等价 `python tools\sync_radio.py --pool 新数量`，会写回配置），再双击 `02-同步歌单.bat` 同步；同步完会自动预生成歌词。池子满时直接双击 02 不会加歌（只提示已满）。
 - 改歌单来源：编辑 `tools\config.json` 的 `game_radio.playlists`（`fav` / `daily` / `all_mine` / 歌单数字 id）。
 - 改数量/音质：`game_radio.pool_tracks`、`game_radio.quality`。
 - 一键启动：`03-启动游戏+同步.bat`（后台同步歌单 + 自动预生成歌词 + 自动找启动器；找不到时可用 `tools\launcher_path.txt` 指定）。

@@ -103,8 +103,8 @@ git status -sb
 ├─ AGENTS.md              ← 精简入口（10 行壳）：3 条最要命的规则 + 指向 docs/AGENTS.md
 ├─ README_必读.txt         ← 给玩家的最短说明
 ├─ AI安装指令.md           ← 给 AI 执行的完整部署步骤（压缩包版也用它）
-├─ 一键安装.bat            ← 10 个 bat 必须留在根目录（靠 %~dp0 定位 tools\）
-├─ 01~09-*.bat
+├─ 一键安装.bat            ← 11 个 bat 必须留在根目录（靠 %~dp0 定位 tools\）
+├─ 01~10-*.bat
 ├─ SHA256SUMS.txt         ← 所有入库文件的校验和（make_sums.py 生成）
 ├─ .github/               ← CI、PR 模板、issue 表单、dependabot
 ├─ mod/                   ← 源：VISE 插件 + Luau 脚本 + 汉化产物
