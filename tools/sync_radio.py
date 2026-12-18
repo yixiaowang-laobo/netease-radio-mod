@@ -35,13 +35,38 @@ if HERE not in sys.path:
 from nr import config as C  # noqa: E402
 from nr.api import ApiError, NetEase, RateLimitError  # noqa: E402
 
-STATE_PATH = os.path.join(C.APP_DIR, "sync_state.json")
+STATE_NAME = ".radio_state.json"
+
+# 每次退池时，被退歌曲的完整记录（sid -> {file,title,artists,ts,...}）写进 tray 目录的
+# 这个文件里。--restore 靠它把状态**原样**还原，而不是让 adopt_existing_files
+# 把找回来的歌当「玩家新加的」重新登记（那会打上永不退池的 adopted 标记、ts 也变成现在）。
+RETIRED_MANIFEST = "_retired.json"
+
+# 状态文件的位置策略（踩过的坑，见 docs/工作流.md「歌曲池状态」一节）：
+#   老做法把 sync_state.json 写在 tools\ 里（跟着**包**走）。
+#   但发布包是按 git 打包的，而 .gitignore 明确排除了 sync_state.json，
+#   于是玩家每装一个新版本（解压到新目录）状态就凭空消失 ——
+#   adopt_existing_files() 把 music 里已有的歌全当「新发现的、玩家自己加的」
+#   补登记成 adopted=True，而 adopted 被 retire_tracks 硬保护、永不退池。
+#   结果：换血永久失效（提示「没有可退的网易云歌曲」）、pool_tracks 上限形同虚设。
+#   实测 100 首全部中招，且 --unadopt 因判据缺陷判 0 首，玩家自己也没法救。
+#
+#   现在跟 upgrade.py 的 .mod_install.json 学：**状态写在 runner 目录**，
+#   跟着游戏走、不跟着包走 —— 换包、删包、重装都不影响。
+#   tools\sync_state.json 保留为「老版本遗留位置」，只用于一次性迁移读取。
+LEGACY_STATE_PATH = os.path.join(C.APP_DIR, "sync_state.json")
+STATE_PATH = LEGACY_STATE_PATH          # 运行期由 set_state_dir() 改写
+
 AUDIO_EXTS = (".mp3", ".flac", ".m4a", ".ogg", ".wav", ".mp4", ".aac", ".wma")
 _BAD = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 
 # --no-lyrics 的全局开关。_run_lyrics_pregen 里统一判断（它有 6 个调用点，
 # 在调用点各写 if 一定漏）。main() 解析参数后置位。
 NO_LYRICS = False
+
+# 只读模式（--summary / --dry-run）：save_state() 直接跳过，保证「只看不动」。
+# 由 main() 解析参数后置位。
+READ_ONLY = False
 
 
 # ---------------------------------------------------------------------- 日志
@@ -193,6 +218,89 @@ def try_client_login(cfg, api, log):
 
 
 # ---------------------------------------------------------------------- 状态
+def _restore_from_manifest(tray_dir, st, log=None):
+    """按 tray 目录里的退池清单，把状态**原样**还原回去。
+
+    为什么需要：retire_tracks 退一首歌就把 tracks 里的记录 pop 掉了。--restore
+    只把文件搬回来、不管 state，于是这些歌在状态里查不到 → 走 adopt_existing_files
+    补登记成 adopted=True（永不退池 + ts 变成「现在」+ title/artists 重算）。
+    表现就是「找回来的歌再也换不掉，而且排序全乱」。
+
+    现在退池时把记录写成 tray\\_retired.json；恢复时照着它还原 sid、ts、title、
+    artists 等全部字段，文件和状态都回到退池前的那一刻。
+
+    没有清单（老版本退的批次）时静默跳过 —— 那种情况仍走补登记兜底，
+    至少不会重复下载。返回还原条数。
+    """
+    p = os.path.join(tray_dir, RETIRED_MANIFEST)
+    if not os.path.isfile(p):
+        return 0
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            recs = json.load(f)
+    except Exception:
+        return 0
+    if not isinstance(recs, dict):
+        return 0
+
+    tracks = st.setdefault("tracks", {})
+    n = 0
+    for sid, it in recs.items():
+        if not isinstance(it, dict):
+            continue
+        fn = it.get("file", "")
+        if not fn:
+            continue
+        old = tracks.get(sid)
+        # 已在状态里、且不是补登记来的 -> 以现有为准（这份清单可能是老的，
+        # 别拿过期记录盖掉玩家后来重新下载的同一首）
+        if isinstance(old, dict) and not old.get("adopted"):
+            continue
+        # ⚠ 关键：如果这条是被 adopt_existing_files **抢先**补登记成 adopted=True 的，
+        #   必须用清单记录覆盖它 —— 清单才是退池前的真实记录（原 ts、原歌名、
+        #   没有 adopted 标记）。
+        #   踩过的坑：adopt_existing_files 在 --restore 分支之前就跑了（见 main 里
+        #   那段注释），把刚搬回来的文件当「无主文件」补登记；而这里原来写的是
+        #   `if sid in tracks: continue`，于是清单永远盖不过那份假记录，
+        #   玩家看到「还原了 70 首」但实际 tracks 里躺着 70 条 adopted=True。
+        tracks[sid] = it
+        n += 1
+    if n and log:
+        log.info("[还原] 按退池清单恢复了 %d 首歌的状态记录（ts/歌名原样，不标 adopted）", n)
+    return n
+
+
+def set_state_dir(music_dir):
+    """按 music 目录反推 runner，把状态文件定位到 runner 下。
+
+    状态文件必须跟 runner 走（见 STATE_NAME 处的长注释）。music_dir 形如
+    ``<runner>\\plugins\\gta6-custom-radio\\music``，用 _runner_from_music_dir
+    反推（它还会校验路径形状，不像就返回 None）。
+    推断失败（玩家自定义了 music_dir / 目录结构不对）时退回 tools\\ 老位置 ——
+    宁可继续用旧位置，也不能因为路径猜错就丢掉玩家的状态。
+
+    顺带做一次性迁移：runner 下没有状态、但 tools\\ 里有老的 sync_state.json
+    时，把老的复制过去（**用 copy 不用 move**，老文件留作回滚）。
+    """
+    global STATE_PATH
+    runner = _runner_from_music_dir(music_dir) if music_dir else None
+    if not runner or not os.path.isdir(runner):
+        STATE_PATH = LEGACY_STATE_PATH
+        return STATE_PATH
+
+    target = os.path.join(runner, STATE_NAME)
+    if (not os.path.exists(target)) and os.path.isfile(LEGACY_STATE_PATH):
+        try:
+            shutil.copy2(LEGACY_STATE_PATH, target)
+            logging.getLogger("sync").info(
+                "[迁移] 歌曲池状态搬到 runner：%s（老文件留在 tools\\ 可回滚）", target)
+        except Exception:
+            STATE_PATH = LEGACY_STATE_PATH
+            return STATE_PATH
+    STATE_PATH = target
+    return STATE_PATH
+
+
 def load_state():
     if os.path.exists(STATE_PATH):
         try:
@@ -264,6 +372,15 @@ def adopt_existing_files(st, music_dir, log=None):
 
 
 def save_state(st):
+    """把状态写盘。
+
+    READ_ONLY 置位时**直接返回、一个字节都不写**。为什么不靠各调用点自己判断：
+    save_state 有 10 个调用点，逐个加 `if not read_only` 一定漏（这轮就漏了
+    --summary 头部那个，导致「只看概况」也把 100 首歌标成 adopted 写进磁盘）。
+    收口到唯一写盘口，比在每个分支上撒判断可靠。
+    """
+    if READ_ONLY:
+        return
     tmp = STATE_PATH + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(st, f, ensure_ascii=False, indent=1)
@@ -485,6 +602,7 @@ def retire_tracks(state, tracks, dirs, n_remove, log, dry_run=False):
     tray = os.path.join(os.path.dirname(dirs[0]), "removed-music",
                         "tray-" + time.strftime("%Y%m%d-%H%M%S"))
     removed = 0
+    retired_records = {}
     for sid, it in items[:n_remove]:
         if not dry_run:
             fn = it.get("file", "")
@@ -503,8 +621,22 @@ def retire_tracks(state, tracks, dirs, n_remove, log, dry_run=False):
                         os.remove(src)
                     except Exception:
                         pass
+            # ⚠ 退池前把整条记录存进 tray 里的清单，别让它跟着 tracks.pop 一起消失。
+            #   原实现是直接 pop，于是 --restore 找回文件后 state 里查不到任何信息，
+            #   只能走 adopt_existing_files 补登记成 adopted=True —— 找回来的歌立刻被
+            #   打上「玩家自己加的、永不退池」的标记，换血候选凭空少一批，而且
+            #   原来的 ts / title / artists 全丢了（ts 变成「现在」，排序也乱了）。
+            retired_records[sid] = it
             tracks.pop(sid, None)
         removed += 1
+    # 清单落在 tray 目录里：跟被退的歌放一起，--restore 时对着它还原
+    if retired_records and not dry_run:
+        try:
+            os.makedirs(tray, exist_ok=True)
+            with open(os.path.join(tray, RETIRED_MANIFEST), "w", encoding="utf-8") as f:
+                json.dump(retired_records, f, ensure_ascii=False, indent=1)
+        except Exception:
+            pass
     if removed and not dry_run:
         log.info("已把最旧的 %d 首移到 removed-music（可用 --restore 找回）", removed)
     return removed
@@ -543,8 +675,9 @@ def main():
     log = setup_log(args.quiet)
 
     # 置位 --no-lyrics（_run_lyrics_pregen 里统一拦截，见那里的注释）
-    global NO_LYRICS
+    global NO_LYRICS, READ_ONLY
     NO_LYRICS = bool(args.no_lyrics)
+    READ_ONLY = bool(args.summary or args.dry_run)
 
     cfg = C.load_config()
     gr = cfg.get("game_radio") or {}
@@ -555,6 +688,8 @@ def main():
         log.info("请确认 VISE + GTA6 Custom Radio 已安装，或检查 config.json 的 game_radio.music_dir")
         return 1
     primary, extra_dirs = dirs[0], dirs[1:]
+    # 状态文件跟着 runner 走（必须在 load_state() 之前定位，否则读的还是老位置）
+    set_state_dir(primary)
     state = load_state()
     tracks = state["tracks"]
 
@@ -580,8 +715,16 @@ def main():
     # 判据（两条同时满足才清）：
     #   1. 文件名严格等于 `歌名 - 歌手` 或 `歌名`（track_filename 的产出格式）。
     #      玩家拖进来的文件很少正好长这样 —— 常见的是「01. 歌名」「歌名(1)」「歌名_歌手」。
-    #   2. ts 与池子里其他 adopted 的 ts 间隔 <= 30 秒（脚本连续下载的节奏）。
+    #   2. ts 落在一次「批量写入」里：要么与其他记录 ts 完全相同，要么间隔 <= 30 秒。
     #      玩家手动拖歌不会有这种密集节奏。
+    #
+    # ⚠ 踩过的坑：早期判据写的是 `if t2 != ts and 0 < abs(t2 - ts) <= 30`，
+    #   用 `t2 != ts` 把「时间戳完全相同」给排除掉了 —— 恰恰排除了最典型的批量特征。
+    #   adopt_existing_files() 里 `now = time.time()` 只算**一次**，一趟扫描补登记
+    #   多少首，这些歌的 ts 就**完全一样**。于是 100 首补登记的歌被判成
+    #   「时间上孤立、可能确实是玩家单独放的」，--unadopt 输出「0 首」，
+    #   换血从此永远没有可退候选（retire_tracks 把 adopted 全部硬保护）。
+    #   现在改成：同 ts 出现 >= 2 次即为批量；否则再看 30 秒邻域。
     # 建议先加 --dry-run 看一眼会清哪些。
     if args.unadopt:
         mine = [(k, it) for k, it in tracks.items() if it.get("adopted")]
@@ -589,11 +732,19 @@ def main():
             log.info("没有 adopted 标记的歌，不需要处理")
             return 0
         times = sorted(it.get("ts", 0) for _, it in mine)
+        # round 到毫秒：JSON 往返会带来浮点尾数差异，不同批次写同一时刻也可能差 1e-7
+        time_counts = {}
+        for t in times:
+            k2 = round(t, 3)
+            time_counts[k2] = time_counts.get(k2, 0) + 1
 
         def _in_burst(ts):
-            # 和相邻 adopted 的时间差在 30s 内 -> 视为脚本批量写入
+            # 同一时刻写入的多条 —— 一次扫描批量补登记的指纹
+            if time_counts.get(round(ts, 3), 0) >= 2:
+                return True
+            # 间隔 30 秒内的连续写入 —— 批量下载的指纹
             for t2 in times:
-                if t2 != ts and 0 < abs(t2 - ts) <= 30:
+                if 0 < abs(t2 - ts) <= 30:
                     return True
             return False
 
@@ -625,7 +776,16 @@ def main():
 
     # 把「磁盘上有、state 没登记」的歌补进 tracks（--restore 恢复过的、state 被删过的都属这类），
     # 否则 want 会按 0 基数算，把已经存在的歌再下一遍。
-    if dirs:
+    #
+    # ⚠ 注意这段会对 --summary / --dry-run 也生效（补登记到内存，summary 才能算对数量），
+    #   但落盘由 save_state() 里的 READ_ONLY 开关统一拦住 —— 只读模式一个字节都不写。
+    #   踩过的坑见 save_state() 与 READ_ONLY 的注释。
+    #
+    # ⚠ --restore 时**跳过**补登记，交给 restore 分支自己处理（按 tray 里的退池清单还原）。
+    #   为什么：补登记会抢先把刚搬回来/还没搬的文件标成 adopted=True，而 adopted 是
+    #   「玩家自己加的、永不退池」的硬保护标记 —— 找回来的歌立刻变成退不掉的，
+    #   换血候选凭空少一批。清单还原能拿到原 ts / 原歌名，语义正确得多。
+    if dirs and not (args.restore is not None or args.restore_latest):
         if adopt_existing_files(state, dirs[0], log):
             save_state(state)
 
@@ -714,10 +874,19 @@ def main():
                             log.info("恢复: %s", fn)
                         except Exception as e:
                             log.info("  恢复失败 %s: %r", fn, e)
+                # 文件搬完之后再还原状态：清单里的记录只对「文件确实回到 music」的歌生效，
+                # 顺序反过来会写出「状态有、文件没有」的鬼记录（下次又被清掉）。
+                _restore_from_manifest(root, state, log)
         log.info("恢复了 %d 个文件到 music", total)
-        # 恢复完把磁盘上多出来的文件补登记进 state，避免下次又当「无主文件」重复下载
-        if adopt_existing_files(state, primary, log):
-            save_state(state)
+        # 恢复完把磁盘上多出来的文件补登记进 state，避免下次又当「无主文件」重复下载。
+        # ⚠ 这里必须无条件 save_state()：清单还原出来的记录（_restore_from_manifest）
+        #   不走 adopt_existing_files（那些文件已经登记在案），adopt 返回 0 时若
+        #   只在 `if adopted:` 里保存，刚还原的 70 条记录就丢了 —— 实测踩到过：
+        #   清单提示「还原了 70 首」，tracks 却仍是 30。
+        adopted_now = adopt_existing_files(state, primary, log)
+        save_state(state)
+        if adopted_now:
+            log.info("（其中 %d 首是清单里没有的新文件，已补登记）", adopted_now)
         if total and len(tracks) > pool_cap:
             log.info("[注意] 现在池子里有 %d 首，超过配置的 %d 首。"
                      "下次双击 02-同步歌单.bat 会自动把最旧的 %d 首再移回 removed-music。",

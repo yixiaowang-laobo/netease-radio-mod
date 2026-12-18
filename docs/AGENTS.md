@@ -56,7 +56,7 @@
 |---|---|
 | `docs/踩坑记录.md` | **按日期倒序的真实问题 / 事故**（现象 → 根因 → 解决 → 教训）—— 新电脑 clone / pull 后**先通读一遍**；解决新问题后在顶部追加一条 |
 | `tools/nr/api.py` | 元数据必须走批量 `POST /api/v3/song/detail`（60 首/批），逐首 GET 会被风控 405 |
-| `tools/sync_radio.py` | 只有「不存在/下架/无版权/不可播放/VIP/试听」才拉黑；CDN 403 是可重试的 |
+| `tools/sync_radio.py` | 只有「不存在/下架/无版权/不可播放/VIP/试听」才拉黑；CDN 403 是可重试的；**歌曲池状态写 runner 下 `.radio_state.json`**（不写 `tools\`，否则换版本必丢、换血永久失效）；`--summary`/`--dry-run` 靠 `READ_ONLY` 收口到 `save_state()` 拦截，别在分支里各写判断 |
 | `tools/nr/client_cookie.py` | 读 `%LOCALAPPDATA%\Netease\CloudMusic\webapp91x64\Cookies` |
 | `tools/nr/discover.py` | runner 判定只认目录里有 `vodka.exe` |
 | `tools/nr/upgrade.py` | 版本记录写在 **runner** 目录（`.mod_install.json`），不写包目录；`profiles/` 绝不能当残留删（VISE 运行时必需）；新增迁移只往 `MIGRATIONS` 追加，不动老逻辑 |
