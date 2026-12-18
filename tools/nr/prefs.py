@@ -14,13 +14,13 @@
   {
     "schema": "nr.radio_prefs.v1",
     "updated": "2026-12-18 15:00:00",
-    "provider": "netease",           // 可选；netease / qq / kugou（v1.6.0 起，有则覆盖 config.json）
+    "provider": "netease",           // 可选；netease / qq / kugou（v2.0 起，有则覆盖 config.json）
     "pool_tracks": 100,
     "playlists": ["fav", "daily"],   // 可选；有则覆盖 config.json
     "quality": "exhigh"              // 可选；有则覆盖 config.json
   }
 
-provider 为什么也放 runner 侧（v1.6.0）：它跟 pool_tracks 一样是「玩家的选择」——
+provider 为什么也放 runner 侧（v2.0）：它跟 pool_tracks 一样是「玩家的选择」——
 玩家在网页面板里切到 QQ 音乐后，换新版本/换目录不该被打回网易云。
 config.json 里的 provider 只是新装默认值；install_mod 回填时会用 prefs 的值覆盖。
 """

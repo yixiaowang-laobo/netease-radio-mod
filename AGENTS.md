@@ -26,7 +26,7 @@
 `tools/config.json`（含本机网易云 cookie）、`tools/sync_state.json`、`tools/runner_paths.json`、
 `tools/*.log`、`__pycache__/`、`music/` 歌池、`*.part`；以及 runner 侧的 `.radio_state.json` / `.radio_prefs.json`（不进仓库）。
 
-**另外：根目录入口 `GTA6云电台.exe` 和备用 `网易云电台.bat` 不要移动。** bat 用 `%~dp0`（自身所在目录）拼 `tools\` 路径、exe 按自身所在目录找 `tools\panel.py`，移进子目录都会失效。（v1.6.0 起原来的 01~10 + 一键安装 共 11 个 bat 已收进 `tools/panel.py` 本地面板，根目录只留 exe + 备用 bat；exe 源码 `tools/launcher.py`，用 `python tools/build_exe.py` 重打，产物入库。）
+**另外：根目录入口 `GTA6云电台.exe` 和备用 `网易云电台.bat` 不要移动。** bat 用 `%~dp0`（自身所在目录）拼 `tools\` 路径、exe 按自身所在目录找 `tools\panel.py`，移进子目录都会失效。（v2.0 起原来的 01~10 + 一键安装 共 11 个 bat 已收进 `tools/panel.py` 本地面板，根目录只留 exe + 备用 bat；exe 源码 `tools/launcher.py`，用 `python tools/build_exe.py` 重打，产物入库。）
 
 **两种发布包，别混**（详见 `docs/工作流.md` §7）：
 - **外发给玩家的「纯净版」= `python tools\make_clean_pkg.py`**（只留玩家双击就能用的最小集：根入口 `GTA6云电台.exe` + 备用 `网易云电台.bat` + `README_必读.txt` + `AI安装指令.md` + `更新说明.txt` + `mod\` 运行文件 + `tools\` 运行脚本（含 `panel.py`）+ `docs\` 两张图 + 包内 `SHA256SUMS.txt`；排掉开发文档、开发脚本、`mod/sdk`、`mod/tools`、`mod/scripts/examples`、`mod/docs`、`mod/mods`、`.github`、`release-notes`、`.gitattributes/.gitignore`）。**排除规则以 `tools/nr/layout.py` 为唯一真源**（部署 `install_mod.py` 与打包共用同一份 `MOD_DEV_DIRS` / `REPO_DEV_PREFIXES` / `KEEP_FILES`），自检有正向断言：`mod/profiles/`、歌词库占位、`tools/panel.py`、根 exe 恰 1 个（`GTA6云电台.exe`）、根 bat 恰 1 个（`网易云电台.bat`）。

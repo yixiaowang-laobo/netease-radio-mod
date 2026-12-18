@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""把账号歌单里的随机歌曲同步进游戏内「网易云电台」（v1.6.0 起支持三家音源）。
+"""把账号歌单里的随机歌曲同步进游戏内「网易云电台」（v2.0 起支持三家音源）。
 
 音源（全局单选一个，存在 runner 下 .radio_prefs.json 的 provider；默认 netease）：
   · netease 网易云音乐（沿用既有 nr/api.py；可扫码登录，也可复用本机 PC 客户端登录态）
@@ -725,7 +725,7 @@ def _warn_if_pool_short(now_count, pool_target, source_total, log):
 
 
 def collect_candidates(src, uid, tokens, log):
-    """按 tokens 收集候选歌曲 id（三家统一语义，v1.6.0）。
+    """按 tokens 收集候选歌曲 id（三家统一语义，v2.0）。
 
     tokens 里的每个词：
       · fav        我喜欢的音乐（三家都需要登录）
@@ -793,7 +793,7 @@ def resolve_pool(args_pool, prefs, gr, default=30):
     """算出本次沿用的歌曲池上限（--pool 的优先级最高）。
 
     ⚠ 这里必须用 `is not None` 判断，不能写 `args.pool or prefs.get(...)` ——
-      那样 `--pool 0` 会被 falsy 吞掉，退回 prefs 里的旧值（v1.5.4 遗留 bug，v1.6.0 修）。
+      那样 `--pool 0` 会被 falsy 吞掉，退回 prefs 里的旧值（v1.5.4 遗留 bug，v2.0 修）。
       0 / 负数按 POOL_MIN 处理（池子至少 1 首）；超过 POOL_MAX 截到 5000。
     """
     val = None
@@ -1041,7 +1041,7 @@ def main():
     prefs = P.load_prefs(runner) if runner else {}
 
     def _eff_pool():
-        # 必须走 resolve_pool：--pool 0 不能被 `or` 吞掉（v1.6.0 修）
+        # 必须走 resolve_pool：--pool 0 不能被 `or` 吞掉（v2.0 修）
         return resolve_pool(args.pool, prefs, gr, 30)
 
     # ---- 音源：--provider > runner 设置 > config.json > netease
