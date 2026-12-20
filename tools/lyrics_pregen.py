@@ -9,7 +9,7 @@
        <runner>\\scripts\\lyrics\\<id>_<内容指纹>_p<N>.png
      文件名带内容指纹：歌词没变就直接复用已有图片，不重画
   4. 把全部歌曲的「歌词行时间轴 + 每行宽度 + 分页 + 歌名索引」写成一个 Luau 模块：
-       <runner>\\scripts\\lib\\netease_lyrics_library.luau
+       <runner>\\scripts\\lib\\netease_lyrics_index.luau + netease_lyrics_sNN.luau（分片，每片 120 首）
      游戏脚本 scripts\\netease_lyrics.luau 直接 require 这个模块：用 native 读当前歌曲名查表、
      自己按帧计时画卡拉OK进度。不依赖任何后台进程。
   5. 清掉 lyrics 目录里不再被引用的旧 PNG。
@@ -48,6 +48,72 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 CACHE_PATH = os.path.join(HERE, "lyrics_cache.json")
 AUDIO_EXTS = (".mp3", ".flac", ".m4a", ".ogg", ".wav", ".wma", ".aac", ".opus")
+
+# ---------------------------------------------------------------------------
+# 并发安全（2026-12-20）：
+#   之前两个歌词预生成同时跑（自动同步起的 + 面板手动点的）会抢同一个 `*.png.tmp`，
+#   报 PermissionError [WinError 32] 然后整个进程崩掉，歌词库停在旧的 46 首。
+#   修法：① 进程锁：同一时刻只允许一个 lyrics_pregen 干活，后来的直接退出（前一个会写完库）；
+#         ② 所有临时文件带 PID（`.tmp.<pid>`），绝不共用；
+#         ③ 落盘 os.replace 遇到文件被占用（杀软/游戏刚在读）重试十几秒。
+# ---------------------------------------------------------------------------
+_LOCK_FILE = None
+
+
+def _acquire_lock():
+    global _LOCK_FILE
+    import tempfile
+    path = os.path.join(tempfile.gettempdir(), "netease_radio_lyrics_pregen.lock")
+    try:
+        f = open(path, "a+")
+        try:
+            import msvcrt
+            f.seek(0)
+            f.write(" ")
+            f.flush()
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        except ImportError:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            f.seek(0)
+            f.truncate()
+            f.write(str(os.getpid()))
+            f.flush()
+        except Exception:
+            pass
+        _LOCK_FILE = f
+        return True
+    except Exception:
+        try:
+            f.close()
+        except Exception:
+            pass
+        return False
+
+
+def _tmp_for(path):
+    return "%s.%d.tmp" % (path, os.getpid())
+
+
+def _replace_retry(src, dst, attempts=60, delay=0.2):
+    last = None
+    for i in range(attempts):
+        try:
+            os.replace(src, dst)
+            return True
+        except PermissionError as e:
+            last = e
+            if i + 1 < attempts:
+                time.sleep(delay)
+        except OSError as e:
+            last = e
+            if getattr(e, "winerror", None) in (5, 32, 33) and i + 1 < attempts:
+                time.sleep(delay)
+                continue
+            raise
+    raise last
 DEFAULT_SONG_MAX_CHARS = 24   # 和 mod/plugins/gta6-custom-radio/radio.ini 的 song_max_chars 一致
 
 # ---- 歌词长条 PNG 的版式（改这里要同步改 scripts/netease_lyrics.luau 的显示比例）----
@@ -257,12 +323,16 @@ class LyricsCache:
 
     def save(self):
         try:
-            tmp = self.path + ".tmp"
+            tmp = _tmp_for(self.path)
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(self.data, f, ensure_ascii=False)
-            os.replace(tmp, self.path)
+            _replace_retry(tmp, self.path, attempts=10, delay=0.1)
         except Exception:
-            pass
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
 
 
 def cache_key(artist, title):
@@ -602,9 +672,9 @@ def build_strip(script_dir, artist, title, rows, stats=None):
         if not reuse:
             fp = os.path.join(script_dir, pages[p].replace("/", os.sep))
             if img is not None:
-                tmp = fp + ".tmp"
+                tmp = _tmp_for(fp)
                 img.save(tmp, "PNG", compress_level=6)
-                os.replace(tmp, fp)
+                _replace_retry(tmp, fp)
             else:
                 open(fp, "wb").close()
             if stats is not None:
@@ -629,41 +699,101 @@ def build_strip(script_dir, artist, title, rows, stats=None):
 
 
 # ---------------------------------------------------------------------- 库模块（全歌打包）
-def write_library(path, entries, index, meta=None):
-    """写 <runner>\\scripts\\lib\\netease_lyrics_library.luau（全部歌曲打成一个模块）。"""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+LIB_SHARD_SIZE = 120          # 每片多少首（约 100KB；分片按需 require，单模块不超 VISE 上限、也不占太多 VM 内存）
+LIB_SHARD_PREFIX = "netease_lyrics_s"
+
+
+def _lines_pack(lines):
+    """把一首歌的 lines 压成一个字符串（"t,row,w;t,row,w;..."）—— 不再生成几万个小表。"""
+    return ";".join("%.2f,%d,%.1f" % (ln["t"], ln["r"], ln["w"]) for ln in lines)
+
+
+def write_library(lib_dir, entries, index, meta=None):
+    """写歌词库（分片 + 索引）到 <runner>\\scripts\\lib：
+         netease_lyrics_index.luau   索引 + 元数据（小）
+         netease_lyrics_sNN.luau     每片 LIB_SHARD_SIZE 首，lines 是一个字符串
+       之前是单个 2.3MB 的 netease_lyrics_library.luau —— VISE require 加载失败（library missing）。
+       分片后每片 ~100KB，脚本按需 require 当前歌所在那片。返回 (总字节, 单片最大字节)。
+    """
+    os.makedirs(lib_dir, exist_ok=True)
     meta = meta or {}
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    total = 0
+    max_part = 0
+    shard_files = []
+    n_shards = (len(entries) + LIB_SHARD_SIZE - 1) // LIB_SHARD_SIZE
+    for sh in range(n_shards):
+        chunk = entries[sh * LIB_SHARD_SIZE:(sh + 1) * LIB_SHARD_SIZE]
+        buf = [
+            "-- generated by tools/lyrics_pregen.py (shard %d); do not edit by hand" % sh,
+            "-- 预生成: %s | 歌曲 %d 首（有歌词 %d 首）" % (stamp, meta.get("songs", 0), meta.get("with_lyrics", 0)),
+            "return {",
+        ]
+        for ent in chunk:
+            dur = float(ent.get("dur") or 0.0)
+            dur_txt = (" dur = %.2f," % dur) if dur > 0 else ""
+            buf.append("  { nol = %s,%s pages = { %s }, lines = %s }," % (
+                "true" if ent["nol"] else "false",
+                dur_txt,
+                ", ".join(_lua_str(p) for p in ent["pages"]),
+                _lua_str(_lines_pack(ent["lines"]))))
+        buf.append("}")
+        text = "\n".join(buf) + "\n"
+        fp = os.path.join(lib_dir, "%s%02d.luau" % (LIB_SHARD_PREFIX, sh))
+        tmp = _tmp_for(fp)
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        _replace_retry(tmp, fp)
+        n = len(text.encode("utf-8"))
+        total += n
+        max_part = max(max_part, n)
+        shard_files.append(os.path.basename(fp))
+    # 清掉多余的旧分片（歌变少时）
+    try:
+        shard_re = re.compile(r"^netease_lyrics_s\d+\.luau$")
+        for fn in os.listdir(lib_dir):
+            # 只认 netease_lyrics_sNN.luau；不能用 startswith("netease_lyrics_s")——
+            # 那会把 netease_lyrics_settings.luau 也当成旧分片删掉！
+            if shard_re.match(fn) and fn not in shard_files:
+                try:
+                    os.remove(os.path.join(lib_dir, fn))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    # 索引 + 元数据
     buf = [
         "-- generated by tools/lyrics_pregen.py; do not edit by hand",
         "-- 预生成: %s | 歌曲 %d 首（有歌词 %d 首）| 重新生成: 面板 → 歌词 → 按现有歌曲预生成" % (
-            time.strftime("%Y-%m-%d %H:%M:%S"), meta.get("songs", 0), meta.get("with_lyrics", 0)),
+            stamp, meta.get("songs", 0), meta.get("with_lyrics", 0)),
         "return {",
         "  strip_w = %d, strip_h = %d, line_h = %d, rows_per_page = %d, text_right = %d," % (
             STRIP_W, ROWS_PER_PAGE * LINE_H, LINE_H, ROWS_PER_PAGE, TEXT_RIGHT),
-        "  entries = {",
+        "  shard_size = %d, shards = %d, count = %d," % (LIB_SHARD_SIZE, n_shards, len(entries)),
+        "  index = {",
     ]
-    for ent in entries:
-        dur = float(ent.get("dur") or 0.0)
-        dur_txt = (" dur = %.2f," % dur) if dur > 0 else ""
-        buf.append("    { nol = %s,%s pages = { %s }, lines = {" % (
-            "true" if ent["nol"] else "false",
-            dur_txt,
-            ", ".join(_lua_str(p) for p in ent["pages"])))
-        for ln in ent["lines"]:
-            buf.append("      { %.2f, %d, %.1f }," % (ln["t"], ln["r"], ln["w"]))
-        buf.append("    } },")
-    buf.append("  },")
-    buf.append("  index = {")
     for k in sorted(index.keys()):
-        buf.append("    [%s] = %d," % (_lua_str(k), index[k]))
-    buf.append("  },")
-    buf.append("}")
-    text = "\n".join(buf) + "\n"
-    tmp = path + ".tmp"
+        i0 = index[k] - 1          # 0-based
+        code = (i0 // LIB_SHARD_SIZE) * 1000 + (i0 % LIB_SHARD_SIZE)
+        buf.append("    [%s] = %d," % (_lua_str(k), code))
+    buf += ["  },", "}", ""]
+    text = "\n".join(buf)
+    fp = os.path.join(lib_dir, "netease_lyrics_index.luau")
+    tmp = _tmp_for(fp)
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
-    os.replace(tmp, path)
-    return len(text.encode("utf-8"))
+    _replace_retry(tmp, fp)
+    n = len(text.encode("utf-8"))
+    total += n
+    max_part = max(max_part, n)
+    # 旧的单文件库（2.3MB）已经没用了，删掉省空间
+    old = os.path.join(lib_dir, "netease_lyrics_library.luau")
+    try:
+        if os.path.isfile(old):
+            os.remove(old)
+    except OSError:
+        pass
+    return total, max_part
 
 
 # ---------------------------------------------------------------------- 主流程
@@ -709,7 +839,9 @@ def scan_pool(root, quiet=False):
         key = (title, artist)
         if key not in songs:
             songs[key] = {"title": title, "artist": artist, "tt": tt, "ta": ta, "ft": ft, "fa": fa,
-                          "dur": read_song_duration(path)}
+                          "dur": read_song_duration(path), "files": [fn]}
+        elif fn not in songs[key]["files"]:
+            songs[key]["files"].append(fn)
     return [songs[k] for k in sorted(songs.keys())]
 
 
@@ -779,8 +911,84 @@ def _clear_cache_entries(cache, keywords, quiet=False):
     return dropped
 
 
+NEXT_H = 64          # 「下一首：…」提示条 PNG 的高度（像素）
+
+
+HINT_MAX_TEXT_W = 680    # 提示条文字最大像素宽（超出截断加 …；曾出现 5495px 的超宽 PNG →
+                         # 贴图加载失败 + 黑底条拉满屏幕）
+
+
+def _render_hint_png(script_dir, s, prefix, kind):
+    """画一张「<prefix><歌名> - <歌手>」小长条 PNG（下一首提示 / 正在播放条用）。
+    返回 (相对路径, 宽)；画不出来返回 (None, 0)。文件名按 歌手|歌名 的 hash 复用。
+    文字超过 HINT_MAX_TEXT_W 会截断加「…」（PNG 宽 ≤ 700px），不同分辨率都不会撑满屏幕。"""
+    title = str(s.get("title") or "").strip()
+    artist = str(s.get("artist") or "").strip()
+    if not title and not artist:
+        return None, 0
+    text = prefix + (title if not artist else (title + " - " + artist if title else artist))
+    sid = strip_id(artist, title)
+    rel = "lyrics/%s_%s.png" % (kind, sid)
+    fp = os.path.join(script_dir, rel.replace("/", os.sep))
+    font = _pil_font()
+    measure = ImageDraw.Draw(Image.new("RGBA", (8, 8), (0, 0, 0, 0))) if Image is not None else None
+
+    def text_w(t):
+        if measure is None or font is None:
+            return 0.0
+        try:
+            return measure.textlength(t, font=font)
+        except Exception:
+            return 0.0
+
+    w = text_w(text)
+    if w > HINT_MAX_TEXT_W:
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if text_w(text[:mid].rstrip() + "…") <= HINT_MAX_TEXT_W:
+                lo = mid
+            else:
+                hi = mid - 1
+        text = text[:lo].rstrip() + "…"
+        w = text_w(text)
+    width = int(w + 0.999) + 20 if w > 0 else 220
+    need_write = not os.path.exists(fp)
+    if not need_write and Image is not None:
+        try:
+            with Image.open(fp) as old_im:
+                # 旧缓存（截断规则改之前生成的超宽 PNG）尺寸对不上就重画
+                need_write = (old_im.size[0] != width) or (old_im.size[1] != NEXT_H)
+        except Exception:
+            need_write = True
+    if need_write:
+        if Image is None or font is None:
+            return None, 0
+        try:
+            img = Image.new("RGBA", (width, NEXT_H), (0, 0, 0, 0))
+            dr = ImageDraw.Draw(img)
+            dr.text((10, NEXT_H // 2), text, font=font, anchor="lm", fill=(255, 255, 255, 255),
+                    stroke_width=3, stroke_fill=(0, 0, 0, 205))
+            tmp = _tmp_for(fp)
+            img.save(tmp, "PNG", compress_level=6)
+            _replace_retry(tmp, fp)
+        except Exception:
+            return None, 0
+    return rel, width
+
+
+def render_next_png(script_dir, s):
+    """「下一首：<歌名> - <歌手>」提示条（换歌后显示在播放中卡片/块下方）。"""
+    return _render_hint_png(script_dir, s, "下一首：", "next")
+
+
+def render_now_png(script_dir, s):
+    """「正在播放：<歌名> - <歌手>」条（和下一首提示叠成一组的上面一条）。"""
+    return _render_hint_png(script_dir, s, "正在播放：", "now")
+
+
 def pregen(runner_roots, quiet=False, refetch=None):
-    """对每个 runner 生成 lyrics PNG + netease_lyrics_library.luau。返回汇总 dict。
+    """对每个 runner 生成 lyrics PNG + 歌词库索引/分片（netease_lyrics_index.luau + netease_lyrics_sNN.luau）。返回汇总 dict。
     refetch: 关键词列表，命中这些关键词的歌会先清缓存再重新抓歌词；传 ["*"] 清全部。"""
     runner_roots = [os.path.abspath(r) for r in runner_roots]
     session = make_session()
@@ -824,10 +1032,22 @@ def pregen(runner_roots, quiet=False, refetch=None):
         index = {}
         ambiguous = set()
         used_png = set()
+        next_map = {}
+        now_map = {}
         song_n = 0
         song_lyric = 0
         for s in pool:
             title, artist = s["title"], s["artist"]
+            nrel, nw = render_next_png(script_dir, s)
+            if nrel:
+                used_png.add(os.path.basename(nrel))
+                for fn in s.get("files", []):
+                    next_map[fn] = (nrel, nw)
+            orel, ow = render_now_png(script_dir, s)
+            if orel:
+                used_png.add(os.path.basename(orel))
+                for fn in s.get("files", []):
+                    now_map[fn] = (orel, ow)
             rows, known = lyrics.get((title, artist), ([], False))
             if not rows and not known:
                 continue  # 歌词获取失败（网络等）：这次先不放，下次预生成再试
@@ -853,9 +1073,31 @@ def pregen(runner_roots, quiet=False, refetch=None):
             song_n += 1
             if rows:
                 song_lyric += 1
-        lib_path = os.path.join(script_dir, "lib", "netease_lyrics_library.luau")
-        size = write_library(lib_path, entries, index,
-                             {"songs": song_n, "with_lyrics": song_lyric})
+        lib_dir = os.path.join(script_dir, "lib")
+        size, max_part = write_library(lib_dir, entries, index,
+                                       {"songs": song_n, "with_lyrics": song_lyric})
+        # 下一首提示：文件名 -> { PNG 相对路径, 宽 }（netease_lyrics.luau 的 overlay 提示用）
+        npl = ["-- generated by tools/lyrics_pregen.py; do not edit by hand", "return {"]
+        for fn in sorted(next_map.keys()):
+            rel, w = next_map[fn]
+            npl.append("  [%s] = { %s, %d }," % (_lua_str(fn), _lua_str(rel), w))
+        npl.append("}")
+        npath = os.path.join(lib_dir, "netease_next_png.luau")
+        ntmp = _tmp_for(npath)
+        with open(ntmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(npl) + "\n")
+        _replace_retry(ntmp, npath)
+        # 正在播放条：文件名 -> { PNG 相对路径, 宽 }（netease_lyrics.luau 的 overlay 用）
+        opl = ["-- generated by tools/lyrics_pregen.py; do not edit by hand", "return {"]
+        for fn in sorted(now_map.keys()):
+            rel, w = now_map[fn]
+            opl.append("  [%s] = { %s, %d }," % (_lua_str(fn), _lua_str(rel), w))
+        opl.append("}")
+        opath = os.path.join(lib_dir, "netease_now_png.luau")
+        otmp = _tmp_for(opath)
+        with open(otmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(opl) + "\n")
+        _replace_retry(otmp, opath)
         # 清掉不再被引用的旧 PNG
         lyr_dir = os.path.join(script_dir, "lyrics")
         pruned = 0
@@ -879,9 +1121,9 @@ def pregen(runner_roots, quiet=False, refetch=None):
             print("  -> %s : %d 首 (%d 首有歌词)，图片 %d 张，library %.0f KB，清掉旧图 %d 张" % (
                 root, song_n, song_lyric, len(used_png), size / 1024.0, pruned))
             lim = max_source_bytes(root)
-            if size > lim:
-                print("  [警告] library %.0f KB 超过 VISE 单模块上限 %d KB（vise.ini [luau] max_source_bytes），"
-                      "游戏里可能加载失败" % (size / 1024.0, lim // 1024))
+            if max_part > lim:
+                print("  [警告] 歌词库单片 %.0f KB 超过 VISE 单模块上限 %d KB（vise.ini [luau] max_source_bytes），"
+                      "游戏里可能加载失败" % (max_part / 1024.0, lim // 1024))
     return {
         "songs": total_songs,
         "with_lyrics": with_lyrics,
@@ -907,6 +1149,9 @@ def main():
         return 1
     if Image is None:
         print("[警告] 没装 Pillow：歌词 PNG 无法渲染（pip install pillow）")
+    if not _acquire_lock():
+        print("已有另一个歌词预生成在运行，本次跳过（等它写完歌词库即可）")
+        return 0
     t0 = time.time()
     res = pregen(roots, quiet=args.quiet, refetch=args.refetch)
     tail = "预生成完成：%d 首歌（%d 首有歌词）；新渲染图片 %d 张，复用 %d 张；用时 %.1f 秒" % (

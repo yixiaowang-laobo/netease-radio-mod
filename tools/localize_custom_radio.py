@@ -19,7 +19,7 @@ r"""GTA6 Custom Radio 插件补丁工具：菜单汉化 + 稳定性补丁（原�
   3. 轮盘输入门限 120ms -> 400ms（两处 cave；修 X/B 按键不灵。勿改回 NOP jae）
   4. 稳定期 fresh 门限 80ms -> 400ms（cave；修偶现吞键）
   5. pause_row::install 入口 ret（撤暂停菜单「网络电台设置」入口，修设置串页）
-  6. shuffle 键响应禁用（je→jmp）：控制面板「显示歌词 Y」行借用 shuffle 绑定（radio.ini pad_shuffle=Y）
+  6. shuffle 键响应禁用（je→jmp）：控制面板「打开歌单 START」行借用 shuffle 绑定（radio.ini pad_shuffle=START）
   7. 电台时钟续播禁用（jbe→jmp）：离开期间的电台时钟不再补进度（切回时的行为由补丁 11/13 接管：换新歌从头播）
   8. 快进快退禁用（seek_by 入口 ret）：LT/RT 与键盘 O/U 不再快进快退（LT/RT 改归歌词速度微调）
   9. （已撤销）控制面板隐藏「快进 / 快退」两行 —— 现在复用成「加快歌词 RT / 减慢歌词 LT」两行
@@ -28,6 +28,9 @@ r"""GTA6 Custom Radio 插件补丁工具：菜单汉化 + 稳定性补丁（原�
  12. （已撤销）取消恢复块「离开 >= 3 秒」门槛 —— 会导致换歌分支每轮循环重复进入、歌曲不停切换
  13. 切到网易云电台时换一首新歌从头播：永远走「换下一首」分支（jb → NOP）+ 溢出量清零（shuffle=1 → 随机新歌）
  14. 自行车/头盔电台兼容：5 处读取 g_custom_live 改为 g_custom_here（轮盘控制面板 / 标题 / B·X 切歌 / 轮盘音量 / 歌名进度条）
+ 15. 游戏内歌单点歌：worker 主循环钩子读 scripts\.data\netease_playlist.json 的 play_request，
+     在 files_/order 里定位目标文件并设 order_pos + station_gen_++ → 播指定曲目（cave 复用 pause_row 函数体）
+ 16. toggle 键响应禁用（je→jmp）：控制面板「长按调整歌词 View」行借用 toggle 绑定（radio.ini pad_toggle=BACK）
 """
 import argparse
 import hashlib
@@ -100,11 +103,15 @@ MAPPING = {
     "Every song": "每首歌",
     "Any taste": "不限",
     "Volume step (%)": "音量步进(%)",
-    # 控制面板「显示歌词」行：借用默认空着的 shuffle 绑定行（"Toggle shuffle" → 「显示歌词」，
-    # radio.ini 里 pad_shuffle=Y 让它显示成「显示歌词  Y」），同时禁用插件的 shuffle 键响应，
-    # 把 Y 留给 VISE 歌词脚本（见 apply_all 的 SHUF_OFF 补丁）。
-    "Toggle shuffle": "显示歌词",
-    "Toggle Custom Radio": "开关网易云电台",
+    # 控制面板「打开歌单」行：借用 shuffle 绑定行（"Toggle shuffle" → 「打开歌单」，
+    # radio.ini 里 pad_shuffle=START 让它显示成「打开歌单  Menu」），插件的 shuffle 键响应已禁用
+    # （见 apply_all 的 SHUF_OFF 补丁），START 交给 VISE 歌单脚本（仅电台在播时打开歌单）。
+    "Toggle shuffle": "打开歌单",
+    # 控制面板「长按调整歌词」行：借用 toggle 绑定行（"Toggle Custom Radio" → 「长按调整歌词」，
+    # radio.ini 里 pad_toggle=BACK 让它显示成「长按调整歌词  View」）；插件 toggle 键响应已禁用
+    # （补丁 16），BACK 长按交给 VISE 歌词脚本（0.8s 进出歌词调整模式）。
+    "Toggle Custom Radio": "长按调整歌词",
+    "Toggle Custom Radio": "长按调整歌词",
     "Music boost": "音乐增益",
     "Loudness mode": "响度模式",
     "Target loudness": "目标响度",
@@ -166,7 +173,7 @@ MAPPING = {
     "Even out song volume": "均衡歌曲音量",
     "Pause when unfocused": "失焦时暂停",
     "Radio Clock": "电台时钟",
-    "Toggle Custom Radio": "开关网易云电台",
+    "Toggle Custom Radio": "长按调整歌词",
     # ---- 键位标签 ----
     "Keyboard: toggle": "键盘: 开关",
     "Keyboard: pause": "键盘: 暂停",
@@ -462,7 +469,7 @@ MAPPING = {
 MAPPING.update({
     "NOW PLAYING": "播放中  ",  # HUD 按原字节长度(11)读，补 2 空格占满，避免尾部 NUL 显示成方块
     "Now Playing": "播放中  ",  # 同 11 字节槽位，补空格防止定长读时尾部 NUL 变方块
-    "Toggle Custom Radio": "开关网易电台",
+    "Toggle Custom Radio": "长按调整歌词",
     "Mute game radio": "静音原电台",
     "Car muffle": "闷音",
     "New: ": "新值",
@@ -755,18 +762,127 @@ def apply_all(data):
         want = HERE_VA - end_va
         new[doff:doff + 4] = int(want).to_bytes(4, "little", signed=True)
         bike_fixed += 1
+    # 补丁 15：游戏内歌单点歌（选歌播放）—— worker 里的「点播钩子」（双钩子 A/B）。
+    #   需求：游戏内歌单页（netease_playlist.luau）选中某首 → 让 Custom Radio 播那首（插件没有选曲接口）。
+    #   数据通道：luau 写 VISE storage 的 play_request = 文件名（<runner>\scripts\.data\netease_playlist.json）。
+    #   钩子 A（VA 0x18008d8f4，worker 主循环 count()==0 检查前，每轮必过，限频 400ms）：
+    #     GetModuleFileNameW(0x180000000) 取 asi 路径 → 截到 runner 根 → 拼 \scripts\.data\netease_playlist.json
+    #     → CreateFileW/ReadFile 读 JSON → 找 "play_request":"<文件名>"（UTF-8）→ MultiByteToWideChar 转宽字符
+    #     → 与 .data 的 LAST（wchar[128]）比较：相同/空 → 结束；不同 → 存 LAST + PENDING，FLAG=1，
+    #       lock inc station_gen_（this+0x310）→ 下一轮 gen != src_gen 走换歌块。
+    #   钩子 B（VA 0x18008fb34，local music 选歌循环头 `cmp [rsp+0x70],0; jne 0x8ffb0`，12 字节改 E9+7 NOP）：
+    #     FLAG=1 → 在 files_（this+0x140，vector<wstring>）里找「路径以 \<PENDING> 结尾」的索引 i →
+    #     在 order（[rbp-0x40]..[rbp-0x38]）里找 order[k]==i → order_pos（[rbp-0x50]）= k → FLAG=0；
+    #     重做原两条指令（cmp/jne）后 jmp 0x8fb40（顺序取 order_pos 处的文件 → 播目标）。
+    #   cave：A 复用已 ret 的 fm::pause_row::install 函数体（VA 0x18007aad8 起 682B 含后缀宽串）；
+    #         B 复用已 ret 的 fm::hud::triggers 实例化 1 的函数体（VA 0x18009fe98 起 763B；
+    #         2026-12-20 加 next_request：正常切下一首时读 storage 的 next_request 优先播；
+    #         2026-12-20 15:55 加早退：src([rsp0+0x70]) != 0 时直接跳过——循环体 open_file 成功后
+    #         会跳回 0x8fb34 再进钩子，原来会把 body 刚设的 order_pos(=cur_pos+1) 又改回 next_request
+    #         位置 → 下一次切歌错位/重播）。
+    #   ⚠ 出口恢复 ecx（= st，0x8d916 的 test ecx,ecx 要用）必须用入口存下的 [rbp-0x74]：
+    #     原版 `movsxd rcx,[rdx]` 的 rdx 在 shellcode 里已被改掉 → ecx 变垃圾、is_spotify(st) 错。
+    #   ⚠ 入口必须重做被覆盖的 4 条原指令（2026-12-20 修）：mov eax,[rcx]→[rbp-0x44](gen) /
+    #     movsxd rcx,[rdx]→[rbp-0x74](st)；15:10 版 genA.py 漏了它们 → gen/st 局部变量从未写入，
+    #     worker 的 gen != src_gen 判定与 track_cmd 处理全乱 → 切不了歌、点歌也不生效。
+    #   ⚠ 栈布局（2026-12-20 修）：rsp+0x00..0x3f = shadow/第5-7参数区；路径缓冲必须在 rsp+0x40
+    #     （之前放 rsp 起始，100 字节的路径被 [rsp+0x20]=CreateFileW 第5参 覆盖 → CreateFileW 一直失败）。
+    #     0x40 路径(520B) / 0x260 文件内容(1023B) / 0x660 宽串(256B) / 0x760 读取字节数 / 0x768 句柄。
+    #   可写数据放 .data 尾部空白（段 0x1cd000..0x1f1c54）：PENDING @ 0x1801f1a00（wchar[128]）、
+    #     LAST @ 0x1801f1b00（wchar[128]）、TICK @ 0x1801f1c00（qword）、FLAG @ 0x1801f1c08（qword）。
+    #   ⚠ 钩子 A 用到的 IAT：GetTickCount64 0x180166998 / GetModuleFileNameW 0x180166618 /
+    #     CreateFileW 0x1801664f0 / ReadFile 0x180166468 / CloseHandle 0x180166ae8 / MultiByteToWideChar 0x180166888。
+    #   ⚠ 只在 local music 分支生效（order/order_pos 是 local 分支的播放顺序）；别的 source 播放时
+    #     station_gen_++ 会让该 source 重选，可接受。
+    #   ⚠ 钩子 B 的 [rbp-0x40]/[rbp-0x50] 在 0x8fb34 处语义确定（紧接着的 0x8fb40-0x8fb50 就用它们当 order/order_pos）；
+    #     不能改在 0x8d8f4 处设 order_pos——那两个栈槽在 worker 别处被编译器复用（25/35 处引用）。
+    HOOK_A_OFF = 0x8d90b - 0xC00      # VA 0x18008d90b（主循环里读 station_gen_/track_cmd_ 基线处，11 字节）
+    HOOK_B_OFF = 0x8fb34 - 0xC00      # VA 0x18008fb34
+    CAVE_A_OFF = 0x7aad8 - 0xC00      # VA 0x18007aad8（pause_row::install 函数体，已 ret）
+    CAVE_B_OFF = 0x9fe98 - 0xC00      # VA 0x18009fe98（fm::hud::triggers 实例化 1 函数体，已 ret）
+    CODE_A = bytes.fromhex(
+        "fc8b018945bc48630a894d8c5051524150415141524153565741544155415649"
+        "89e44883e4f04881ec000800004c8d2d000000004981ed0cab070041ff959869"
+        "16004989c3498d95001c1f004c2b1a4981fb900100000f82ed0100004889024c"
+        "89e9488d54244041b80401000041ff951866160085c00f84cd01000089c1ba02"
+        "00000085c90f84be010000ffc966837c4c405c75eeffca75ea66c7444c400000"
+        "498db53fad0700488d7c4c40b925000000f366a548c74424200300000048c744"
+        "24288000000048c744243000000000488d4c2440ba0000008041b80300000045"
+        "31c941ff95f06416004883f8ff0f845601000048898424680700004889c1488d"
+        "94246002000041b8ff0300004c8d8c246007000048c74424200000000041ff95"
+        "68641600488b8c246807000041ff95e86a16008b8c246007000083f9120f8206"
+        "010000488dbc246002000083e90f48b822706c61795f7265483907751048b871"
+        "75657374223a2248394708740c48ffc7ffc975dae9d0000000488d771031c90f"
+        "b6040e84c0740b3c227407ffc183f97872ed498d95001b1f0085c9750a66c702"
+        "0000e9a20000004189c94989f031d2b9e9fd0000488d84246006000048894424"
+        "2048c74424288000000041ff958868160085c0747466c7844460060000000048"
+        "8dbc2460060000498db5001b1f00668b07663b06750f6685c0744e4883c70248"
+        "83c602ebe9488db42460060000498dbd001b1f00b980000000f366a5488db424"
+        "60060000498dbd001a1f00b980000000f366a5498d85081c1f0048c700010000"
+        "00f041ff87100300004c89e4415e415d415c5f5e415b415a415941585a59588b"
+        "4d8ce9d72b01005c0073006300720069007000740073005c002e006400610074"
+        "0061005c006e006500740065006100730065005f0070006c00610079006c0069"
+        "00730074002e006a0073006f006e000000"
+    )
+    CODE_B = bytes.fromhex(
+        "505152565741504151415241534154415541564989e44883e4f04881ec000800"
+        "004c8d2d000000004981edc0fe0900498b8424d00000004885c00f854e020000"
+        "498d85081c1f0048833800741348c70000000000498dbd001a1f00e990010000"
+        "488b452048ffc0483945b00f851d0200004c89e9488d54244041b80401000041"
+        "ff951866160085c00f840002000089c1ba0200000085c90f84f1010000ffc966"
+        "837c4c405c75eeffca75ea66c7444c400000498db54d010a00488d7c4c40b923"
+        "000000f366a548c74424200300000048c74424288000000048c7442430000000"
+        "00488d4c2440ba0000008041b8030000004531c941ff95f06416004883f8ff0f"
+        "848901000048898424680700004889c1488d94246002000041b8ff0300004c8d"
+        "8c246007000048c74424200000000041ff9568641600488b8c246807000041ff"
+        "95e86a16008b8c246007000083f9120f8239010000488dbc246002000083e90f"
+        "48b8226e6578745f7265483907751048b87175657374223a2248394708740c48"
+        "ffc7ffc975dae903010000488d771031c90fb6040e84c0740b3c227407ffc183"
+        "f97872ed85c90f84e20000004189c94989f031d2b9e9fd0000488d8424100600"
+        "00488944242048c74424288000000041ff958868160085c00f84b000000066c7"
+        "8444100600000000488dbc2410060000498bb740010000498b97480100004829"
+        "f248c1ea050f848300000031c966833c4f007404ffc1ebf54531c04c89c048c1"
+        "e0054c8d0c06498b41104839c8722d4d89ca498379180f76034d8b114829c84d"
+        "8d14424531db4939cb741b66438b045a66423b045f750549ffc3ebea49ffc049"
+        "39d072b7eb28488b75c0488b55c84829f248c1ea0374174531c94e3904ce740a"
+        "49ffc14939d172f2eb044c894db04c89e4415e415d415c415b415a415941585f"
+        "5e5a595848837c2470000f8568fefeffe9f3f9feff5c00730063007200690070"
+        "00740073005c002e0064006100740061005c006e006500740065006100730065"
+        "005f006c00790072006900630073002e006a0073006f006e000000"
+    )
+    pick_patched = False
+    if (bytes(new[HOOK_A_OFF:HOOK_A_OFF + 11]) == b"\x8b\x01\x89\x45\xbc\x48\x63\x0a\x89\x4d\x8c"
+            and bytes(new[HOOK_B_OFF:HOOK_B_OFF + 12]) == b"\x48\x83\x7c\x24\x70\x00\x0f\x85\x70\x04\x00\x00"):
+        relA = 0x7aad8 - (0x8d90b + 5)
+        new[HOOK_A_OFF:HOOK_A_OFF + 11] = b"\xe9" + relA.to_bytes(4, "little", signed=True) + b"\x90" * 6
+        new[CAVE_A_OFF:CAVE_A_OFF + len(CODE_A)] = CODE_A
+        relB = 0x9fe98 - (0x8fb34 + 5)
+        new[HOOK_B_OFF:HOOK_B_OFF + 12] = b"\xe9" + relB.to_bytes(4, "little", signed=True) + b"\x90" * 7
+        new[CAVE_B_OFF:CAVE_B_OFF + len(CODE_B)] = CODE_B
+        pick_patched = True
+    # 补丁 16：禁用插件 toggle 键响应（radio.ini pad_toggle=BACK 借给控制面板「长按调整歌词」行显示）。
+    #   源码 line 1859: `if (k_toggle && !g_cfg.radio_off_mode) { g_custom_on = !g_custom_on; ... }`
+    #   编译为 VA 0x63d2c `cmp byte [rbp-0x7f],0` + 0x63d30 `je 0x63d79`（74 47）；
+    #   把 je 改成 jmp（EB 47）整块跳过：按 BACK 不再切 Custom ON/OFF（BACK 长按归歌词脚本）。
+    TOGGLE_OFF = 0x63d30 - 0xC00      # VA 0x180063d30；.text VA 0x1000 / raw 0x400
+    toggle_disabled = False
+    if bytes(new[TOGGLE_OFF:TOGGLE_OFF + 2]) == b"\x74\x47":
+        new[TOGGLE_OFF] = 0xEB
+        toggle_disabled = True
     new = bytes(new)
     print("  HUD 超时补丁: %s" % ("120ms -> 400ms" if timeout_fixed else "未应用（字节不匹配/插件版本可能已变）"))
     print("  轮盘输入门限补丁: %d/2 处 (120ms -> 400ms, cave)" % input_fixed)
     print("  稳定期 fresh 门限补丁: %s" % ("80ms -> 400ms（偶现吞键修复）" if fresh_fixed else "未应用（字节不匹配）"))
     print("  暂停菜单入口补丁: %s" % ("已禁用 pause_row::install（设置串页修复）" if pause_disabled else "未应用（字节不匹配/插件版本可能已变）"))
-    print("  shuffle 键禁用补丁: %s" % ("已禁用（控制面板「显示歌词 Y」行借用 shuffle 绑定）" if shuffle_disabled else "未应用（字节不匹配/插件版本可能已变）"))
+    print("  shuffle 键禁用补丁: %s" % ("已禁用（控制面板「打开歌单」行借用 shuffle 绑定）" if shuffle_disabled else "未应用（字节不匹配/插件版本可能已变）"))
+    print("  toggle 键禁用补丁: %s" % ("已禁用（控制面板「长按调整歌词」行借用 toggle 绑定）" if toggle_disabled else "未应用（字节不匹配/插件版本可能已变）"))
     print("  电台时钟续播禁用补丁: %s" % ("已禁用（切回改由补丁 11/13 接管：换新歌从头播）" if clock_disabled else "未应用（字节不匹配/插件版本可能已变）"))
     print("  快进快退禁用补丁: %s" % ("已禁用 seek_by（LT/RT 与键盘 O/U 不再快进快退；LT/RT 改归歌词速度微调）" if seek_disabled else "未应用（字节不匹配/插件版本可能已变）"))
     print("  进度条 LT/RT 提示隐藏: %d/2 处" % trig_disabled)
     print("  切到网易云电台从头播补丁: %s" % ("已应用（恢复块 target 归零；需 radio_clock=1）" if resume_restart else "未应用（字节不匹配/插件版本可能已变）"))
     print("  切到网易云换新歌从头播补丁: %s" % ("已应用（永远走换下一首分支 + 溢出量清零；shuffle=1 → 随机新歌）" if next_on_resume else "未应用（字节不匹配/插件版本可能已变）"))
     print("  自行车/头盔电台兼容补丁: %d/5 处（轮盘面板/B·X 切歌/轮盘音量/进度条 改用 g_custom_here）" % bike_fixed)
+    print("  选歌钩子补丁: %s" % ("已应用（钩子A 读 play_request → 钩子B 设 order_pos 播指定曲目；cave=pause_row/triggers 函数体）" if pick_patched else "未应用（字节不匹配/插件版本可能已变）"))
     if fails:
         print("  [空间不足，未替换] %d 条:" % len(fails))
         for old, newtxt, lo, ln, av in fails:

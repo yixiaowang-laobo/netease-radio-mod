@@ -191,7 +191,7 @@ QUALITIES = [("standard", "标准 128k"), ("higher", "较高 192k"), ("exhigh", 
              ("lossless", "无损 FLAC")]
 
 # pip 依赖：4 个必需的 + qrcode（二维码图片，可选）
-PIP_PKGS = ["requests", "mutagen", "cryptography", "pillow", "qrcode", "pywebview", "pystray"]
+PIP_PKGS = ["requests", "mutagen", "cryptography", "pillow", "qrcode", "pywebview", "pystray", "pypinyin"]
 PIP_MIRRORS = ["https://mirrors.cloud.tencent.com/pypi/simple/",
                "https://pypi.tuna.tsinghua.edu.cn/simple/"]
 
@@ -247,7 +247,13 @@ def _pool_info(cfg, gr, dirs, primary, runner, prefs):
             pass
     disk = len(disk_files)
     items = sorted(tracks.items(), key=lambda kv: kv[1].get("ts", 0))
+    src_counts = {"netease": 0, "qq": 0, "kugou": 0, "local": 0}
+    for sid in tracks:
+        sc = _song_source(sid)
+        if sc in src_counts:
+            src_counts[sc] += 1
     return {
+        "sources": src_counts,
         "count": len(tracks),
         "disk": disk,
         "cap": cap,
@@ -271,13 +277,26 @@ def _lyrics_info():
     libs = []
     pool = with_lyrics = 0
     for rd in _runners():
-        lib = os.path.join(rd, "scripts", "lib", "netease_lyrics_library.luau")
+        lib_dir = os.path.join(rd, "scripts", "lib")
+        idx_lib = os.path.join(lib_dir, "netease_lyrics_index.luau")
+        old_lib = os.path.join(lib_dir, "netease_lyrics_library.luau")
+        lib = idx_lib if os.path.isfile(idx_lib) else old_lib
         lyr = os.path.join(rd, "scripts", "lyrics")
-        size = os.path.getsize(lib) if os.path.isfile(lib) else 0
+        size = 0
+        if os.path.isfile(idx_lib):
+            size = os.path.getsize(idx_lib)
+            try:
+                for fn in os.listdir(lib_dir):
+                    if fn.startswith("netease_lyrics_s") and fn.endswith(".luau"):
+                        size += os.path.getsize(os.path.join(lib_dir, fn))
+            except Exception:
+                pass
+        elif os.path.isfile(old_lib):
+            size = os.path.getsize(old_lib)
         png = 0
         if os.path.isdir(lyr):
             try:
-                png = sum(1 for f in os.listdir(lyr) if f.lower().endswith(".png"))
+                png = sum(1 for f in os.listdir(lyr) if f.lower().endswith(".png") and not f.startswith("next_"))
             except Exception:
                 png = 0
         # 当前歌曲池的真实口径：歌词库头部写着「歌曲 N 首（有歌词 M 首）」；
@@ -292,13 +311,15 @@ def _lyrics_info():
                     n_pool, n_lyr = int(m.group(1)), int(m.group(2))
             except Exception:
                 pass
-        if not n_pool:
-            try:
-                music_dir = os.path.join(rd, "plugins", "gta6-custom-radio", "music")
-                n_pool = sum(1 for f in os.listdir(music_dir) if f.lower().endswith(S.AUDIO_EXTS))
-            except Exception:
-                n_pool = 0
-        pool = max(pool, n_pool)
+        # 当前歌曲池 = music 目录里的真实音频数（库头部的「歌曲 N 首」只反映上次生成歌词时的池子，
+        # 歌单来源加入新歌后它不会自己变 —— 所以分母必须数磁盘，不然概览/歌词页会显示 46 / 46 假象）
+        n_disk = 0
+        try:
+            music_dir = os.path.join(rd, "plugins", "gta6-custom-radio", "music")
+            n_disk = sum(1 for f in os.listdir(music_dir) if f.lower().endswith(S.AUDIO_EXTS))
+        except Exception:
+            n_disk = 0
+        pool = max(pool, n_disk or n_pool)
         with_lyrics = max(with_lyrics, n_lyr)
         libs.append({"root": rd, "lib_bytes": size, "png": png})
     return {"cache": cache_n, "pool": pool, "with_lyrics": with_lyrics, "libs": libs}
@@ -349,6 +370,17 @@ def api_state():
         "deps_ok": _has_imports(),
         "pool": _pool_info(cfg, gr, dirs, primary, runner, prefs),
         "ui": load_ui(),
+        "job": _job_brief(),
+    }
+
+
+def api_overview():
+    """概览/歌词页实时刷新用的轻量接口：只回计数（歌曲池、歌词库、来源分布、当前任务），
+    不返回歌曲列表（1436 首的完整列表太重，不能每 1~2 秒拉一次）。"""
+    cfg, gr, dirs, primary, runner, prefs, provider = _ctx()
+    return {
+        "pool": _pool_info(cfg, gr, dirs, primary, runner, prefs),
+        "lyrics": _lyrics_info(),
         "job": _job_brief(),
     }
 
@@ -794,10 +826,12 @@ def api_pool_songs():
         st = S.load_state()
     except Exception:
         st = {"tracks": {}, "seen": []}
-    # 同 _pool_info：只在内存里对账（清幽灵记录、补登记磁盘文件），不写盘
+    # 对账（清幽灵记录、补登记磁盘文件）；有变化才写盘（save_state 会顺带重写游戏内歌单库）
     try:
-        S.prune_missing_tracks(st, primary)
-        S.adopt_existing_files(st, primary)
+        changed = S.prune_missing_tracks(st, primary) > 0
+        changed = (S.adopt_existing_files(st, primary) > 0) or changed
+        if changed:
+            S.save_state(st)
     except Exception:
         pass
     tracks = st.get("tracks") or {}
@@ -993,6 +1027,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/state":
                 self._json(api_state())
+                return
+            if path == "/api/overview":
+                self._json(api_overview())
                 return
             if path == "/api/login/state":
                 self._json(login_state())
@@ -2360,7 +2397,7 @@ let ST = null, TAB = "overview", SUB = "accounts", PL = null, LOGIN = null, JOB_
 let POOL_LIVE_N = 0;   // 同步中在歌曲池页每隔几次轮询刷一次列表
 let JOB_SEEN_ID = -1;
 try { JOB_SEEN_ID = Number(sessionStorage.getItem("nr.jobSeen") || -1); } catch (e) {}
-let OV_PS = null, OV_LI = null;   // 概览用的缓存：歌曲池列表 + 歌词库统计
+let OV = null, OV_PS = null, OV_LI = null;   // 概览用的缓存（OV = /api/overview 轻量统计；OV_PS/OV_LI 旧缓存兜底）
 
 const SUB_META = {
   accounts: ["账号与音源", "选择音源并登录账号；三家任选其一，全局生效"],
@@ -2553,15 +2590,12 @@ function closeQr() { $("#qr-modal").classList.remove("on"); clearInterval(LOGIN_
 
 /* ---- 概览 ---- */
 async function loadOverview() {
-  try {
-    const [ps, li] = await Promise.all([api("/api/pool_songs"), api("/api/lyrics-info")]);
-    OV_PS = ps; OV_LI = li;
-  } catch (e) { /* 保留上次数据 */ }
+  try { OV = await api("/api/overview"); } catch (e) { /* 保留上次数据 */ }
   renderOverview();
 }
 function renderOverview() {
   if (!ST) return;
-  const p = ST.pool || {};
+  const p = (OV && OV.pool) || ST.pool || {};
   const el = (id) => document.getElementById(id);
   const set = (id, txt) => { const e = el(id); if (e) e.textContent = txt; };
   const installed = !!ST.installed, hasRunner = !!ST.has_runner;
@@ -2570,9 +2604,9 @@ function renderOverview() {
   const hn = el("ov-hero-num");
   if (hn) hn.innerHTML = (p.count != null ? p.count : "—") + ' <small>/ ' + (p.cap != null ? p.cap : "—") + ' 首</small>';
   set("ov-hero-sub", p.count != null ? ("磁盘 " + p.disk + " 首 · 占用 " + fmtMB(p.mb) + (p.mine ? " · 自己加的 " + p.mine + " 首" : "")) : "还没找到 music 目录");
+  const li = (OV && OV.lyrics) || OV_LI || {};
   const chips = el("ov-hero-chips");
   if (chips) {
-    const li = OV_LI || {};
     chips.innerHTML = '<span class="mini-chip">' + esc(ST.provider_name) + '</span>' +
       '<span class="mini-chip">有歌词 ' + (li.with_lyrics != null ? li.with_lyrics : "—") + '</span>' +
       '<span class="mini-chip">v' + esc(ST.version) + '</span>';
@@ -2580,23 +2614,30 @@ function renderOverview() {
   set("ov-prov", ST.provider_name || "—");
   const acc = (ST.accounts || {})[ST.provider];
   set("ov-prov-sub", acc ? ("已登录 · " + (acc.nickname || ("UID " + acc.uid)) + (acc.vip_label ? " · " + acc.vip_label : "")) : "未登录 · 去设置里扫码登录");
-  const li = OV_LI || {};
   const lpool = li.pool != null ? li.pool : (p.disk || 0);
   set("ov-lyrics", (li.with_lyrics != null ? li.with_lyrics : "—") + " / " + lpool);
-  set("ov-lyrics-sub", li.with_lyrics != null ? (li.with_lyrics >= lpool && lpool ? "首有歌词 · 全部就绪" : "首有歌词 · 可在歌词页预生成") : "正在读取歌词库…");
+  const _running = !!(((OV && OV.job) || ST.job || {}).running);
+  set("ov-lyrics-sub", li.with_lyrics != null ? (li.with_lyrics >= lpool && lpool ? "首有歌词 · 全部就绪" : (_running ? "首有歌词 · 正在处理中…" : "首有歌词 · 可在歌词页预生成")) : "正在读取歌词库…");
   set("ov-space", fmtMB(p.mb));
   set("ov-space-sub", "音频都在 music 目录里");
   const bar = el("ov-srcbar"), leg = el("ov-srclegend");
   if (bar && leg) {
-    const songs = (OV_PS && OV_PS.songs) || [];
-    const cnt = {netease: 0, qq: 0, kugou: 0, local: 0};
-    for (const s of songs) { if (cnt[s.source] != null) cnt[s.source]++; }
-    const total = songs.length || 0;
+    let cnt = null;
+    const osrc = (OV && ((OV.pool && OV.pool.sources) || OV.sources)) || null;
+    if (osrc) {
+      cnt = {netease: 0, qq: 0, kugou: 0, local: 0};
+      for (const k of Object.keys(cnt)) cnt[k] = Number(osrc[k] || 0);
+    } else {
+      const songs = (OV_PS && OV_PS.songs) || [];
+      cnt = {netease: 0, qq: 0, kugou: 0, local: 0};
+      for (const s of songs) { if (cnt[s.source] != null) cnt[s.source]++; }
+    }
+    const total = cnt.netease + cnt.qq + cnt.kugou + cnt.local;
     const meta = [["netease", "网易云", "var(--netease)"], ["qq", "QQ 音乐", "var(--qq)"], ["kugou", "酷狗", "var(--kugou)"], ["local", "自己加的", "var(--local)"]];
     bar.innerHTML = total ? meta.filter(x => cnt[x[0]]).map(x => '<i style="width:' + (cnt[x[0]] / total * 100).toFixed(2) + '%;background:' + x[2] + '"></i>').join("") : "";
     leg.innerHTML = meta.map(x => '<span><i style="background:' + x[2] + '"></i>' + x[1] + '<b>' + cnt[x[0]] + '</b></span>').join("");
   }
-  const job = ST.job || {};
+  const job = (OV && OV.job) || ST.job || {};
   const jt = el("ov-job-t"), js = el("ov-job-s");
   if (job.name) {
     if (job.running) { if (jt) jt.textContent = "正在运行：" + job.name; if (js) js.textContent = "进度可在左侧「任务输出」里看，完成后这里会更新"; }
@@ -3554,6 +3595,13 @@ applyPoolView();
 renderQuickbar();
 refresh();
 setInterval(() => { if (!JOB_POLL && document.visibilityState === "visible") refresh(); }, 6000);
+// 实时刷新：概览 / 歌词页的统计（歌曲池、有歌词、来源分布、歌词库大小）不靠整页刷新，
+// 每 1.5 秒拉一次轻量 /api/overview 或 /api/lyrics-info；同步/下载/歌词生成期间数字会跟着变。
+setInterval(() => {
+  if (document.visibilityState !== "visible") return;
+  if (TAB === "overview") loadOverview();
+  else if (TAB === "settings" && SUB === "lyrics") loadLyricsInfo();
+}, 1500);
 </script>
 </body>
 </html>
