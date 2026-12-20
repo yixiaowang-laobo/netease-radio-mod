@@ -45,4 +45,4 @@
 | 4 | [`docs/工作流.md`](docs/工作流.md) | 双机同步、asi 补丁流程、发版、排错 |
 
 收工前跑一条命令：`python tools\check_repo.py`（校验和 / 语法 / bat 编码 / 隐私文件 / 版本号一致性 / 回归测试 `tools/test_*.py`，共 6 项）。
-**版本号**：三段 `vX.Y.Z`，补丁 / 修 bug / 小更新只升第三位（v1.5 → v1.5.1），新功能才升次版本；六个位置要一致（`tools/install_mod.py`、`tools/make_release.py`、`网易云电台.bat`、`tools/panel.py`、`README_必读.txt`、`AI安装指令.md`，见 `docs/CONTRIBUTING.md` §3）。
+**版本号**：三段 `vX.Y.Z`，补丁 / 修 bug / 小更新只升第三位（v1.5 → v1.5.1），新功能才升次版本；六个位置要一致（`tools/install_mod.py`、`tools/make_release.py`、`网易云电台.bat`、`tools/panel.py`、`README_必读.txt`、`AI安装指令.md`，见 `docs/CONTRIBUTING.md` §3）。**2026-12-20 起自动升版**：别手改六处，跑 `python tools\bump_version.py --auto`（或 `--bump minor|patch` / `--to 2.2`）；`make_clean_pkg.py` 打包前也会默认自动调用。**更新说明是给玩家看的，保持简洁**（只写玩家可感知变化 + 简短安装/升级说明，别写内部实现）。
