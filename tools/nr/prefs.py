@@ -16,7 +16,10 @@
     "updated": "2026-12-18 15:00:00",
     "provider": "netease",           // 可选；netease / qq / kugou（v2.0 起，有则覆盖 config.json）
     "pool_tracks": 100,
-    "playlists": ["fav", "daily"],   // 可选；有则覆盖 config.json
+    "playlists": ["fav", "daily"],   // 可选；有则覆盖 config.json（= 当前音源那份的镜像）
+    "playlists_by_provider": {       // 可选；每个音源各自记住自己的歌单来源（面板「歌单来源」按音源分别保存）
+      "netease": ["fav", "daily"], "qq": ["fav"], "kugou": ["collection_3_..."]
+    },
     "quality": "exhigh"              // 可选；有则覆盖 config.json
   }
 
@@ -34,7 +37,7 @@ POOL_MIN = 1
 POOL_MAX = 5000
 
 # 玩家设置里允许写进 .radio_prefs.json 的字段（文档用；load_prefs 原样读，不强制过滤）
-PREF_KEYS = ("provider", "pool_tracks", "playlists", "quality")
+PREF_KEYS = ("provider", "pool_tracks", "playlists", "playlists_by_provider", "quality")
 
 
 def pref_path(runner):

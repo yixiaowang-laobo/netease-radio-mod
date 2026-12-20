@@ -177,7 +177,7 @@ def list_accounts():
 
 
 def qr_login(source, provider, on_qr=None, on_status=None, stop=None,
-             poll_interval=2.0, timeout=300):
+             poll_interval=2.0, timeout=300, mode=None):
     """通用扫码登录流程（CLI 与网页面板共用）。
 
     source      : Source 实例（netease/qq/kugou）
@@ -200,7 +200,10 @@ def qr_login(source, provider, on_qr=None, on_status=None, stop=None,
                 pass
             break
     try:
-        qr = source.login_qr()
+        if mode and p == "qq":
+            qr = source.login_qr(mode)   # QQ 音乐：mode="qq"（手机 QQ 扫码）/ "qqmusic"（QQ 音乐 App 扫码）
+        else:
+            qr = source.login_qr()
     except Exception as e:
         return {"status": "error", "message": str(e), "account": None}
     if on_qr:

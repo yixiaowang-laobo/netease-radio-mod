@@ -9,6 +9,21 @@
 
 ---
 
+## v2.1.5 · 2026-12-21
+
+### 新增
+
+- **「歌单来源」可直接切换音源 + 每个音源各自记住歌单来源**（2026-12-21 00:20）：`歌曲池 → 歌单来源` 弹窗与 `设置 → 歌单来源` 页顶部新增音源切换条（网易云 / QQ 音乐 / 酷狗音乐，带「当前」「未登录」标记）；点一下即预览该音源歌单（`GET /api/playlists?provider=`、`GET /api/playlist_songs?pid=&provider=` 只读预览，不切当前音源）；「保存」时若查看的音源不是当前音源则一并切过去（`POST /api/playlists {provider, playlists}`）并照常触发 `sync-all`。`prefs.playlists_by_provider` 按音源分别保存歌单来源（老配置 `playlists` 自动归当前音源；未配置过的音源默认：网易云 fav+daily，QQ / 酷狗 fav），`prefs.playlists` 继续镜像当前音源那份以兼容老逻辑；`sync_radio.py` 也改为优先读 `playlists_by_provider[provider]`。未登录的音源在状态行显示「去登录」按钮（关弹窗 → 跳账号页 → 直接开始扫码）。
+
+### 修复
+
+- **网易云扫码不显示二维码**（2026-12-20 23:20）：面板 Python 环境没装 `qrcode`（`_has_imports` 只查 4 个包，旧升级机器从不补装）。新增纯标准库二维码编码器 `tools/nr/qr_mini.py`（byte 模式 / ECC M / 版本 1~6 / PNG，与 qrcode 库 106 个用例矩阵逐一比对一致），`netease.py::_qr_png` 先试 qrcode 库、失败走 qr_mini。
+- **卡在「已有登录流程在进行中」**（2026-12-20 23:22）：`login_start` 以前 running 就拒绝 → 改为作废旧流程（`stop=True` + seq+1）再开新流程；`login_state` 加线程死亡看门狗；前端 `closeQr()` 关闭弹窗时调 `/api/login/cancel`（以前只关 UI 不取消后端）。
+- **顶栏「未登录」点了不弹登录**（2026-12-20 23:22）：onclick 改为 `loginFromHeader()`（跳账号页 + 当前音源未登录时直接 `startLogin`）；扫码弹窗加「刷新二维码」按钮。
+- **网易云扫码风控 8821**（2026-12-20 23:47）：`netease.py` 对 8821 给专属提示；新增 `POST /api/login/client` + `login_client_cookie()`（读本机网易云 PC 客户端 cookie 校验并保存），账号页网易云卡加「复用本机客户端」按钮，扫码失败弹窗也显示该按钮。
+- **QQ 音乐支持两种扫码 + 修复 App 扫码白屏**（2026-12-20 23:47 ~ 00:05）：新增 `tools/nr/qq_mqtt.py`（纯标准库 WebSocket + MQTT5：`musicu CreateQRCode` → `wss://mu.y.qq.com/ws/handshake`，CONNECT + SUBSCRIBE `management.qrcode_login/{qid}`，解析 scanned/cookies 推送）；`qq.py` 加 `login_qr(mode="qq"|"qqmusic")` / `_login_poll_mobile` / `_finish_mobile_login`；面板 `/api/login/start` 收 `mode`，弹窗先出两个选择按钮并可随时切换。App 扫码白屏根因：`CreateQRCode` 用 `ct=23/cv=0` 时 `webConf` 为空 → 改用 `ct=19`（PC 端，`comm{}` + `req_0` 结构）返回完整 webConf；二维码图加 8px 白边。
+- **酷狗 VIP 取不到 + 提示不准**（2026-12-20 23:47 ~ 00:05）：`kugou.py` 设备身份持久化（`guid` → `mid`，`dfid` 由 `register_device()` 调 `/risk/v3/r_register_dev` 注册并随登录态保存）；`login_qr` 先注册设备、出码 appid 改 1001；`login_poll` 去掉 `dev` 参数；登录后自动调 `refresh_login_token()`（`/v5/login_by_token` 换标准 token + 保存 `vip_type/vip_token/t1`）；`_v5_url` 用真实 dfid + 真实 album_id/audio_id；新增 `_v6_url`（`/v6/priv_url` 带 vip_token/vip_type）；`song_url` 链 tracker → v5 → v6 → 同名同歌手搜索兜底；`_raise_url_error` 细分：未登录 / 付费单曲·数字专辑（`pay_type>=3` 或 `privilege==5` 或 v5 `status==3`，会员不含需单独购买）/ 当前会员权益不含 / 需要酷狗会员 / 风控 20028；`sync_radio.py` 酷狗汇总备注同步说明。
+
 ## v2.1.4 · 2026-12-20
 
 ### 修复

@@ -110,6 +110,9 @@ class QQSource(Source):
                                   "Accept": "*/*"})
         self._meta_cache = {}
         self._cookies = _cookie_dict(cookie)
+        self._qr_mode = "qq"        # "qq" = 手机 QQ 扫码（ptqrshow）；"qqmusic" = QQ 音乐 App 扫码（MQTT）
+        self._qr_qid = ""
+        self._qr_mqtt = None
         self._sync_cookie()
 
     # ---------------- cookie / 登录态 ----------------
@@ -124,10 +127,21 @@ class QQSource(Source):
         self._cookies = _cookie_dict(cookie)
         self._sync_cookie()
 
+    def _close_qr_mqtt(self):
+        if self._qr_mqtt is not None:
+            try:
+                self._qr_mqtt.close()
+            except Exception:
+                pass
+            self._qr_mqtt = None
+
     def reset_login(self):
         """开始新一轮扫码前清掉上一次的扫码会话（不动 accounts.json 里已保存的登录态）。"""
         self._cookies = {}
         self._qr_sig = ""
+        self._qr_mode = "qq"
+        self._qr_qid = ""
+        self._close_qr_mqtt()
         self._sync_cookie()
 
     @property
@@ -168,8 +182,23 @@ class QQSource(Source):
             raise SourceError("QQ 音乐接口请求失败: %r" % (e,), KIND_NETWORK)
 
     # ---------------- 登录 ----------------
-    def login_qr(self):
-        """纯 QQ 扫码：ptqrshow（不需要先走 xlogin，实测 2026-12-18）。"""
+    def login_qr(self, mode="qq"):
+        """扫码登录：mode="qq" 手机 QQ 扫码（ptqrshow）；mode="qqmusic" QQ 音乐 App 扫码（MQTT）。
+
+        返回 {"key", "image", "url", "expires"}；qqmusic 模式 key 是 qrcodeID，没有 url。
+        """
+        mode = "qqmusic" if str(mode or "").lower() in ("qqmusic", "qq_music", "mobile", "app") else "qq"
+        self._qr_mode = mode
+        self._close_qr_mqtt()
+        if mode == "qqmusic":
+            from ..qq_mqtt import create_qr
+            try:
+                q = create_qr()
+            except Exception as e:
+                raise SourceError("获取 QQ 音乐扫码二维码失败: %s" % e, KIND_NETWORK)
+            self._qr_qid = q["qrcode_id"]
+            return {"key": q["qrcode_id"], "image": q["image"], "url": "",
+                    "expires": q.get("expires") or 300}
         try:
             s = requests.Session()
             s.headers.update({"User-Agent": UA})
@@ -198,6 +227,8 @@ class QQSource(Source):
             raise SourceError("获取 QQ 登录二维码失败: %r" % (e,), KIND_NETWORK)
 
     def login_poll(self, key):
+        if self._qr_mode == "qqmusic":
+            return self._login_poll_mobile(key)
         qrsig = str(key or getattr(self, "_qr_sig", "") or "")
         if not qrsig:
             return {"status": "error", "message": "缺少 qrsig，请刷新二维码"}
@@ -244,6 +275,85 @@ class QQSource(Source):
                              "nickname": acc["nickname"]}}
         except Exception as e:
             return {"status": "error", "message": "换取 QQ 音乐登录态失败: %s" % e}
+
+    def _login_poll_mobile(self, key):
+        """QQ 音乐 App 扫码：从 MQTT 推送事件取状态，成功时用 Login 换最终 musickey。"""
+        qid = self._qr_qid or str(key or "")
+        if not qid:
+            return {"status": "error", "message": "缺少 qrcodeID，请刷新二维码"}
+        if self._qr_mqtt is None:
+            from ..qq_mqtt import MobileQrSession
+            self._qr_mqtt = MobileQrSession(qid)
+        ev = self._qr_mqtt.poll(1.0)
+        typ = ev.get("type")
+        if typ == "scanned":
+            return {"status": "scanned", "message": "已扫码，请在 QQ音乐 App 中确认"}
+        if typ == "timeout":
+            self._close_qr_mqtt()
+            return {"status": "expired", "message": "二维码已过期，请刷新"}
+        if typ in ("canceled", "loginFailed"):
+            self._close_qr_mqtt()
+            return {"status": "error", "message": "QQ 音乐扫码被取消或失败，请刷新二维码重试"}
+        if typ == "error":
+            self._close_qr_mqtt()
+            return {"status": "error", "message": ev.get("message") or "MQTT 连接失败"}
+        if typ == "cookies":
+            try:
+                return self._finish_mobile_login(qid, ev.get("payload") or {})
+            except Exception as e:
+                self._close_qr_mqtt()
+                return {"status": "error", "message": "换取 QQ 音乐登录态失败: %s" % e}
+        return {"status": "waiting", "message": "请用 QQ音乐 App 扫码"}
+
+    def _finish_mobile_login(self, qid, payload):
+        """MQTT cookies 事件 → music.login.LoginServer/Login 换 musickey → 写登录态。"""
+        cookies_obj = payload.get("cookies") if isinstance(payload, dict) else {}
+        cookies_obj = cookies_obj if isinstance(cookies_obj, dict) else {}
+
+        def _val(x):
+            return x.get("value") if isinstance(x, dict) else x
+
+        musicid = str(_val(cookies_obj.get("qqmusic_uin")) or "")
+        mqtt_token = str(_val(cookies_obj.get("qqmusic_key")) or "")
+        login_type = str(_val(cookies_obj.get("tmeLoginType")) or "6")
+        if not musicid or not mqtt_token:
+            raise SourceError("扫码成功但没拿到 QQ 音乐凭证", KIND_AUTH)
+        comm = {"ct": 11, "cv": 14090008, "v": 14090008, "format": "json",
+                "inCharset": "utf-8", "outCharset": "utf-8", "notice": 0,
+                "platform": "yqq.json", "needNewCode": 1, "tmeAppID": "qqmusic",
+                "tmeLoginType": 6}
+        mid_param = int(musicid) if musicid.isdigit() else musicid
+        body = {"comm": comm,
+                "req": {"module": "music.login.LoginServer", "method": "Login",
+                        "param": {"musicid": mid_param, "qrCodeID": qid, "token": mqtt_token}}}
+        data = {}
+        try:
+            j = self._post_musicu(body)
+            req = j.get("req") or {}
+            if j.get("code") in (0, None) and req.get("code") in (0, None):
+                data = req.get("data") or {}
+        except Exception:
+            data = {}
+        if not data:
+            # 换票失败时退回 MQTT 推送的 token（部分账号可直接用）
+            data = {"musicid": musicid, "musickey": mqtt_token, "loginType": login_type}
+        key = data.get("musickey") or data.get("music_key") or data.get("qqmusic_key") or mqtt_token
+        mid = str(data.get("musicid") or data.get("str_musicid") or musicid)
+        cookies = {"uin": mid, "musicid": mid, "musickey": key,
+                   "qqmusic_key": key, "qm_keyst": key,
+                   "tmeLoginType": str(data.get("loginType") or login_type or 6)}
+        for k in ("openid", "refresh_token", "access_token", "unionid", "str_musicid",
+                  "encrypt_uin", "refresh_key"):
+            if data.get(k):
+                cookies[k] = str(data[k])
+        self._cookies = cookies
+        self._sync_cookie()
+        acc = self.fetch_account()
+        if not acc:
+            raise SourceError("扫码成功但未拿到 QQ 音乐登录态", KIND_AUTH)
+        self._close_qr_mqtt()
+        return {"status": "success", "message": "登录成功", "account": acc,
+                "auth": {"cookie": self.cookie, "uid": acc["uid"], "nickname": acc["nickname"]}}
 
     def _follow_redirects(self, url, cookies, max_hops=8):
         cur = url
