@@ -42,7 +42,7 @@
 用法：
     python tools\\make_clean_pkg.py                       # 默认写到 K:\\全部产物归档\\<今天>\\其他_未分类\\
     python tools\\make_clean_pkg.py --out "D:\\xx.zip" --top 网易云电台Mod_vX.Y.Z
-    python tools\\make_clean_pkg.py --notes "K:\\...\\更新说明_v2.0.txt"
+    python tools\\make_clean_pkg.py --notes "K:\\...\\更新说明_v2.1.txt"
 """
 import argparse
 import hashlib
