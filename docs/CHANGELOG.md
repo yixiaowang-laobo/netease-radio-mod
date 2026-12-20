@@ -9,6 +9,12 @@
 
 ---
 
+## v2.1.4 · 2026-12-20
+
+### 修复
+
+- **酷狗歌单 254 首只进 97 首（150 首误报「歌曲不存在」）**（2026-12-20 23:00~23:15）：玩家（酷狗 VIP）歌单 254 首同步只进 97 首，150 首跳过报「酷狗歌曲不存在或已下架」。实测日志里的失败 hash（如 `d3cb6098…`）：旧接口 `m.kugou.com/app/i/getSongInfo.php` 返回 `{"errcode":2,"error":"请求参数无效"}`、`trackercdn/i/v2` 返回 `Bad hash`，但酷狗 web 接口认（`is_publish:1`）→ 歌存在，是**新版曲库 hash 旧接口不认**（不是 VIP 问题：VIP 只影响 2 首，另报「需要 VIP / 付费」）。修 `tools/nr/sources/kugou.py`：① `_cache_row_meta()`：`playlist_info`/`playlist_songs` 读歌单行时把 歌名/歌手/时长/album_id/audio_id 预填 `_meta_cache`（`song_meta` 命中不查 getSongInfo）；② `song_url`：tracker 失败 → 登录态 `/tracker/v5/url`（用行缓存里的 album_id/audio_id）→ 仍不行则 `_search_alt()` 按「歌名 歌手」搜索匹配（同名 + 歌手有交集 + 时长差 ≤10s 优先）再取流；③ `song_meta` 对 `errcode 2 / 请求参数无效` 改抛 `KIND_OTHER`（不再当永久「已下架」记 seen 拉黑）。实测：模拟坏 hash + 行缓存（北京没有你 - 禾一一）走搜索兜底成功取到 mp3 地址；本机「我喜欢」9 首正常路径不受影响；test_sources/check_repo 通过。
+
 ## v2.1.3 · 2026-12-20
 
 ### 变更

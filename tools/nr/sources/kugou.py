@@ -623,15 +623,17 @@ class KugouSource(Source):
         # get_list_all_file_v3 经常触发）或没有 listid 时退回公开接口（用 global_collection_id
         # 读 —— 实测「我喜欢」用公开接口也能读到）。公开接口也失败才抛原错误。
         err = None
+        rows = []
         if lid and self._logged_in():
             try:
-                ids = self._cloud_list_tracks(lid, ltype)
+                ids = self._cloud_list_tracks(lid, ltype, rows_out=rows)
             except SourceError as e:
                 err = e
                 ids = []
+                rows = []
         if not ids and gid:
             try:
-                ids, nm, total = self._public_list(gid)
+                ids, nm, total = self._public_list(gid, rows_out=rows)
                 if nm and not name:
                     name = nm
             except SourceError:
@@ -639,7 +641,12 @@ class KugouSource(Source):
                     raise err
                 raise
         elif not ids and not gid and lid and self._logged_in():
-            ids = self._cloud_list_tracks(lid, ltype)
+            ids = self._cloud_list_tracks(lid, ltype, rows_out=rows)
+        # 歌单行自带歌名/歌手/album_id/audio_id → 预填 meta 缓存（2026-12-20：玩家歌单里
+        # 有些 hash 旧接口 getSongInfo 不认，返回「请求参数无效」；有行缓存就不用逐首查，
+        # song_url 也能拿 album_id/audio_id 走登录态 /tracker/v5/url）
+        for s in rows:
+            self._cache_row_meta(s)
         return {"id": pid, "name": name, "count": len(ids), "ids": ids}
 
     def _row_preview(self, s):
@@ -669,6 +676,115 @@ class KugouSource(Source):
                     name = t or fn
                     artist = artist or a
         return {"id": make_key(PREFIX, str(h).lower()), "name": name, "artists": artist}
+
+    def _cache_row_meta(self, s):
+        """歌单行 → 预填 _meta_cache（不逐首调 getSongInfo）。
+
+        2026-12-20：玩家歌单 254 首只进 97 首，150 首报「酷狗歌曲不存在或已下架」——
+        实测那些 hash 在旧接口 getSongInfo.php 返回 `{"errcode":2,"error":"请求参数无效"}`、
+        tracker 返回 Bad hash，但酷狗 web 接口认（is_publish:1），歌是存在的（新版曲库 hash）。
+        歌单行本身自带歌名/歌手/album_id/audio_id → 预填缓存，song_meta 命中就不查旧接口，
+        song_url 也能拿 album_id/audio_id 走登录态 /tracker/v5/url。
+        """
+        if not isinstance(s, dict):
+            return
+        h = str(s.get("hash") or s.get("FileHash") or "").strip().lower()
+        if not h or h in self._meta_cache:
+            return
+        p = self._row_preview(s)
+        if not p or not p.get("name"):
+            return
+        dur = 0
+        for k in ("duration", "timelen", "time_length", "duration_ms"):
+            v = s.get(k)
+            if v:
+                try:
+                    f = float(v)
+                    dur = int(f / 1000) if f > 10000 else int(f)
+                    break
+                except Exception:
+                    pass
+        try:
+            priv = int(s.get("privilege") or 0)
+        except Exception:
+            priv = 0
+        pay = 1 if priv >= 10 else 0
+        album_id = s.get("album_id") or 0
+        audio_id = (s.get("audio_id") or s.get("mixsongid") or s.get("add_mixsongid")
+                    or s.get("album_audio_id") or 0)
+        self._meta_cache[h] = {
+            "id": make_key(PREFIX, h), "name": p.get("name") or "?", "artists": p.get("artists") or "",
+            "duration": dur, "album": "", "pic": "", "fee": pay,
+            "_hash": h, "_pay": pay,
+            "_hashes": {"128": h, "320": s.get("320hash") or "", "sq": s.get("sqhash") or ""},
+            "_album_id": album_id, "_audio_id": audio_id,
+            "_status": s.get("status"), "_row": True,
+        }
+
+    def _search_alt(self, h, meta):
+        """hash 旧接口不认时的兜底：按「歌名 歌手」搜索，找同名 + 歌手有交集 + 时长接近的条目。"""
+        name = str(meta.get("name") or "").strip()
+        artists = str(meta.get("artists") or "").strip()
+        if not name or name == "?":
+            return None
+        q = (name + " " + artists).strip()
+        try:
+            j = self._request("GET", "/v2/search/song",
+                              params={"keyword": q, "page": 1, "pagesize": 10,
+                                      "platform": "AndroidFilter", "iscorrection": 1,
+                                      "privilegefilter": 0, "area_code": 1, "dopicfull": 1},
+                              headers={"x-router": "complexsearch.kugou.com"})
+        except Exception:
+            return None
+        lists = (j.get("data") or {}).get("lists") or []
+
+        def norm(x):
+            return re.sub(r"[\s\-_/（）()【】\[\]·.,，。!！?？&'\"、]+", "", str(x or "")).lower()
+
+        want_n = norm(name)
+        want_a = norm(artists)
+        want_dur = int(meta.get("duration") or 0)
+        want_arts = set(x.strip() for x in re.split(r"[/、,，&]", str(artists or "")) if x.strip())
+        cands = []
+        for s in lists:
+            h2 = str(s.get("FileHash") or "").strip().lower()
+            if not h2 or h2 == h:
+                continue
+            n2 = norm(s.get("SongName"))
+            a2 = norm(s.get("SingerName"))
+            if not n2:
+                continue
+            if n2 != want_n and want_n not in n2 and n2 not in want_n:
+                continue
+            if want_a and a2 and want_a not in a2 and a2 not in want_a:
+                names2 = set(x.strip() for x in re.split(r"[/、,，&]", str(s.get("SingerName") or "")) if x.strip())
+                if not (want_arts & names2):
+                    continue
+            try:
+                dur2 = int(float(s.get("Duration") or 0))
+            except Exception:
+                dur2 = 0
+            # 时长差 ≤10s 优先（同一版本），没有时长达标的再退而取第一个同名同歌手
+            dur_ok = (not want_dur) or (not dur2) or abs(dur2 - want_dur) <= 10
+            cands.append((0 if dur_ok else 1, s, h2, dur2))
+        if not cands:
+            return None
+        cands.sort(key=lambda x: x[0])
+        _, s, h2, dur2 = cands[0]
+        try:
+            priv = int(s.get("Privilege") or 0)
+        except Exception:
+            priv = 0
+        pay = 1 if priv >= 10 else 0
+        m2 = {"id": make_key(PREFIX, h2), "name": str(s.get("SongName") or name),
+              "artists": str(s.get("SingerName") or artists).replace("、", " / "),
+              "duration": dur2 or want_dur, "album": "", "pic": "", "fee": pay,
+              "_hash": h2, "_pay": pay, "_hashes": {"128": h2, "320": "", "sq": ""},
+              "_album_id": s.get("AlbumID") or 0,
+              "_audio_id": s.get("MixSongID") or s.get("AlbumAudioID") or 0,
+              "_status": None, "_alt": True}
+        self._meta_cache[h2] = m2
+        return h2, m2
 
     def playlist_songs(self, pid):
         """歌单内歌曲（面板预览）：从歌单行直接拿歌名/歌手，不逐首查详情（那要 N 次请求）。
@@ -722,6 +838,7 @@ class KugouSource(Source):
             self._cloud_list_tracks(lid, ltype, rows_out=rows)
         out, seen = [], set()
         for s in rows:
+            self._cache_row_meta(s)
             p = self._row_preview(s)
             if p and p["id"] not in seen:
                 seen.add(p["id"])
@@ -772,6 +889,10 @@ class KugouSource(Source):
         except Exception as e:
             raise SourceError("获取酷狗歌曲信息失败: %r" % (e,), KIND_NETWORK)
         if not j.get("songName") and not j.get("fileName"):
+            # 2026-12-20：旧接口对新版曲库 hash 返回 {"errcode":2,"error":"请求参数无效"}
+            # （酷狗 web 接口认这个 hash、歌是存在的）→ 不能当「已下架」永久拉黑（KIND_OTHER 不记 seen）
+            if j.get("errcode") == 2 or "参数无效" in str(j.get("error") or ""):
+                raise SourceError("酷狗旧接口不认这个 hash（%s）" % (j.get("error") or "errcode 2"), KIND_OTHER)
             raise SourceError("酷狗歌曲不存在或已下架", KIND_NOTFOUND)
         artist = j.get("singerName") or j.get("author_name") or ""
         artists = " / ".join(x for x in str(artist).split("、") if x)
@@ -872,23 +993,40 @@ class KugouSource(Source):
         h = strip_prefix(sid, PREFIX).lower()
         meta = self.song_meta(h)
         info = self._tracker_url(h)
-        if not info.get("url"):
-            # trackercdn 不给：已登录试 /v5/url；没登录或 /v5/url 也不行 → 按原因提示
-            if self._logged_in():
-                try:
-                    v5 = self._v5_url(h, meta)
-                except SourceError as e:
-                    if e.kind == KIND_RISK and not meta.get("_pay"):
-                        raise SourceError("酷狗风控/需要验证（SSA），该歌曲暂时取不到", KIND_RISK)
-                    if e.kind == KIND_RISK:
-                        raise SourceError("需要 VIP / 付费（酷狗音乐）", KIND_VIP)
-                    raise
+        if not info.get("url") and self._logged_in():
+            # trackercdn 不给：已登录试 /v5/url（需要 meta 里行缓存带来的 album_id / album_audio_id）
+            try:
+                v5 = self._v5_url(h, meta)
                 if v5:
                     info = v5
-            if not info.get("url"):
-                if meta.get("_pay") or info.get("status") == 2:
+            except SourceError as e:
+                if e.kind == KIND_RISK and not meta.get("_pay"):
+                    raise SourceError("酷狗风控/需要验证（SSA），该歌曲暂时取不到", KIND_RISK)
+                if e.kind == KIND_RISK:
                     raise SourceError("需要 VIP / 付费（酷狗音乐）", KIND_VIP)
-                raise SourceError("无版权 / 不可播放（酷狗音乐）", KIND_NOCOPYRIGHT)
+                if e.kind not in (KIND_OTHER,):
+                    raise
+                # KIND_OTHER（illegal hash 等）→ 下面用搜索兜底
+        if not info.get("url"):
+            # 兜底（2026-12-20）：hash 旧接口不认（getSongInfo 请求参数无效 / tracker Bad hash）
+            # → 按「歌名 歌手」搜索匹配到有效 hash 再取流（歌单行缓存的 meta 里有歌名/歌手）
+            alt = self._search_alt(h, meta)
+            if alt is not None:
+                h2, meta2 = alt
+                info2 = self._tracker_url(h2)
+                if not info2.get("url") and self._logged_in():
+                    try:
+                        v5b = self._v5_url(h2, meta2)
+                        if v5b:
+                            info2 = v5b
+                    except SourceError:
+                        pass
+                if info2.get("url"):
+                    info, h, meta = info2, h2, meta2
+        if not info.get("url"):
+            if meta.get("_pay") or info.get("status") == 2:
+                raise SourceError("需要 VIP / 付费（酷狗音乐）", KIND_VIP)
+            raise SourceError("无版权 / 不可播放（酷狗音乐）", KIND_NOCOPYRIGHT)
         m = {k: v for k, v in meta.items() if not k.startswith("_")}
         m["ext"] = info.get("ext") or "mp3"
         m["br"] = info.get("br") or 128000
