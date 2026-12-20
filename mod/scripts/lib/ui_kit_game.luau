@@ -114,7 +114,8 @@ end
 
 local function block()
     for _, h in ipairs(BLOCK) do
-        pcall(call, "PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, h, false)
+        -- 第三参 true = 禁用（false 是不禁用；2026-12-20 实机确认传 false 等于没禁）
+        pcall(call, "PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, h, true)
     end
 end
 

@@ -229,11 +229,13 @@ end
 
 -- 电台在播 / 歌单开着时，禁掉游戏的暂停菜单（START / Menu）。
 -- 两个 control hash（正 / 备用）都禁，三个输入组（0/1/2）都试，尽量在游戏处理前压住。
+-- ⚠ PAD::DISABLE_CONTROL_ACTION(padIndex, control, disable) 第三个参数 true 才是「禁用」，
+--   false = 不禁用（2026-12-20 实机：以前传 false 等于没禁，翻页照样切台）。
 local PAUSE_HASHES = { 0x1F0E4E75, 0x5F9E1F8E }
 local function block_pause()
     for _, h in ipairs(PAUSE_HASHES) do
         for _, grp in ipairs({ 0, 1, 2 }) do
-            pcall(vise.native.call, "PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", grp, h, false)
+            pcall(vise.native.call, "PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", grp, h, true)
         end
     end
 end
@@ -248,7 +250,8 @@ local RADIO_BLOCK = { 0x4915AC0A, 0xF9FA6BC8, 0x14C7291D, 0x22E0F7E7, 0x9785CE13
 local function block_radio()
     for _, h in ipairs(RADIO_BLOCK) do
         for _, grp in ipairs({ 0, 1, 2 }) do
-            pcall(vise.native.call, "PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", grp, h, false)
+            -- 第三参必须是 true（禁用）；false 是不禁用，以前写 false 所以翻页仍会切台
+            pcall(vise.native.call, "PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", grp, h, true)
         end
     end
 end
