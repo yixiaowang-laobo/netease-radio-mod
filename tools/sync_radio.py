@@ -1420,7 +1420,7 @@ def main():
             return 0
         save_state(state)
         log.info("歌曲池已清空：删除了 %d 首歌的本地文件；池子上限仍是 %d 首", moved, _eff_pool())
-        log.info("想重新补歌：在命令行再运行一次本脚本即可（python tools\\sync_radio.py）")
+        log.info("想重新补歌：面板「歌曲池」→ 点「同步歌单」，或在「歌曲池」→「歌单来源」里勾选新歌单再保存")
         _run_lyrics_pregen(dirs, log)
         return 0
 

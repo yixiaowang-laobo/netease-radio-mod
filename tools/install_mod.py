@@ -30,7 +30,7 @@ from nr import prefs  # noqa: E402
 from nr import upgrade  # noqa: E402
 
 MOD_DIR = os.path.join(os.path.dirname(HERE), "mod")
-VERSION = "2.1.2"
+VERSION = "2.1.3"
 
 # 这些是「运行时由 tools\ 下的脚本预生成」的文件：仓库里只放占位（给校验器/打包用），
 # 安装时不能拿占位覆盖 runner 里已经生成好的真数据。
@@ -479,9 +479,9 @@ def main():
 
     print("\n" + "=" * 62)
     print("安装完成。下一步：把账号里的歌填进电台")
-    print("  1. 确认本机网易云音乐 PC 客户端已登录")
-    print("  2. 运行: python tools\\sync_radio.py")
-    print("  3. 进游戏 → 上车 → 打开电台轮盘 → 选「GTA6云电台」")
+    print("  1. 面板「账号与音源」登录自己的账号（网易云 / QQ 音乐 / 酷狗音乐任选）")
+    print("  2. 面板「歌曲池」→ 点「歌单来源」，勾选要同步的歌单 → 保存（歌曲会自动加入歌曲池）")
+    print("  3. 面板「工具 → 启动游戏」→ 上车 → 长按十字键左打开电台轮盘 → 选「GTA6云电台」")
     print("=" * 62)
     return 0
 
