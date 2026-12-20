@@ -758,8 +758,9 @@ vise.on_tick(function(dt)
 
     if state.adjust_on then
         -- 屏蔽游戏控制（方向键/扳机在游戏里各有功能，不屏蔽会误触）
+        -- ⚠ 第三参 true 才是禁用（false = 不禁用，2026-12-20 实机发现以前传 false 没生效）
         for _, h in ipairs(ADJUST_BLOCK) do
-            pcall(vise.native.call, "PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, h, false)
+            pcall(vise.native.call, "PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, h, true)
         end
         local ok_exit, exit_b = pcall(vise.input.pad_just_pressed, "B")
         if ok_exit and exit_b then
