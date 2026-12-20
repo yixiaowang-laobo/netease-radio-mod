@@ -28,9 +28,11 @@
   6. AI安装指令.md           首行 + 示例目录名 `网易云电台Mod_vX/`
   7. docs/AI协作指南.md      「当前内部版本：**vX**」
   8. docs/工作流.md          「以本仓库为准（当前 vX）」
-  9. release-notes/更新说明_vOLD.txt → 更新说明_vNEW.txt（版本行 / 打包日期）
- 10. docs/CHANGELOG.md       没有 `## vNEW · 日期` 就插一节（把上次升版后的提交标题列进去）
- 11. 最后跑 tools/make_sums.py 重算 SHA256SUMS.txt（--no-sums 可跳过）
+ 9. release-notes/更新说明_vOLD.txt → 更新说明_vNEW.txt（版本行 / 打包日期）
+10. docs/CHANGELOG.md       没有 `## vNEW · 日期` 就插一节（把上次升版后的提交标题列进去）
+10.5 release-notes/更新日志.txt 没有 `vNEW · 日期` 就插一节占位（玩家向完整更新日志，
+     从首个版本到当前版本；**每次发版都要补上当前版本要点**，make_clean_pkg 缺这节会报错）
+11. 最后跑 tools/make_sums.py 重算 SHA256SUMS.txt（--no-sums 可跳过）
 """
 import argparse
 import os
@@ -151,6 +153,7 @@ def changes_since_bump():
 _BUMP_MANAGED = {
     "install_mod.py", "make_release.py", "panel.py", "网易云电台.bat",
     "README_必读.txt", "AI安装指令.md", "AI协作指南.md", "工作流.md", "CHANGELOG.md",
+    "更新日志.txt",
 }
 
 
@@ -255,6 +258,24 @@ def apply_bump(old, new, kind="", commits=None, today=None, do_sums=True, dry_ru
         if not dry_run:
             _write(p, t2)
         changed.append(p)
+
+    # 10.5) 玩家向完整更新日志（release-notes/更新日志.txt）：没有当前版本一节就插占位
+    #       （2026-12-20 用户要求「每次都要是完整的更新日志」：打包时必须含当前版本）
+    hist = "release-notes/更新日志.txt"
+    if os.path.isfile(_path(hist)):
+        t = _read(hist)
+        nl = "\r\n" if "\r\n" in t else "\n"
+        if not re.search(r"(?m)^v%s\s*·" % re.escape(new), t):
+            block = ("v%s · %s（当前版本）" % (new, today)) + nl + "-" * 16 + nl + nl \
+                + "  · （待补充：本版玩家向更新要点，详细说明见 更新说明.txt）" + nl + nl + nl
+            m = re.search(r"(?m)^v[\d.]+\s*·", t)
+            if m:
+                t2 = t[:m.start()] + block + t[m.start():]
+            else:
+                t2 = t.rstrip(nl) + nl + nl + block
+            if not dry_run:
+                _write(hist, t2)
+            changed.append(hist)
 
     # 11) 校验和
     if do_sums and not dry_run:

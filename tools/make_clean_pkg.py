@@ -35,6 +35,9 @@
     跑 gen_radio_pc_config.py 重新生成；install_mod 的 GENERATED_REL 也会跳过占位不覆盖。
   · 更新说明.txt   ← 玩家版更新说明：--notes 指定 > 仓库内 release-notes/更新说明_v<版本>.txt
                     > 仓库根 > 归档（2026-12-18 起优先取仓库内 release-notes/）
+  · 更新日志.txt   ← 玩家向完整更新日志（仓库 release-notes/更新日志.txt：从首个版本到当前版本的
+                    全部记录；2026-12-20 起**每次打包都必须带**，且必须含当前版本 v<版本> 一节，
+                    缺了直接报错 —— 发版时在顶部补上当前版本要点，bump_version 升版会自动插占位节）
   · SHA256SUMS.txt ← 按纯净版**实际文件**重新生成（仓库那份含被排掉的开发文件条目，不能直接用）
 
 版本号取自 tools/install_mod.py 的 VERSION（单一来源，不单独维护）。
@@ -162,6 +165,7 @@ def is_private(name):
 
 SUMS_NAME = "SHA256SUMS.txt"
 NOTES_NAME = "更新说明.txt"
+CHANGELOG_NAME = "更新日志.txt"
 EXE_NAME = "GTA6云电台.exe"
 
 
@@ -275,6 +279,20 @@ def main():
         print("[错误] --notes 指定的文件不存在：%s" % args.notes)
         return 1
 
+    # 完整更新日志（2026-12-20 用户要求「每次都要是完整的更新日志」）：从首个版本到当前版本，
+    # 源文件 release-notes/更新日志.txt；每次发版都要在顶部补上当前版本一节。
+    hist = os.path.join(RELEASE_NOTES_DIR, CHANGELOG_NAME)
+    if not os.path.isfile(hist):
+        print("[错误] 找不到 %s —— 打包必须带完整更新日志" % hist)
+        return 1
+    with open(hist, "rb") as src:
+        hdata = src.read()
+    if not re.search(r"(?m)^v%s\s*·" % re.escape(ver), hdata.decode("utf-8", "replace")):
+        print("[错误] 更新日志.txt 里没有当前版本 v%s 的条目 —— 每次发版都要在顶部补上" % ver)
+        return 1
+    if "待补充" in hdata.decode("utf-8", "replace"):
+        print("[警告] 更新日志.txt 里还有「待补充」占位 —— 发版前请补上本版玩家向要点")
+
     all_files = git_files()
     keep = [f for f in all_files if want(f)]
     drop = [f for f in all_files if not want(f)]
@@ -304,6 +322,12 @@ def main():
         sums.append((hashlib.sha256(ndata).hexdigest(), NOTES_NAME))
         added += 1
 
+        # 完整更新日志（从首个版本到当前版本；每次发版都在顶部补上当前版本一节）
+        arc = top + "/" + CHANGELOG_NAME
+        zf.writestr(zipfile.ZipInfo(arc, time.localtime()[:6]), hdata)
+        sums.append((hashlib.sha256(hdata).hexdigest(), CHANGELOG_NAME))
+        added += 1
+
         # 包内 SHA256SUMS.txt：按纯净版实际文件重新生成（不拷仓库那份）
         sums.sort(key=lambda x: x[1])
         body = "".join("%s  %s\n" % (h, r) for h, r in sums)
@@ -316,6 +340,7 @@ def main():
     print("       仓库 %d 个文件 -> 包内 %d 个，%.2f MB" % (len(all_files), added, size / 1048576.0))
     print("       排除 %d 个" % len(drop))
     print("       更新说明 <- %s" % notes)
+    print("       更新日志 <- %s" % hist)
     if skipped:
         print("[提示] %d 个在 git 索引但磁盘无：%s" % (len(skipped), skipped[:5]))
 
@@ -349,7 +374,7 @@ def main():
                      "/tools/install_mod.py", "/tools/sync_radio.py",
                      "/tools/start_game.py", "/tools/lyrics_pregen.py",
                      "/tools/gen_radio_pc_config.py", "/" + EXE_NAME,
-                     "/" + NOTES_NAME, "/" + SUMS_NAME):
+                     "/" + NOTES_NAME, "/" + CHANGELOG_NAME, "/" + SUMS_NAME):
             if not any(n.endswith(need) for n in names):
                 fails.append("缺少必需文件: %s" % need)
         root_exes = [n for n in names if n.count("/") == 1 and n.lower().endswith(".exe")]
@@ -376,6 +401,11 @@ def main():
                    "netease_cjk_font.luau", "netease_next_png.luau", "netease_now_png.luau"):
             if not any(n.endswith("/lib/" + ph) for n in names):
                 fails.append("%s 占位缺失" % ph)
+        # 完整更新日志：必须含当前版本一节（每次发版都要补）
+        if (top + "/" + CHANGELOG_NAME) in names:
+            hist_txt = zf.read(top + "/" + CHANGELOG_NAME).decode("utf-8", "replace")
+            if not re.search(r"(?m)^v%s\s*·" % re.escape(ver), hist_txt):
+                fails.append("更新日志.txt 缺少当前版本 v%s 的条目" % ver)
 
         # 包内 SHA256SUMS 与包内文件：缺 0 / 多 0 / 不符 0
         pref = top + "/"

@@ -83,12 +83,17 @@ git status -sb
 **自动升版（2026-12-20 起，用户要求「以后版本号要自动更新」）**：不再手改这六处，跑
 `python tools\bump_version.py --auto`（或 `--bump minor|patch` / `--to 2.2`）——
 自动改六处 + `docs/AI协作指南.md` / `docs/工作流.md` 的「当前版本」+ `release-notes/更新说明_vX.txt`
-（改名 / 版本行 / 打包日期）+ `docs/CHANGELOG.md` 新节（列出上次升版后的提交）+ 重算 `SHA256SUMS.txt`。
+（改名 / 版本行 / 打包日期）+ `docs/CHANGELOG.md` 新节（列出上次升版后的提交）+ `release-notes/更新日志.txt` 新节占位 + 重算 `SHA256SUMS.txt`。
 `tools\make_clean_pkg.py` 打包前**默认自动调用**：上次升版之后有新改动（git 提交或工作区改动）就升
 （`feat` 提交升次版本，否则升修订号；没改动不动），`--no-bump` 关闭。
 
 **更新说明（`release-notes/更新说明_vX.txt` → 包内 `更新说明.txt`）是给玩家看的**：保持简洁，
 只写玩家能感知的变化 + 简短安装 / 升级说明；别贴内部实现细节（VA / 钩子 / 字段名 / 脚本内部流程）。
+
+**完整更新日志（`release-notes/更新日志.txt` → 包内 `更新日志.txt`）也是给玩家看的**：按版本倒序
+（最新在最上面）记录**从首个版本到当前版本**的全部更新要点，每版 2~6 条短句、不写本机配置数字；
+**每次发版都要在顶部补上当前版本一节**（`bump_version.py` 升版会自动插占位节，补完再打包）；
+`make_clean_pkg.py` 缺当前版本一节会直接报错（2026-12-20 用户要求「每次都要是完整的更新日志」）。
 
 ### 打玩家发布包（纯净版）的规则
 
@@ -99,7 +104,7 @@ git status -sb
 - **文件名全排**：开发文档（`AGENTS.md` / `CONTRIBUTING.md` / `CHANGELOG.md`）、`.gitattributes` / `.gitignore`、开发脚本（`check_repo.py` / `make_sums.py` / `make_release.py` / `make_clean_pkg.py` / `localize_custom_radio.py` / `diagnose_npc_voice.py` / `test_split_song_name.py` / `test_sources.py`）、仓库版 `SHA256SUMS.txt`（不拷，按纯净版实际文件重写）、`radio_pc_config.luau` 占位、隐私文件
 - **扩展名 / 目录**：`.pyc/.pyo/.log/.part/.tmp`、`__pycache__/`、`music/`、`removed-music/`、`cache/`
 - **绝不能排**：`mod/profiles/`（VISE 运行时必需）、`mod/scripts/lib/` 全部、歌词库占位 `netease_lyrics_library.luau`、根目录唯一入口 `网易云电台.bat`、`tools/panel.py`、`tools/` 运行脚本与 `tools/nr/*`
-- **额外拼入**：`更新说明.txt`（优先取仓库内 `release-notes/更新说明_v<版本>.txt`，其次仓库根、归档）、`SHA256SUMS.txt`（按纯净版实际文件重写）
+- **额外拼入**：`更新说明.txt`（优先取仓库内 `release-notes/更新说明_v<版本>.txt`，其次仓库根、归档）、`更新日志.txt`（仓库 `release-notes/更新日志.txt`，完整更新日志，必须含当前版本一节）、`SHA256SUMS.txt`（按纯净版实际文件重写）
 - **新增开发文档或开发脚本必须同步加进 `make_clean_pkg.py` 的排除表**；玩家文档（`README_必读.txt` / `AI安装指令.md`）不要引用纯净版里没有的文件。
 - 完整打包与校验步骤见 `工作流.md` §7；`make_clean_pkg.py` 的 docstring 也写了同样的规则（改规则时两处一起改）。
 
@@ -131,7 +136,7 @@ git status -sb
 │   ├─ plugins/gta6-custom-radio/   （radio.ini 里全是游戏内行为参数，改前先读指南）
 │   ├─ scripts/                     （*.luau；歌词 PNG 是生成物，不入库）
 │   └─ tools/                       （vise-manage.py、luau 静态校验器）
-├─ release-notes/         ← 各版本 更新说明_v<版本>.txt（打包时拷成包内 更新说明.txt）
+├─ release-notes/         ← 各版本 更新说明_v<版本>.txt（打包时拷成包内 更新说明.txt）；更新日志.txt（打包成包内 更新日志.txt）
 ├─ tools/                 ← 安装器、同步、歌词生成、发版打包（make_clean_pkg 纯净版 / make_release 快照）、自检
 │   └─ nr/                （多音源与共用模块：api / client_cookie / config / discover / upgrade / layout / prefs / song_name / accounts / sources/）
 └─ docs/                  ← 开发文档都在这里
