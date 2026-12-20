@@ -16,6 +16,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -35,11 +36,29 @@ VERSION = "2.0"
 # 安装时不能拿占位覆盖 runner 里已经生成好的真数据。
 #   netease_lyrics_library.luau  <- tools\lyrics_pregen.py（歌词库）
 #   radio_pc_config.luau         <- tools\gen_radio_pc_config.py（音量条的音量/键位）
+#   netease_playlist.luau        <- tools\sync_radio.py（游戏内歌单页的歌曲池数据）
 # ⚠ 新增生成文件必须同步加到这里，否则重装一次就把玩家已经配好的数据抹成占位了。
 GENERATED_REL = {
     os.path.normcase(os.path.join("scripts", "lib", "netease_lyrics_library.luau")),
+    os.path.normcase(os.path.join("scripts", "lib", "netease_lyrics_index.luau")),
     os.path.normcase(os.path.join("scripts", "lib", "radio_pc_config.luau")),
+    os.path.normcase(os.path.join("scripts", "lib", "netease_playlist.luau")),
+    os.path.normcase(os.path.join("scripts", "lib", "netease_cjk_font.luau")),
+    os.path.normcase(os.path.join("scripts", "lib", "netease_cjk_atlas.png")),
+    os.path.normcase(os.path.join("scripts", "lib", "netease_next_png.luau")),
+    os.path.normcase(os.path.join("scripts", "lib", "netease_now_png.luau")),
 }
+
+# 歌词库分片：scripts/lib/netease_lyrics_sNN.luau（lyrics_pregen.py 按需生成，仓库里没有占位）
+_GEN_SHARD_RE = re.compile(r"^netease_lyrics_s\d+\.luau$")
+
+
+def _is_generated_rel(rel):
+    rel = os.path.normcase(rel)
+    if rel in GENERATED_REL:
+        return True
+    d, base = os.path.split(rel)
+    return d == os.path.normcase(os.path.join("scripts", "lib")) and bool(_GEN_SHARD_RE.match(base))
 
 # 玩家自己装过别的 VISE / 整合包时，runner\plugins\ 里可能留着这些「启用态」的插件。
 # 本包按 VISE 0.5.2 调校，且把 menu / mnk / console 都放成 .off（原因见 docs/踩坑记录.md）：
@@ -136,7 +155,7 @@ def _skip_generated(dirpath, names):
     dst_root = _CURRENT_DST[0]
     skipped = set()
     for n in names:
-        if os.path.normcase(os.path.join(rel, n)) not in GENERATED_REL:
+        if not _is_generated_rel(os.path.join(rel, n)):
             continue
         # 只有目标侧确实存在时才保护它
         if dst_root and os.path.exists(os.path.join(dst_root, rel, n)):

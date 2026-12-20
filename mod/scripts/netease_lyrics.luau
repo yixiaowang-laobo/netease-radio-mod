@@ -9,7 +9,7 @@
 --   所以中文只能走贴图）。
 -- 歌曲识别：每 0.15s 用 VISE::_GET_TEXT_LABEL 读 Custom Radio 写进游戏文字表的歌名/歌手标签
 --   （joaat("9900000+n" + "S"/"A")，n 每换一首 +1；见下方 probe_song 注释），
---   按「歌手 - 歌名」查 scripts/lib/netease_lyrics_library.luau；
+--   按「歌手 - 歌名」查 scripts/lib/netease_lyrics_index.luau（索引）+ netease_lyrics_sNN.luau（分片，按需 require）；
 --   歌名一变就重置计时，用 vise.time.clock()（墙钟/单调时钟，1:1 真实时间）画进度（不依赖任何后台进程）。
 --   进度同步：快进/快退已整体禁用（asi 补丁 seek_by 入口 ret），歌曲不会再被拖动；
 --   **切到网易云电台（离开 >= 3 秒）时插件会随机换一首新歌从头播**（asi 补丁 13：恢复块永远走
@@ -34,10 +34,13 @@
 -- 位置 / 大小：单独一个模块 `scripts/lib/netease_lyrics_settings.luau` 管（storage 持久化 +
 --   游戏「设置 → 显示（Display）标签页末尾」的「歌词」分区）；本脚本只读 cfg.font / cfg.right /
 --   cfg.bottom / cfg.offset / cfg.show。**没有 F8 面板**：大小和位置只在设置里调；
+--   **手柄调整模式（2026-12-19，键位不够的解法）**：长按 BACK（View 键）0.8 秒进入/退出，
+--   模式中 DPAD 上/下/左/右 = 移动歌词，LT = 缩小、RT = 放大字号，B = 退出；
+--   模式中屏蔽游戏控制（ADJUST_BLOCK）并弹一条游戏通知提示；进入时歌词关着会自动打开。
 --   键盘只有 INSERT 一个键（开关歌词），不改字号/位置。
 --   字号只是缩放预渲染的 46px 长条 PNG，放大到 1.4 以上会略微发虚。
 -- 长度：单行歌词最长不超过屏宽的 MAX_LINE_FRAC（超出的行自动缩小到刚好放下），避免长句铺满屏幕。
--- 数据：scripts/lib/netease_lyrics_library.luau 由 tools/lyrics_pregen.py 预生成（全部歌曲的时间轴 +
+-- 数据：scripts/lib/netease_lyrics_index.luau + netease_lyrics_sNN.luau 由 tools/lyrics_pregen.py 预生成（全部歌曲的时间轴 +
 --   每行宽度 + 分页 + 查表索引），换歌/换歌单后重新运行预生成（05-预生成歌词.bat / 同步歌单时自动跑）。
 -- 开关：当前电台是「网易云电台」（hash 0xF60CF1EA）**且电台轮盘打开时**（按住十字键左 / 键盘左方向键）
 --       按手柄 Y 或键盘 INSERT 打开/关闭；状态存 vise.storage 的 lyrics_on（默认开，跨会话记住）。
@@ -52,6 +55,50 @@ local PAUSE_STALL = 0.5         -- MISC::GET_GAME_TIMER 在墙钟上停走超过
 local LABEL_BUF_SIZE = 256      -- VISE::_GET_TEXT_LABEL 输出缓冲（最大 255 字节）
 local MAX_DT = 5.0              -- 单帧最多按这么多秒累加（防挂起后一次跳太远；卡顿不再吞时间）
 local KEY_REPEAT = 0.22         -- 按住 LT/RT 时每 0.22s 再调一档
+local ADJUST_HOLD = 0.8         -- 长按 BACK（View 键）这么久 = 进入/退出「歌词调整模式」
+local ADJUST_REPEAT = 0.12      -- 调整模式下按住方向键/扳机时每 0.12s 走一档
+local ADJUST_STICK_EXIT = 3.0   -- 调整模式下晃动左摇杆累计这么久 = 自动退出调整模式
+local ADJUST_STICK_ON = 0.45    -- 左摇杆超过这个幅度算「在动」（带一点滞回，避免抖）
+local ADJUST_STICK_OFF = 0.20   -- 低于这个幅度算回中（清累计）
+
+-- 歌词调整模式里要屏蔽的游戏控制（照抄 ui_kit_game 的 BLOCK，去掉 move——模式中车还能开）。
+-- 方向键/扳机在游戏里各有功能（手机 / 电台轮盘 / 角色轮 / 车灯 / 攻击…），不屏蔽的话调歌词会误触。
+local ADJUST_BLOCK = {
+    0x4CF871D0, -- phone
+    0x0F39B3D4, -- radar mode
+    0x972F8D1E, -- character wheel
+    0xE8342FF2, -- multiplayer info
+    0x580C4473, -- HUD special
+    0xF1301666, -- vehicle headlight
+    0xAC4BD4F1, -- wheel menu
+    0xD9D0E1C0, -- jump
+    0x8FFC75D6, -- sprint
+    0xCEFD9220, -- enter vehicle
+    0x07CE1E61, -- attack
+    0xF84FA74F, -- aim
+    0xB2F377E8, -- melee
+    0xE30CD707, -- reload
+    0xDE794E3E, -- cover
+    0xDB096B85, -- duck
+    0x06052D11, -- dive
+    0x7DCA9C75, -- talk
+    0xB73BCA77, -- context
+    0xF19BE385, -- context secondary
+    0x9469BE68, -- draw weapon
+    0xCEE12B50, -- special ability
+    0xD0842EDF, -- next weapon
+    0xF78D7337, -- previous weapon
+    0x7F8D09B8, -- next camera
+    0x9959A6F0, -- look behind
+    0xF8982F00, -- lock-on
+    0xF63A17F9, 0x26A18F47, 0x09A92B8B, -- lock-on options
+    0xF6BB7378, 0x424BD2D2, -- interact
+    0xFEFAB9B4, -- vehicle exit
+    0x63A0D258, -- horn
+    0x65D24C98, -- handbrake
+    0x22E0F7E7, 0x9785CE13, -- radio
+    0x889A626F, -- vehicle weapon
+}
 
 -- 「位置 / 大小」设置单独一个模块：负责 storage 持久化 + 游戏「设置 → 显示」里的「歌词」分区。
 -- 这里只读它的 cfg.font / cfg.right / cfg.bottom / cfg.offset / cfg.show。
@@ -84,12 +131,19 @@ local NEXT_ALPHA = 0.52
 local UPCOMING_ALPHA = 0.46
 local PLACEHOLDER_ALPHA = 0.62
 
--- 预生成的歌词库（全部歌曲打成一个模块）；没生成过/生成失败时为 nil
+-- 预生成的歌词库（分片 + 索引）：索引模块小（~100KB），每首歌的歌词行按需 require 所在分片
+-- （netease_lyrics_sNN.luau，每片 120 首）。旧版单个 2.3MB 的 netease_lyrics_library.luau 在
+-- VISE 里 require 失败（日志 library missing），所以拆开；这里保留旧库兜底。
 local lib = nil
 do
-    local ok, mod = pcall(require, "netease_lyrics_library")
-    if ok and type(mod) == "table" and type(mod.index) == "table" and type(mod.entries) == "table" then
+    local ok, mod = pcall(require, "netease_lyrics_index")
+    if ok and type(mod) == "table" and type(mod.index) == "table" then
         lib = mod
+    else
+        local ok2, mod2 = pcall(require, "netease_lyrics_library")
+        if ok2 and type(mod2) == "table" and type(mod2.index) == "table" and type(mod2.entries) == "table" then
+            lib = mod2
+        end
     end
 end
 
@@ -113,6 +167,20 @@ local state = {
     font_dir = 0,       -- LT/RT 当前按住方向（-1 减慢 / +1 加快 / 0 无）
     font_at = 0.0,      -- 上次调 LT/RT 的时间（按住时按 KEY_REPEAT 重复）
     toggle_at = 0.0,    -- 上次开关歌词的时间（Y / INSERT 的 0.3s 防抖）
+    adjust_on = false,  -- 歌词调整模式（长按 BACK 切换）：方向键移动、LT/RT 缩放字号、B 退出
+    back_down = false,  -- BACK 当前是否按住
+    back_at = 0.0,      -- BACK 这次按下的开始时间
+    back_fired = false, -- 这次长按已经切换过模式（防止一直按住反复切）
+    adj_at = 0.0,       -- 调整模式下上次走档的时间（按住重复）
+    adj_key = nil,      -- 调整模式下当前按住的键（换键立刻走一档）
+    adj_stick_s = 0.0,  -- 调整模式下左摇杆累计晃动秒数（到 ADJUST_STICK_EXIT 自动退出）
+    now = 0.0,          -- 本帧的 vise.time.clock（绘制下一首提示用）
+    next_sel = nil,     -- 已排好的下一首在歌单库里的下标（nil = 还没排）
+    next_png_path = nil, -- 「下一首：…」提示条 PNG（scripts/ 相对路径）
+    next_png_w = 0,     -- 提示条 PNG 像素宽（按高 64 缩放）
+    now_png_path = nil, -- 「正在播放：…」提示条 PNG（当前歌，scripts/ 相对路径）
+    now_png_w = 0,      -- 正在播放条 PNG 像素宽
+    next_at = -1.0,     -- 换歌时间（提示显示到 next_at + NEXT_HINT_SECS）
     draw_fail = false,
     hud_err = false,
     lib_missing = false,
@@ -192,19 +260,195 @@ local function read_label(label)
     return "", n
 end
 
+-- 分片缓存：shard_no -> 分片表 / false（加载失败，别反复 require）
+local shard_cache = {}
+local shard_warned = false
+
+local function load_shard(sh)
+    local m = shard_cache[sh]
+    if m ~= nil then
+        return m
+    end
+    local ok, mod = pcall(require, string.format("netease_lyrics_s%02d", sh))
+    if ok and type(mod) == "table" then
+        m = mod
+    else
+        m = false
+        if not shard_warned then
+            shard_warned = true
+            pcall(vise.log, "[netease-lyrics] shard " .. tostring(sh) .. " load failed: " .. tostring(mod))
+        end
+    end
+    shard_cache[sh] = m
+    return m
+end
+
+-- 歌词行在库里压成一个字符串 "t,row,w;t,row,w;..."，查到时解析成数组（只解析当前这首）
+local function parse_lines(str)
+    local out = {}
+    if type(str) ~= "string" then
+        return out
+    end
+    for part in string.gmatch(str, "([^;]+)") do
+        local t, r, w = string.match(part, "([^,]+),([^,]+),([^,]+)")
+        if t ~= nil then
+            out[#out + 1] = { tonumber(t) or 0, tonumber(r) or 0, tonumber(w) or 0 }
+        end
+    end
+    return out
+end
+
 local function lookup(key)
-    if lib == nil or type(lib.index) ~= "table" or type(lib.entries) ~= "table" then
+    if lib == nil or type(lib.index) ~= "table" then
         return nil, 0
     end
-    local idx = lib.index[key]
-    if type(idx) ~= "number" then
+    local code = lib.index[key]
+    if type(code) ~= "number" then
         return nil, 0
     end
-    local ent = lib.entries[idx]
+    local ent = nil
+    if type(lib.entries) == "table" then
+        ent = lib.entries[code]          -- 旧版单文件库（1-based）
+    else
+        local sh = math.floor(code / 1000)
+        local idx = (code % 1000) + 1    -- 分片内 1-based
+        local mod = load_shard(sh)
+        if mod ~= false then
+            ent = mod[idx]
+        end
+    end
     if type(ent) ~= "table" then
         return nil, 0
     end
-    return ent, idx
+    if type(ent.lines) == "string" then
+        ent.lines = parse_lines(ent.lines)
+    end
+    return ent, code
+end
+
+-- ---------------------------------------------------------------------------
+-- 下一首（队列 + 提示）：插件补丁 15 的钩子 B 在「正常切下一首」（自动播完 / B 下一首）时会读
+-- VISE storage 的 next_request（文件名）并优先播它 → 我们排的下一首 = 实际会播的下一首，
+-- 提示就不会和随机播放对不上。换歌时随机挑一首（≠ 当前、≠ 上一首排的），写 next_request，
+-- 并在 Now Playing 卡片下方显示「下一首：…」小长条 PNG（lyrics_pregen 预生成）。
+local plib = { songs = {} }
+do
+    local ok, mod = pcall(require, "netease_playlist")
+    if ok and type(mod) == "table" and type(mod.songs) == "table" then
+        plib = mod
+    end
+end
+local next_png = {}
+do
+    local ok, mod = pcall(require, "netease_next_png")
+    if ok and type(mod) == "table" then
+        next_png = mod
+    end
+end
+local now_png = {}
+do
+    local ok, mod = pcall(require, "netease_now_png")
+    if ok and type(mod) == "table" then
+        now_png = mod
+    end
+end
+local _seed = 12345
+do
+    local ok, t = pcall(function() return os.time() end)
+    if ok and type(t) == "number" then
+        _seed = (t % 2147483647) + 17
+    end
+end
+pcall(math.randomseed, _seed)
+pcall(vise.storage.set, "next_request", "")   -- 清掉上次会话残留的队列
+
+local NEXT_HINT_SECS = 4.0      -- 提示显示多久（和 Now Playing 卡片 now_playing_seconds 一致）
+local NEXT_PNG_H = 64           -- 提示条 PNG 的像素高
+local CARD_X = 0.0165           -- radio.ini now_playing_x
+local CARD_BOTTOM = 0.695       -- radio.ini now_playing_y（卡片底边）
+
+-- 镜像插件的 cut_text：歌名/歌手超过 24 个字符会截断 + "..."（radio.ini song_max_chars=24），
+-- 歌词脚本拿到的 state.key 是截断后的（如 "Little Mix / Charlie Put... - Oops"），
+-- 而歌单库是完整标签 → 不按截断形式比就找不到当前歌，可能把当前歌自己排成「下一首」。
+local function cut24(str)
+    local s = tostring(str or "")
+    local chars, i, n = 0, 1, #s
+    while i <= n do
+        local b = string.byte(s, i)
+        if b < 0x80 or b >= 0xC0 then
+            if chars == 24 then
+                local out = s:sub(1, i - 1)
+                out = out:gsub("%s+$", "")
+                return out .. "..."
+            end
+            chars = chars + 1
+        end
+        i = i + 1
+    end
+    return s
+end
+
+local function pick_next(now)
+    local songs = plib.songs or {}
+    local n = #songs
+    if n == 0 then
+        state.next_sel = nil
+        state.next_png_path = nil
+        return
+    end
+    local cur_idx = nil
+    if state.key ~= nil then
+        for i = 1, n do
+            local s = songs[i]
+            local a = tostring(s.a or "")
+            local t = tostring(s.t or "")
+            local k = a ~= "" and (a .. " - " .. t) or t
+            local k2 = a ~= "" and (cut24(a) .. " - " .. cut24(t)) or cut24(t)
+            if k == state.key or k2 == state.key then
+                cur_idx = i
+                break
+            end
+        end
+    end
+    -- 当前歌的「正在播放」条（和下一首提示叠成一组；找不到就只画下一首）
+    state.now_png_path = nil
+    state.now_png_w = 0
+    if cur_idx ~= nil then
+        local cs = songs[cur_idx]
+        local cfn = tostring(cs and cs.f or "")
+        local crec = now_png[cfn]
+        if type(crec) == "table" and type(crec[1]) == "string" then
+            state.now_png_path = crec[1]
+            state.now_png_w = tonumber(crec[2]) or 600
+        end
+    end
+    local idx = nil
+    for _ = 1, 10 do
+        local r = math.random(1, n)
+        if r ~= cur_idx and r ~= state.next_sel then
+            idx = r
+            break
+        end
+    end
+    if idx == nil then
+        idx = math.random(1, n)
+    end
+    state.next_sel = idx
+    local s = songs[idx]
+    local fn = tostring(s.f or "")
+    if fn ~= "" then
+        pcall(vise.storage.set, "next_request", fn)
+    end
+    local rec = next_png[fn]
+    if type(rec) == "table" and type(rec[1]) == "string" then
+        state.next_png_path = rec[1]
+        state.next_png_w = tonumber(rec[2]) or 600
+        state.next_at = now
+    else
+        state.next_png_path = nil
+        state.next_at = -1.0
+    end
+    pcall(vise.log, "[netease-lyrics] next -> " .. fn)
 end
 
 -- ---------------------------------------------------------------------------
@@ -355,6 +599,8 @@ local function probe_song()
             cfg.offset = 0.0
         end
     end
+    state.next_sel = nil
+    pick_next(state.now or 0.0)
     state.entry, state.entry_idx = lookup(key)
     if state.entry ~= nil then
         pcall(vise.log, "[netease-lyrics] song: " .. key .. " -> entry " .. tostring(state.entry_idx)
@@ -383,6 +629,7 @@ vise.on_tick(function(dt)
         local d = (type(dt) == "number" and dt > 0 and dt < 0.5) and dt or (1.0 / 60.0)
         now = (state.last_clock or 0.0) + d
     end
+    state.now = now
     local dt_real = now - (state.last_clock or now)
     state.last_clock = now
     if dt_real < 0 then
@@ -442,7 +689,7 @@ vise.on_tick(function(dt)
     -- 加 0.3s 防抖：手柄 Y 和 INSERT 在同一帧被读到、或某版本 just_pressed 不严格去重时，
     -- 不至于连翻两次（翻两次等于没按）。
     local toggled = false
-    if state.on_custom and wheel_open() then
+    if state.on_custom and not state.adjust_on and wheel_open() then
         local hit = false
         local ok_y, y = pcall(vise.input.pad_just_pressed, "Y")
         if ok_y and y then
@@ -467,13 +714,138 @@ vise.on_tick(function(dt)
         pcall(vise.log, "[netease-lyrics] toggle -> " .. (cfg.show and "on" or "off"))
     end
 
+    -- 歌词调整模式（手柄按键不够用的办法：长按 BACK 0.8s 进入/退出，模式里复用方向键 + LT/RT + B）：
+    --   DPAD 上/下/左/右 = 移动歌词（bottom / right），LT = 缩小、RT = 放大字号，B = 退出。
+    --   进入时若歌词是关的，顺手打开（不然看不到调整效果）。
+    --   ⚠ 模式中把 LT/RT 从「速度偏移」拿过来做字号（下面的偏移微调条件带 not state.adjust_on）。
+    do
+        local ok_b, back = pcall(vise.input.pad_is_down, "BACK")
+        local down = ok_b and back == true
+        if down then
+            if not state.back_down then
+                state.back_down = true
+                state.back_at = now
+                state.back_fired = false
+            elseif not state.back_fired and (now - (state.back_at or now)) >= ADJUST_HOLD then
+                state.back_fired = true
+                -- 退出随时可以；进入必须「打开电台轮盘」（按住十字键左 / 左方向键）+ 网易云电台
+                local allow = state.adjust_on or (state.on_custom and wheel_open())
+                if allow then
+                    state.adjust_on = not state.adjust_on
+                    state.adj_key = nil
+                    state.adj_stick_s = 0.0
+                    if state.adjust_on and not cfg.show then
+                        if type(cfg.set_show) == "function" then
+                            pcall(cfg.set_show, true)
+                        else
+                            cfg.show = true
+                        end
+                    end
+                    pcall(vise.log, "[netease-lyrics] adjust mode -> " .. (state.adjust_on and "on" or "off"))
+                    pcall(vise.gameui.notice, "tip", "", state.adjust_on
+                        and "歌词调整：方向键移动 · LT 缩小 / RT 放大 · B 退出 · 晃左摇杆自动退出"
+                        or "歌词调整结束", nil, state.adjust_on and 6 or 2)
+                else
+                    state.back_fired = true
+                    pcall(vise.log, "[netease-lyrics] adjust mode ignored (radio not playing)")
+                end
+            end
+        else
+            state.back_down = false
+            state.back_fired = false
+        end
+    end
+
+    if state.adjust_on then
+        -- 屏蔽游戏控制（方向键/扳机在游戏里各有功能，不屏蔽会误触）
+        for _, h in ipairs(ADJUST_BLOCK) do
+            pcall(vise.native.call, "PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, h, false)
+        end
+        local ok_exit, exit_b = pcall(vise.input.pad_just_pressed, "B")
+        if ok_exit and exit_b then
+            state.adjust_on = false
+            state.adj_key = nil
+            state.adj_stick_s = 0.0
+            pcall(vise.log, "[netease-lyrics] adjust mode -> off (B)")
+            pcall(vise.gameui.notice, "tip", "", "歌词调整结束", nil, 2)
+        elseif not state.on_custom then
+            -- 电台关了 / 切走：调整模式自动退出（调节歌词只在网易云电台有效）
+            state.adjust_on = false
+            state.adj_key = nil
+            state.adj_stick_s = 0.0
+            pcall(vise.log, "[netease-lyrics] adjust mode -> off (radio not playing)")
+        else
+            -- 晃左摇杆累计几秒 → 自动退出调整模式（继续正常开车）
+            do
+                local okx, lx = pcall(vise.input.pad_axis, "LX")
+                local oky, ly = pcall(vise.input.pad_axis, "LY")
+                local ax = (okx and type(lx) == "number") and math.abs(lx) or 0.0
+                local ay = (oky and type(ly) == "number") and math.abs(ly) or 0.0
+                local mag = math.max(ax, ay)
+                if mag >= ADJUST_STICK_ON then
+                    state.adj_stick_s = (state.adj_stick_s or 0.0) + dt_real
+                elseif mag <= ADJUST_STICK_OFF then
+                    state.adj_stick_s = 0.0
+                end
+            end
+            if (state.adj_stick_s or 0.0) >= ADJUST_STICK_EXIT then
+                state.adjust_on = false
+                state.adj_key = nil
+                state.adj_stick_s = 0.0
+                pcall(vise.log, "[netease-lyrics] adjust mode -> off (left stick)")
+                pcall(vise.gameui.notice, "tip", "", "歌词调整结束", nil, 2)
+            else
+            local ok_u, u = pcall(vise.input.pad_is_down, "DPAD_UP")
+            local ok_d, d = pcall(vise.input.pad_is_down, "DPAD_DOWN")
+            local ok_l, l = pcall(vise.input.pad_is_down, "DPAD_LEFT")
+            local ok_r, r = pcall(vise.input.pad_is_down, "DPAD_RIGHT")
+            local ok_t, lt = pcall(vise.input.pad_is_down, "LT")
+            local ok_rt, rt = pcall(vise.input.pad_is_down, "RT")
+            local key = nil
+            if ok_u and u then
+                key = "up"
+            elseif ok_d and d then
+                key = "down"
+            elseif ok_l and l then
+                key = "left"
+            elseif ok_r and r then
+                key = "right"
+            elseif ok_t and lt then
+                key = "lt"
+            elseif ok_rt and rt then
+                key = "rt"
+            end
+            if key ~= nil then
+                local fire = (key ~= state.adj_key) or (now - (state.adj_at or 0.0) >= ADJUST_REPEAT)
+                if fire and type(cfg.step) == "function" then
+                    state.adj_at = now
+                    if key == "up" then
+                        pcall(cfg.step, "bottom", -1)     -- 上移
+                    elseif key == "down" then
+                        pcall(cfg.step, "bottom", 1)      -- 下移
+                    elseif key == "left" then
+                        pcall(cfg.step, "right", 1)       -- 左移（右留白变大）
+                    elseif key == "right" then
+                        pcall(cfg.step, "right", -1)      -- 右移（右留白变小）
+                    elseif key == "lt" then
+                        pcall(cfg.step, "font", -1)       -- 缩小
+                    elseif key == "rt" then
+                        pcall(cfg.step, "font", 1)        -- 放大
+                    end
+                end
+            end
+                state.adj_key = key
+            end
+        end
+    end
+
     -- 歌词速度微调：呼出电台轮盘（按住十字键左）时 RT = 加快歌词、LT = 减慢歌词；
     -- 每档 ±cfg.OFFSET_STEP 秒，按住每 KEY_REPEAT 秒再调一档；
     -- 偏移量**只对当前这首歌有效**（不写 storage，换歌时 probe_song 会调 cfg.reset_offset 清零）。
     -- 只在网易云电台 + 轮盘打开时生效（和左侧控制面板的「加快歌词 RT / 减慢歌词 LT」两行对应）。
     do
         local dir = 0
-        if state.on_custom and wheel_open() then
+        if state.on_custom and not state.adjust_on and wheel_open() then
             local okr, rt = pcall(vise.input.pad_is_down, "RT")
             local okl, lt = pcall(vise.input.pad_is_down, "LT")
             if okr and rt then
@@ -535,6 +907,10 @@ vise.on_tick(function(dt)
     -- 只在网易云电台且游戏未暂停时累加歌曲时间（切走时冻结）。
     if not state.paused and state.on_custom then
         state.t = state.t + dt_real
+    end
+    -- 热重载 / 首次识别后还没排下一首：补排一次（不等换歌）
+    if state.on_custom and state.key ~= nil and state.next_sel == nil then
+        pick_next(now)
     end
 end)
 
@@ -852,12 +1228,90 @@ local function draw_lyrics()
     end
 end
 
+-- 插件「网易云电台控制」面板（overlay 的 controls 卡片）几何，镜像 src/radio_hud.hpp 的 layout()：
+--   ctl_px = max(12, round(0.02*sh))；em ≈ 1.24*ctl_px；pad = 0.75em；head_h ≈ 1.28*ctl_px*1.24；
+--   row = 1.78em；共 9 行（播放/暂停、下一首、上一首、加快歌词、减慢歌词、音量加、音量减、
+--   打开歌单、长按调整歌词）；面板底边 = 0.955*sh → 顶边 = 0.955*sh - panel_h。
+--   （之前写死 0.528*sh 在 1580x990 下比面板顶边 0.485*sh 低 → 提示块压在面板上。）
+local function panel_top(sh)
+    local ctl_px = math.max(12, math.floor(0.02 * sh + 0.5))
+    local em = ctl_px * 1.24
+    local pad = em * 0.75
+    local head_h = ctl_px * 1.28 * 1.24
+    local row = em * 1.78
+    local panel_h = head_h + pad * 1.55 + row * 9 + pad * 0.55
+    return sh * 0.955 - panel_h
+end
+
+-- 正在播放 + 下一首 提示块：
+--   · 轮盘关闭时：换歌后显示 NEXT_HINT_SECS 秒（末尾 0.5s 淡出），位置在原来「播放中」卡片下方；
+--   · 按住左键打开轮盘时：提示块画在控制面板上方（按分辨率算面板顶边）、常显
+--     （这样轮盘打开时也能看到当前歌 + 下一首，且不会和面板叠在一起）。
+local function draw_hints()
+    if not state.on_custom or state.paused then
+        return
+    end
+    local okv, sw, sh = pcall(vise.ui.viewport_size)
+    if not okv or type(sw) ~= "number" or type(sh) ~= "number" or sw <= 0 or sh <= 0 then
+        return
+    end
+    local h = sh * 0.036
+    local pad = sh * 0.005
+    local gap = sh * 0.004
+    local block_h = (h + pad * 2) * 2 + gap
+    local a = 1.0
+    local top = 0.0
+    if wheel_open() then
+        -- 面板顶边按分辨率算（panel_top），提示块贴在面板上方留 1.2% 间距
+        top = panel_top(sh) - sh * 0.012 - block_h
+        if top < sh * 0.08 then
+            top = sh * 0.08
+        end
+    else
+        local age = (state.now or 0.0) - (state.next_at or -1.0)
+        if age < 0 or age > NEXT_HINT_SECS then
+            return
+        end
+        a = math.min(1.0, (NEXT_HINT_SECS - age) / 0.5)
+        if a <= 0 then
+            return
+        end
+        -- 下一首条保持在原来卡片下方（CARD_BOTTOM + 0.006）；正在播放条叠在它上面
+        top = sh * CARD_BOTTOM + sh * 0.006 - (h + pad * 2 + gap)
+    end
+    if state.now_png_path == nil and state.next_png_path == nil then
+        return
+    end
+    local x = sw * CARD_X
+    local y = top
+    local function strip(path, wpx)
+        if path == nil then
+            return
+        end
+        local w = h * ((tonumber(wpx) or 600) / NEXT_PNG_H)
+        local max_w = sw - x - sw * 0.02      -- 兜底：不超出屏幕右边（PNG 侧已截断到 ≤700px）
+        if w > max_w then
+            w = max_w
+        end
+        draw_rect(x, y, w + pad * 0.6, h + pad * 2, 0.09, 0.085, 0.145, 0.86 * a, 0)
+        draw_img(path, x + pad * 0.3, y + pad, w, h, 1, 1, 1, a)
+        y = y + h + pad * 2 + gap
+    end
+    strip(state.now_png_path, state.now_png_w)
+    strip(state.next_png_path, state.next_png_w)
+end
+
 pcall(function()
     vise.ui.on_hud(function()
         local ok, err = pcall(draw_lyrics)
         if not ok and not state.hud_err then
             state.hud_err = true
             pcall(vise.log, "[netease-lyrics] hud error: " .. tostring(err))
+        end
+        local ok2, err2 = pcall(draw_hints)
+        if not ok2 and not state.hud_err then
+            state.hud_err = true
+            pcall(vise.log, "[netease-lyrics] hint error: " .. tostring(err2))
         end
     end)
 end)

@@ -352,8 +352,10 @@ def main():
             fails.append("根目录唯一 bat 应为 网易云电台.bat，实际 %s" % os.path.basename(root_bats[0]))
         if len(profiles) < 2:
             fails.append("mod/profiles 缺失（VISE 运行时必需）: 只有 %d 个" % len(profiles))
-        if not lib_placeholder:
-            fails.append("netease_lyrics_library.luau 占位缺失")
+        for ph in ("netease_lyrics_library.luau", "netease_lyrics_index.luau",
+                   "netease_cjk_font.luau", "netease_next_png.luau", "netease_now_png.luau"):
+            if not any(n.endswith("/lib/" + ph) for n in names):
+                fails.append("%s 占位缺失" % ph)
 
         # 包内 SHA256SUMS 与包内文件：缺 0 / 多 0 / 不符 0
         pref = top + "/"

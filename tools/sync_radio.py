@@ -32,6 +32,7 @@ paths.larpExe 所在目录）+ config.json 的 game_radio.music_dir；两个 run
     python sync_radio.py --wipe         # 清空歌曲池（直接删本地音频文件，不保留 removed-music）
 """
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -173,7 +174,7 @@ def _run_lyrics_pregen(dirs, log):
         env = dict(os.environ)
         env["PYTHONIOENCODING"] = "utf-8"
         r = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=1800, env=env)
+                           encoding="utf-8", errors="replace", timeout=7200, env=env)
         tail = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
         log.info("歌词预生成：%s", tail[-1] if tail else ("退出码 %s" % r.returncode))
         if r.returncode != 0 and (r.stderr or "").strip():
@@ -609,6 +610,215 @@ def save_state(st):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(st, f, ensure_ascii=False, indent=1)
     os.replace(tmp, STATE_PATH)
+    write_playlist_lib(st)
+
+
+# 游戏内歌单页读的数据文件（由本模块在每次 save_state 后重写，见 write_playlist_lib）
+PLAYLIST_LIB_REL = os.path.join("scripts", "lib", "netease_playlist.luau")
+_PLAYLIST_SRC_ORDER = ("netease", "qq", "kugou", "local", "other")
+_PLAYLIST_SRC_NAME = {"netease": "网易云", "qq": "QQ", "kugou": "酷狗", "local": "本地", "other": "其他"}
+
+
+def _playlist_source(key):
+    """状态 key → 来源代号（和 panel._song_source 一致）：纯数字=网易云；qq:/kg:/file: 前缀；其余 other。"""
+    k = str(key or "")
+    if k.startswith("qq:"):
+        return "qq"
+    if k.startswith("kg:"):
+        return "kugou"
+    if k.startswith("file:"):
+        return "local"
+    if k.isdigit():
+        return "netease"
+    return "other"
+
+
+def _luau_str(s):
+    """Python 字符串 → Lua 字符串字面量（JSON 转义和 Lua 兼容；残留 \\uXXXX 不是 Lua 语法，兜底换空格）。"""
+    out = json.dumps(str(s or ""), ensure_ascii=False)
+    return re.sub(r"\\u[0-9a-fA-F]{4}", " ", out)
+
+
+def _ascii_display(text):
+    """歌单页显示用的 ASCII 文本：ui_kit 的游戏字体没有中文字形（中文全显示成 ?）。
+    中文按拼音转写（pypinyin；没装就丢掉非 ASCII），英文/数字原样保留。"""
+    s = str(text or "")
+    if not s or all(ord(c) < 128 for c in s):
+        return s
+    try:
+        from pypinyin import lazy_pinyin
+        parts = lazy_pinyin(s)
+    except Exception:
+        parts = list(s)
+    out = []
+    for part in parts:
+        for ch in part:
+            o = ord(ch)
+            if o < 32 or o == 127:
+                out.append(" ")
+            elif o < 128:
+                out.append(ch)
+            elif o >= 0x4E00 and o <= 0x9FFF:
+                out.append(ch)  # 没装 pypinyin 时保留中文原样（仍会显示 ?，但至少不丢歌）
+    txt = " ".join("".join(out).split())
+    return txt or "Track"
+
+
+# 歌单页中文字形图集（ui_kit_draw.luau 在游戏字体缺字形时回退用它画中文）
+CJK_CELL = 40              # 每个字在 40x40 格子里居中
+CJK_EM = 34                # PIL 渲染字号
+CJK_COLS = 51              # 51x51 = 2601 个格子（2040x2040 像素）
+CJK_UI_CHARS = "全部网易云酷狗本地歌单首页播放关闭上一页下下一页来源选择返回正在空未知暂无歌曲按确认操作列表加载中请稍候切换筛选左右翻页第共首"
+
+
+def _find_cjk_font():
+    windir = os.environ.get("WINDIR") or r"C://Windows"
+    for name in ("msyhbd.ttc", "msyh.ttc", "simhei.ttf"):
+        fp = os.path.join(windir, "Fonts", name)
+        if os.path.isfile(fp):
+            return fp
+    return None
+
+
+def write_cjk_atlas(st):
+    """生成歌单页中文字形图集（PNG + glyph 表）到 <runner>/scripts/lib：
+       netease_cjk_atlas.png / netease_cjk_font.luau
+    ui_kit_draw.luau 在游戏字体缺字形时用它回退画中文（VISE 的游戏字体图集 / load_font 都只有拉丁字形）。
+    charset 没变就复用已有文件（按 charset hash 判断）。失败 / 没装 Pillow 返回 0（歌单页退回拼音 d 字段）。
+    """
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except Exception:
+        return 0
+    try:
+        if os.path.basename(STATE_PATH) != STATE_NAME:
+            return 0
+        runner = os.path.dirname(STATE_PATH)
+        lib_dir = os.path.join(runner, "scripts", "lib")
+        if not os.path.isdir(lib_dir):
+            return 0
+        tracks = (st or {}).get("tracks") or {}
+        chars = set(CJK_UI_CHARS)
+        for _, it in tracks.items():
+            it = it or {}
+            for k in ("title", "artists"):
+                for ch in str(it.get(k) or ""):
+                    if ord(ch) > 127:
+                        chars.add(ch)
+        chars = sorted(chars)
+        sig = hashlib.sha1("".join(chars).encode("utf-8")).hexdigest()[:12]
+        font_path = os.path.join(lib_dir, "netease_cjk_font.luau")
+        png_path = os.path.join(lib_dir, "netease_cjk_atlas.png")
+        if os.path.isfile(font_path) and os.path.isfile(png_path):
+            try:
+                with open(font_path, "r", encoding="utf-8", errors="replace") as f:
+                    head = f.read(200)
+                if ("charset: " + sig) in head:
+                    return len(chars)
+            except Exception:
+                pass
+        fp = _find_cjk_font()
+        if not fp:
+            return 0
+        max_chars = CJK_COLS * CJK_COLS
+        if len(chars) > max_chars:
+            chars = chars[:max_chars]
+        font = ImageFont.truetype(fp, CJK_EM)
+        side = CJK_COLS * CJK_CELL
+        img = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+        dr = ImageDraw.Draw(img)
+        glyphs = []
+        for i, ch in enumerate(chars):
+            cx = (i % CJK_COLS) * CJK_CELL
+            cy = (i // CJK_COLS) * CJK_CELL
+            try:
+                bbox = font.getbbox(ch)
+                w = bbox[2] - bbox[0]
+                h = bbox[3] - bbox[1]
+                ox = cx + (CJK_CELL - w) // 2 - bbox[0]
+                oy = cy + (CJK_CELL - h) // 2 - bbox[1]
+                dr.text((ox, oy), ch, font=font, fill=(255, 255, 255, 255))
+            except Exception:
+                pass
+            glyphs.append((ord(ch), cx, cy, CJK_CELL, CJK_CELL, 0, CJK_CELL))
+        tmp_png = png_path + ".tmp"
+        img.save(tmp_png, "PNG", compress_level=6)
+        os.replace(tmp_png, png_path)
+        gtxt = ", ".join("%d, %d, %d, %d, %d, %d, %d" % g for g in glyphs)
+        text = (
+            "-- generated by tools/sync_radio.py; do not edit by hand\n"
+            "-- charset: %s | chars: %d | font: %s\n"
+            "return {\n"
+            '  file = "lib/netease_cjk_atlas.png",\n'
+            '  name = "netease_cjk_atlas",\n'
+            "  width = %d, height = %d, size = %d, pad = -4,\n"
+            "  glyphs = { %s },\n"
+            "}\n"
+        ) % (sig, len(chars), os.path.basename(fp), side, side, CJK_CELL, gtxt)
+        tmp = font_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        os.replace(tmp, font_path)
+        return len(chars)
+    except Exception:
+        return 0
+
+
+def write_playlist_lib(st):
+    """把当前歌曲池写成 <runner>/scripts/lib/netease_playlist.luau（游戏内歌单页 require 它）。
+
+    调用时机：save_state() 每次写盘后（同步 / 删歌 / 清空 / 手动拖歌后重新读取都走这里）。
+    不写任何失败路径：异常吞掉返回 0，绝不让歌单页的生成拖垮同步。
+    state 还是老的 tools/sync_state.json（没找到 runner）或 runner 里还没部署 Mod 时跳过。
+    """
+    try:
+        if os.path.basename(STATE_PATH) != STATE_NAME:
+            return 0
+        runner = os.path.dirname(STATE_PATH)
+        lib_dir = os.path.join(runner, "scripts", "lib")
+        if not os.path.isdir(lib_dir):
+            return 0
+        tracks = (st or {}).get("tracks") or {}
+        rows = []
+        for key, it in tracks.items():
+            it = it or {}
+            title = str(it.get("title") or "").strip()
+            if not title:
+                fn = str(it.get("file") or "")
+                title = os.path.splitext(os.path.basename(fn))[0]
+            artists = str(it.get("artists") or "").strip()
+            fn = str(it.get("file") or "")
+            rows.append((float(it.get("ts") or 0), title, artists, _playlist_source(key), fn))
+        rows.sort(key=lambda r: r[0])
+        counts = {}
+        lines = []
+        for _, title, artists, src, fn in rows:
+            counts[src] = counts.get(src, 0) + 1
+            # d = 游戏内显示名（ASCII/拼音；游戏字体没有中文，直接显示中文会全是 ?）
+            disp = title if artists == "" else (title + " - " + artists if title else artists)
+            disp = _ascii_display(disp)
+            lines.append("    { t = %s, a = %s, d = %s, s = %s, f = %s }," % (
+                _luau_str(title), _luau_str(artists), _luau_str(disp), _luau_str(src), _luau_str(fn)))
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        summary = " / ".join("%s %d" % (_PLAYLIST_SRC_NAME[k], counts.get(k, 0)) for k in _PLAYLIST_SRC_ORDER)
+        text = (
+            "-- generated by tools/sync_radio.py; do not edit by hand\n"
+            "-- 预生成: %s | 歌曲 %d 首（%s）\n"
+            "return {\n"
+            "  count = %d,\n"
+            "  songs = {\n%s%s\n"
+            "  },\n"
+            "}\n"
+        ) % (stamp, len(rows), summary, len(rows), "\n".join(lines), "\n" if lines else "")
+        target = os.path.join(runner, PLAYLIST_LIB_REL)
+        tmp = target + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        os.replace(tmp, target)
+        write_cjk_atlas(st)
+        return len(rows)
+    except Exception:
+        return 0
 
 
 # ---------------------------------------------------------------------- 文件名 / 标签
