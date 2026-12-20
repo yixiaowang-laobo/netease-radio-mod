@@ -25,13 +25,22 @@ QUALITY_MAP = {
 
 
 def _qr_png(text):
-    """把文本渲染成二维码 PNG；qrcode 库不在依赖里时返回 None（调用方给链接兜底）。"""
+    """把文本渲染成二维码 PNG；优先用 qrcode 库，没装就用内置的纯 Python 编码器兜底。
+
+    以前 qrcode 没装就直接返回 None（面板只显示链接、没有二维码图）——老版本升级上来的
+    机器都缺 qrcode（pip 只在缺基础依赖时才跑），所以这里必须自带兜底。
+    """
     try:
         import qrcode
         img = qrcode.make(text)
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         return buf.getvalue()
+    except Exception:
+        pass
+    try:
+        from ..qr_mini import make_png
+        return make_png(text)
     except Exception:
         return None
 
@@ -131,6 +140,10 @@ class NetEaseSource(Source):
                 return {"status": "error", "message": "登录成功但读取账号失败"}
             return {"status": "success", "message": "登录成功", "account": acc,
                     "auth": {"cookie": ck, "uid": acc["uid"], "nickname": acc["nickname"]}}
+        if code == 8821:
+            # 账号级风控：手机确认了但服务端拒绝签发 MUSIC_U（换协议/UA 都绕不过）
+            return {"status": "error",
+                    "message": "网易云拦截了扫码登录（风控 8821）：请点「复用本机客户端登录」，或稍后再试"}
         return {"status": "error", "message": d.get("message") or ("未知状态 code=%s" % code)}
 
     # ---- 歌单 ----

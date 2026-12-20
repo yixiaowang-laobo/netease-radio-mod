@@ -19,6 +19,7 @@ import os
 import random
 import re
 import time
+import uuid
 from urllib.parse import unquote
 
 import requests
@@ -42,6 +43,8 @@ SOURCE_ID = "kugou"
 SALT_WEB = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt"
 SALT_A = "OIlwieks28dk2k092lksi2UIkp"
 SALT_SIGNKEY = "57ae12eb6890223e355ccfcb74edf70d"
+SALT_SIGNKEY_V6 = "185672dd44712f60bb1736df5a377e82"
+QR_APPID_CREATE = 1001   # 出码用 Android 型 appid（网页型 1014 签发的 token 在网关业务面受限）
 
 # 云歌单协议 RSA 公钥（1024 位，SPKI DER base64）
 RSA_PUBLIC_B64 = (
@@ -139,8 +142,8 @@ def _rsa_raw_hex(plain, n=None, e=None):
     return pow(m, e, n).to_bytes(k, "big").hex()
 
 
-def _rsa_pkcs1_hex(plain, n=None, e=None):
-    """RSAES-PKCS1-V1_5 加密 → 大写 hex。"""
+def _rsa_pkcs1_hex(plain, n=None, e=None, upper=True):
+    """RSAES-PKCS1-V1_5 加密 → hex（默认大写；设备注册接口要小写）。"""
     if n is None or e is None:
         n, e = _rsa_pub()
     k = (n.bit_length() + 7) // 8
@@ -154,7 +157,8 @@ def _rsa_pkcs1_hex(plain, n=None, e=None):
             ps.append(b)
     em = b"\x00\x02" + bytes(ps) + b"\x00" + plain
     c = pow(int.from_bytes(em, "big"), e, n)
-    return c.to_bytes(k, "big").hex().upper()
+    h = c.to_bytes(k, "big").hex()
+    return h.upper() if upper else h
 
 
 def _aes_cbc_encrypt(data, key, iv):
@@ -173,6 +177,23 @@ def _aes_cbc_decrypt(data, key, iv):
     d = c.update(data) + c.finalize()
     u = sympad.PKCS7(128).unpadder()
     return u.update(d) + u.finalize()
+
+
+def _kx_aes_seal(obj):
+    """设备注册用 AES 密封：随机 6 位短盐，AES-128-CBC(JSON) → base64；密钥派生自 md5(seed)。"""
+    alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+    seed = "".join(random.choice(alphabet) for _ in range(6))
+    digest = md5(seed)
+    key, iv = digest[:16].encode("utf-8"), digest[16:32].encode("utf-8")
+    pt = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return seed, base64.b64encode(_aes_cbc_encrypt(pt, key, iv)).decode("ascii")
+
+
+def _kx_aes_unseal(raw, seed):
+    """解开设备注册接口回传的 AES 密封应答（raw bytes）。"""
+    digest = md5(seed)
+    key, iv = digest[:16].encode("utf-8"), digest[16:32].encode("utf-8")
+    return json.loads(_aes_cbc_decrypt(raw, key, iv).decode("utf-8"))
 
 
 def _cookie_dict(text):
@@ -199,11 +220,18 @@ class KugouSource(Source):
     def __init__(self, cookie=""):
         self.http = requests.Session()
         self._cookies = _cookie_dict(cookie)
-        self._mid = self._cookies.get("mid") or self._cookies.get("KUGOU_API_MID") or md5(str(random.random()))
+        # 设备身份：GUID → mid（md5 转十进制大数）；dfid 由 /risk/v3/r_register_dev 注册得到。
+        # 酷狗把 token 和出码设备绑定，三者要持久化在登录态里（2026-12-20 修复 VIP 取流）。
+        self._guid = self._cookies.get("guid") or str(uuid.uuid4())
+        mid0 = str(self._cookies.get("mid") or self._cookies.get("KUGOU_API_MID") or "")
+        if not mid0.isdigit():
+            mid0 = str(int(md5(self._guid), 16))
+        self._mid = mid0
         self._dfid = self._cookies.get("dfid") or "-"
         self._meta_cache = {}
         self._list_index = {}
         self._qr_mid = ""
+        self._v5_status = None
         self._sync_cookie()
 
     # ---------------- cookie / 登录态 ----------------
@@ -217,23 +245,42 @@ class KugouSource(Source):
 
     def set_cookie(self, cookie):
         self._cookies = _cookie_dict(cookie)
-        if self._cookies.get("mid"):
-            self._mid = self._cookies["mid"]
+        if self._cookies.get("guid"):
+            self._guid = self._cookies["guid"]
+        if str(self._cookies.get("mid") or "").isdigit():
+            self._mid = str(self._cookies["mid"])
         if self._cookies.get("dfid"):
             self._dfid = self._cookies["dfid"]
         self._sync_cookie()
 
     def reset_login(self):
-        """开始新一轮扫码前清掉上一次的扫码会话（不动 accounts.json 里已保存的登录态）。"""
+        """开始新一轮扫码前清掉上一次的扫码会话（不动 accounts.json 里已保存的登录态），
+        并换一套新的设备身份（guid/mid/dfid 在 login_qr 里注册）。"""
         self._cookies = {}
         self._qr_mid = ""
+        self._guid = str(uuid.uuid4())
+        self._mid = str(int(md5(self._guid), 16))
+        self._dfid = "-"
         self._sync_cookie()
 
     @property
     def cookie(self):
         d = dict(self._cookies)
         d["mid"] = self._mid
+        d["guid"] = self._guid
+        d["dfid"] = self._dfid
         return _cookie_str(d)
+
+    @property
+    def vip_type(self):
+        try:
+            return int(self._cookies.get("vip_type") or 0)
+        except Exception:
+            return 0
+
+    @property
+    def vip_token(self):
+        return self._cookies.get("vip_token") or ""
 
     @property
     def userid(self):
@@ -389,12 +436,68 @@ class KugouSource(Source):
         raise SourceError("酷狗云歌单失败: %s" % (j.get("error") or j.get("errmsg") or ("error_code=%s" % ec)), KIND_OTHER)
 
     # ---------------- 登录 ----------------
+    def register_device(self, force=False):
+        """调 userservice /risk/v3/r_register_dev 注册设备，拿真实 dfid。
+
+        酷狗把 token 和出码时的设备（dfid/mid）绑定：没注册 dfid 就出码，拿到的 token 在取流
+        （/tracker/v5/url、/v6/priv_url）会撞 20028「本次请求需要验证」，云歌单撞 20017。
+        参考 MakcRe/KuGouMusicApi module/register_dev.js + dsh-music-player registerDevice。
+        """
+        if not force and self._dfid and self._dfid != "-":
+            return self._dfid
+        data_map = {
+            "availableRamSize": 4983533568, "availableRomSize": 48114719, "availableSDSize": 48114717,
+            "basebandVer": "", "batteryLevel": 100, "batteryStatus": 3, "brand": "Redmi",
+            "buildSerial": "unknown", "device": "marble", "imei": self._guid, "imsi": "",
+            "manufacturer": "Xiaomi", "uuid": self._guid,
+            "accelerometer": False, "accelerometerValue": "", "gravity": False, "gravityValue": "",
+            "gyroscope": False, "gyroscopeValue": "", "light": False, "lightValue": "",
+            "magnetic": False, "magneticValue": "", "orientation": False, "orientationValue": "",
+            "pressure": False, "pressureValue": "", "step_counter": False, "step_counterValue": "",
+            "temperature": False, "temperatureValue": "",
+        }
+        seed, body = _kx_aes_seal(data_map)
+        p = _rsa_pkcs1_hex(json.dumps({"aes": seed, "uid": self.userid or 0, "token": self.token or ""},
+                                      ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+                           upper=False)
+        ct = int(time.time())
+        params = {"dfid": self._dfid or "-", "mid": self._mid, "uuid": "-", "appid": APPID,
+                  "clientver": CLIENTVER, "clienttime": ct, "part": "1", "platid": "1", "p": p}
+        if self.token:
+            params["token"] = self.token
+        if self.userid:
+            params["userid"] = self.userid
+        params["signature"] = sign_android(params, body)
+        headers = {"dfid": self._dfid or "-", "clienttime": str(ct), "mid": self._mid,
+                   "kg-rc": "1", "kg-thash": "5d816a0", "kg-rec": "1",
+                   "kg-rf": "B9EDA08A64250DEFFBCADDEE00F8F25F",
+                   "User-Agent": UA_ANDROID, "Content-Type": "text/plain"}
+        try:
+            r = self.http.post("https://userservice.kugou.com/risk/v3/r_register_dev",
+                               params=params, data=body.encode("utf-8"), headers=headers, timeout=15)
+            j = _kx_aes_unseal(r.content, seed)
+        except Exception as e:
+            raise SourceError("酷狗设备注册失败: %r" % (e,), KIND_NETWORK)
+        dfid = ((j or {}).get("data") or {}).get("dfid") or ""
+        if j.get("status") != 1 or not dfid:
+            raise SourceError("酷狗设备注册失败（%s）" % (j.get("error") or j.get("status")), KIND_OTHER)
+        self._dfid = str(dfid)
+        self._cookies["dfid"] = self._dfid
+        self._cookies["mid"] = self._mid
+        self._cookies["guid"] = self._guid
+        self._sync_cookie()
+        return self._dfid
+
     def login_qr(self):
         try:
-            mid = md5(str(random.random()))
+            self.register_device()
+        except Exception:
+            pass  # 注册失败仍可出码（免费曲可用）；VIP 取流可能受限
+        try:
+            mid = self._mid
             self._qr_mid = mid
             p = self._base_params(mid=mid)
-            p.update({"appid": 1014, "type": 1, "plat": 4,
+            p.update({"appid": QR_APPID_CREATE, "type": 1, "plat": 4,
                       "qrcode_txt": "https://h5.kugou.com/apps/loginQRCode/html/index.html?appid=%d&" % APPID,
                       "srcappid": SRCAPPID})
             p["signature"] = sign_web(p)
@@ -420,12 +523,73 @@ class KugouSource(Source):
                 "url": "https://h5.kugou.com/apps/loginQRCode/html/index.html?qrcode=" + key,
                 "expires": 300, "_mid": mid}
 
+    def refresh_login_token(self):
+        """扫码成功后调 /v5/login_by_token：换标准作用域 token，并拿到 vip_type / vip_token / t1。
+
+        扫码拿到的只是登录 token；会员取流（v6）和会员状态判断要标准 token + vip_token。
+        失败返回 False（保留原 token），不影响登录。
+        """
+        if not self._logged_in():
+            return False
+        import string as _string
+
+        def _aes_hex(obj, key, iv):
+            pt = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            return _aes_cbc_encrypt(pt, key.encode("utf-8"), iv.encode("utf-8")).hex()
+
+        now_ms = int(time.time() * 1000)
+        p3 = _aes_hex({"clienttime": now_ms // 1000, "token": self.token},
+                      "90b8382a1bb4ccdcf063102053fd75b8", "f063102053fd75b8")
+        temp_key = "".join(random.choice(_string.ascii_lowercase + _string.digits)
+                           for _ in range(16))
+        enc_key = md5(temp_key)[:32]
+        enc_iv = enc_key[-16:]
+        params_str = _aes_hex({}, enc_key, enc_iv)
+        pk = _rsa_raw_hex(json.dumps({"clienttime_ms": now_ms, "key": temp_key},
+                                     separators=(",", ":")).encode("utf-8"))
+        body = {"dfid": self._dfid or "-", "p3": p3, "plat": 1, "t1": 0, "t2": 0,
+                "t3": "MCwwLDAsMCwwLDAsMCwwLDA=", "pk": pk, "params": params_str,
+                "userid": self.userid, "clienttime_ms": now_ms}
+        ct = int(time.time())
+        params = {"dfid": self._dfid or "-", "mid": self._mid, "uuid": "-", "appid": APPID,
+                  "clientver": CLIENTVER, "clienttime": ct, "token": self.token,
+                  "userid": self.userid}
+        ds = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+        params["signature"] = sign_android(params, ds)
+        headers = self._base_headers(ct=ct)
+        headers["Content-Type"] = "application/json"
+        try:
+            r = self.http.post("http://login.user.kugou.com/v5/login_by_token",
+                               params=params, data=ds.encode("utf-8"), headers=headers, timeout=15)
+            j = r.json()
+        except Exception:
+            return False
+        if j.get("status") != 1:
+            return False
+        d = j.get("data") or {}
+        secu = d.get("secu_params") or ""
+        if secu:
+            try:
+                obj = json.loads(_aes_cbc_decrypt(bytes.fromhex(secu), enc_key.encode("utf-8"),
+                                                  enc_iv.encode("utf-8")).decode("utf-8"))
+                if isinstance(obj, dict) and obj.get("token"):
+                    self._cookies["token"] = str(obj["token"])
+            except Exception:
+                pass
+        if d.get("vip_type") is not None:
+            self._cookies["vip_type"] = str(d.get("vip_type") or 0)
+        if d.get("vip_token"):
+            self._cookies["vip_token"] = str(d.get("vip_token"))
+        if d.get("t1"):
+            self._cookies["t1"] = str(d.get("t1"))
+        self._sync_cookie()
+        return True
+
     def login_poll(self, key):
         try:
             mid = self._qr_mid or self._mid
             p = self._base_params(mid=mid)
-            p.update({"plat": 4, "appid": APPID, "srcappid": SRCAPPID,
-                      "qrcode": key, "dev": "-"})
+            p.update({"plat": 4, "appid": APPID, "srcappid": SRCAPPID, "qrcode": key})
             p["signature"] = sign_web(p)
             r = requests.get("https://login-user.kugou.com/v2/get_userinfo_qrcode",
                              params=p, timeout=15, headers={"User-Agent": UA_WEB})
@@ -447,11 +611,20 @@ class KugouSource(Source):
                 return {"status": "error", "message": "酷狗登录成功但未返回 token"}
             self._cookies.update({"token": str(token), "userid": str(uid), "mid": mid})
             self._mid = mid
+            if d.get("dfid"):
+                self._dfid = str(d.get("dfid"))
             if d.get("vip_type") is not None:
                 self._cookies["vip_type"] = str(d.get("vip_type"))
             if d.get("vip_token"):
                 self._cookies["vip_token"] = str(d.get("vip_token"))
+            self._cookies["dfid"] = self._dfid
+            self._cookies["mid"] = self._mid
+            self._cookies["guid"] = self._guid
             self._sync_cookie()
+            try:
+                self.refresh_login_token()   # 换标准 token + 拿 vip_type / vip_token / t1
+            except Exception:
+                pass
             acc = self.fetch_account()
             if not acc:
                 acc = {"uid": str(uid), "nickname": "酷狗用户 %s" % uid, "vip": False, "vip_label": ""}
@@ -477,6 +650,8 @@ class KugouSource(Source):
             d = j.get("data") or {}
             nick = (d.get("nickname") or d.get("nick_name") or d.get("user_name")
                     or d.get("username") or "")
+            if d.get("vip_type") is not None:
+                self._cookies["vip_type"] = str(d.get("vip_type") or 0)
             vip = bool(int(d.get("vip_type") or self._cookies.get("vip_type") or 0))
             return {"uid": str(d.get("userid") or self.userid),
                     "nickname": nick or ("酷狗用户 %s" % self.userid),
@@ -706,9 +881,11 @@ class KugouSource(Source):
                     pass
         try:
             priv = int(s.get("privilege") or 0)
+            pay_type = int(s.get("pay_type") or 0)
+            fail_process = int(s.get("fail_process") or 0)
         except Exception:
-            priv = 0
-        pay = 1 if priv >= 10 else 0
+            priv = pay_type = fail_process = 0
+        pay = 1 if (priv >= 10 or pay_type >= 3) else 0
         album_id = s.get("album_id") or 0
         audio_id = (s.get("audio_id") or s.get("mixsongid") or s.get("add_mixsongid")
                     or s.get("album_audio_id") or 0)
@@ -718,6 +895,7 @@ class KugouSource(Source):
             "_hash": h, "_pay": pay,
             "_hashes": {"128": h, "320": s.get("320hash") or "", "sq": s.get("sqhash") or ""},
             "_album_id": album_id, "_audio_id": audio_id,
+            "_privilege": priv, "_pay_type": pay_type, "_fail_process": fail_process,
             "_status": s.get("status"), "_row": True,
         }
 
@@ -903,10 +1081,16 @@ class KugouSource(Source):
             duration = int(float(j.get("timeLength") or 0))
         except Exception:
             duration = 0
+        try:
+            priv = int(j.get("privilege") or 0)
+            pay_type = int(j.get("pay_type") or 0)
+            fail_process = int(j.get("fail_process") or 0)
+        except Exception:
+            priv = pay_type = fail_process = 0
         pay = 0
         if j.get("status") == 0 or str(j.get("error") or "").find("付费") >= 0:
             pay = 1
-        if int(j.get("pay_type") or 0) >= 3 or int(j.get("privilege") or 0) >= 10:
+        if pay_type >= 3 or priv >= 10:
             pay = 1
         extra = j.get("extra") or {}
         m = {"id": make_key(PREFIX, h),
@@ -923,6 +1107,7 @@ class KugouSource(Source):
                          "sq": extra.get("sqhash") or ""},
              "_album_id": j.get("albumid") or j.get("req_albumid") or 0,
              "_audio_id": j.get("album_audio_id") or j.get("audio_id") or 0,
+             "_privilege": priv, "_pay_type": pay_type, "_fail_process": fail_process,
              "_status": j.get("status")}
         self._meta_cache[h] = m
         return dict(m)
@@ -948,36 +1133,40 @@ class KugouSource(Source):
                         "size": int(j.get("fileSize") or 0)}
         return {"status": st}
 
-    def _v5_url(self, h, meta):
-        """登录后的 /tracker/v5/url（匿名返回 20028 SSA；登录后可用）。
+    def _v5_url(self, h, meta, quality="128", album_id=None, audio_id=None):
+        """登录后的 /tracker/v5/url。
 
-        参数/签名照参考 song_url_auth.js：路径是 /tracker/v5/url、**不带 signature**
-        （notSign）、只带 key=signKey(hash, mid, userid, appid)；dfid 用随机 24 位
-        （参考里 cookie 没 dfid 时也这么干）。之前用 /v5/url + signature 一直 err signature。
+        2026-12-20 修复：dfid 必须用注册设备拿到的真实 dfid（以前每次随机 24 位，
+        服务端按 20028 风控处理）；album_id / album_audio_id 先按 meta 里的真实值试，
+        不行再用 0（参考实现：歌单行里的 id 有时和 hash 错配，会取到别的歌）。
         """
         if not self._logged_in():
             return ""
-        dfid = "".join(random.choice("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
-                       for _ in range(24))
+        dfid = self._dfid if (self._dfid and self._dfid != "-") else "".join(
+            random.choice("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+            for _ in range(24))
+        aid = int(meta.get("_album_id") or 0) if album_id is None else int(album_id)
+        auid = int(meta.get("_audio_id") or 0) if audio_id is None else int(audio_id)
         try:
             j = self._request("GET", "/tracker/v5/url",
-                              params={"album_id": int(meta.get("_album_id") or 0),
+                              params={"album_id": aid,
                                       "area_code": 1, "module": "",
                                       "hash": h.lower(), "need_m": 0,
                                       "ssa_flag": "is_fromtrack", "version": 11430,
                                       "open_time": 0, "ptype": 0, "need_ogg": 1,
                                       "page_id": 151369488, "auth": "", "mtype": 0,
-                                      "quality": "128",
-                                      "album_audio_id": int(meta.get("_audio_id") or 0),
+                                      "quality": str(quality),
+                                      "album_audio_id": auid,
                                       "behavior": "play", "pid": 2, "module_id": 51,
                                       "cmd": 26, "pidversion": 3001,
                                       "ppage_id": "463467626,350369493,788954147",
-                                      "clientver": 11561, "cdnBackup": 1},
+                                      "clientver": 11561, "cdnBackup": 1, "IsFreePart": 0},
                               sign_key_hash=h, dfid=dfid)
         except SourceError as e:
             if e.kind == KIND_RISK:
-                raise SourceError("酷狗要求二次验证（SSA），暂时取不到播放地址", KIND_RISK)
+                raise SourceError("酷狗风控/需要验证（20028）：登录态与设备不匹配或请求过频", KIND_RISK)
             raise
+        self._v5_status = j.get("status")
         data = j.get("data") or {}
         urls = data.get("url") or j.get("url") or []
         if isinstance(urls, str):
@@ -986,47 +1175,112 @@ class KugouSource(Source):
             if u:
                 ext = data.get("extName") or ("mp3" if ".mp3" in str(u) else "m4a")
                 return {"url": u, "ext": ext,
-                        "br": int(data.get("bitRate") or 128000), "size": 0}
+                        "br": int(data.get("bitRate") or data.get("bitrate") or 128000), "size": 0}
         return ""
+
+    def _v6_url(self, h, meta):
+        """VIP 兜底：POST /v6/priv_url（一次报多档音质，带 vip_token / vip_type）。"""
+        if not self._logged_in():
+            return ""
+        mid = self._mid
+        userid = self.userid
+        key = md5("%s%s%s%s%s" % (h.lower(), SALT_SIGNKEY_V6, APPID, mid, userid))
+        body = {
+            "area_code": "1", "behavior": "play",
+            "qualities": ["128", "320", "flac", "high", "multitrack",
+                          "viper_atmos", "viper_tape", "viper_clear", "super"],
+            "resource": {"album_audio_id": int(meta.get("_audio_id") or 0),
+                         "collect_list_id": "3", "collect_time": int(time.time() * 1000),
+                         "hash": h.lower(), "id": 0, "page_id": 1, "type": "audio"},
+            "token": self.token,
+            "tracker_param": {"all_m": 1, "auth": "", "is_free_part": 0, "key": key,
+                              "module_id": 0, "need_climax": 1, "need_xcdn": 1,
+                              "open_time": "", "pid": "411", "pidversion": "3001",
+                              "priv_vip_type": "6", "viptoken": self.vip_token},
+            "userid": str(userid), "vip": self.vip_type,
+        }
+        try:
+            j = self._request("POST", "/v6/priv_url", data=body,
+                              headers={"x-router": "tracker.kugou.com"},
+                              base="http://tracker.kugou.com")
+        except SourceError:
+            return ""
+        entries = j.get("data") if isinstance(j.get("data"), list) else []
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            urls = (e.get("url") or e.get("play_url") or e.get("backupUrl")
+                    or e.get("backup_url") or [])
+            if isinstance(urls, str):
+                urls = [urls]
+            for u in urls:
+                if isinstance(u, str) and u.startswith("http"):
+                    br = int(e.get("bitrate") or 0)
+                    if not br:
+                        kbps = int(e.get("kbps") or 0)
+                        br = kbps * 1000 if kbps else 128000
+                    return {"url": u, "ext": e.get("extName") or ("mp3" if ".mp3" in u else "m4a"),
+                            "br": br, "size": int(e.get("filesize") or 0)}
+        return ""
+
+    def _raise_url_error(self, meta, info):
+        """取不到播放地址时给玩家说清楚「是什么权益」——别一句「需要 VIP」糊弄已开会员的人。"""
+        if not self._logged_in():
+            if meta.get("_pay") or (info or {}).get("status") == 2:
+                raise SourceError("酷狗：会员/付费歌曲需要先登录酷狗账号", KIND_VIP)
+            raise SourceError("无版权 / 不可播放（酷狗音乐）", KIND_NOCOPYRIGHT)
+        pay_type = int(meta.get("_pay_type") or 0)
+        priv = int(meta.get("_privilege") or 0)
+        st = getattr(self, "_v5_status", None)
+        if pay_type >= 3 or priv == 5 or st == 3:
+            raise SourceError("酷狗：付费单曲 / 数字专辑，VIP 会员不含，需在酷狗单独购买", KIND_VIP)
+        if self.vip_type:
+            raise SourceError("酷狗：当前酷狗 VIP 不含这首歌（版权限制）", KIND_VIP)
+        raise SourceError("酷狗：需要酷狗会员（豪华VIP / 音乐包）才能播放（当前账号未检测到会员）", KIND_VIP)
 
     def song_url(self, sid, quality=None, play_trial=False):
         h = strip_prefix(sid, PREFIX).lower()
         meta = self.song_meta(h)
+        self._v5_status = None
         info = self._tracker_url(h)
+        risk = False
         if not info.get("url") and self._logged_in():
-            # trackercdn 不给：已登录试 /v5/url（需要 meta 里行缓存带来的 album_id / album_audio_id）
+            # 1) v5：先带 meta 里的 album_id/album_audio_id，不行再用 0/0（防歌单行 id 错配取错歌）
+            v5 = ""
             try:
                 v5 = self._v5_url(h, meta)
-                if v5:
-                    info = v5
+                if not v5:
+                    v5 = self._v5_url(h, meta, album_id=0, audio_id=0)
             except SourceError as e:
-                if e.kind == KIND_RISK and not meta.get("_pay"):
-                    raise SourceError("酷狗风控/需要验证（SSA），该歌曲暂时取不到", KIND_RISK)
                 if e.kind == KIND_RISK:
-                    raise SourceError("需要 VIP / 付费（酷狗音乐）", KIND_VIP)
-                if e.kind not in (KIND_OTHER,):
+                    risk = True
+                elif e.kind != KIND_OTHER:
                     raise
-                # KIND_OTHER（illegal hash 等）→ 下面用搜索兜底
+            if v5:
+                info = v5
+            else:
+                # 2) v6：带 vip_token 的多档取流（VIP 曲兜底）
+                v6 = self._v6_url(h, meta)
+                if v6:
+                    info = v6
         if not info.get("url"):
-            # 兜底（2026-12-20）：hash 旧接口不认（getSongInfo 请求参数无效 / tracker Bad hash）
-            # → 按「歌名 歌手」搜索匹配到有效 hash 再取流（歌单行缓存的 meta 里有歌名/歌手）
+            # 3) 搜索兜底：旧接口不认的 hash / VIP 歌有免费替代版本（同名 + 歌手交集 + 时长接近）
             alt = self._search_alt(h, meta)
             if alt is not None:
                 h2, meta2 = alt
                 info2 = self._tracker_url(h2)
                 if not info2.get("url") and self._logged_in():
                     try:
-                        v5b = self._v5_url(h2, meta2)
-                        if v5b:
-                            info2 = v5b
+                        v5b = self._v5_url(h2, meta2) or self._v5_url(h2, meta2, album_id=0, audio_id=0)
                     except SourceError:
-                        pass
-                if info2.get("url"):
+                        v5b = ""
+                    info2 = v5b or self._v6_url(h2, meta2) or info2
+                if isinstance(info2, dict) and info2.get("url"):
                     info, h, meta = info2, h2, meta2
         if not info.get("url"):
-            if meta.get("_pay") or info.get("status") == 2:
-                raise SourceError("需要 VIP / 付费（酷狗音乐）", KIND_VIP)
-            raise SourceError("无版权 / 不可播放（酷狗音乐）", KIND_NOCOPYRIGHT)
+            if risk:
+                raise SourceError("酷狗风控拦截（20028）：登录态与设备不匹配，请退出登录后重新扫码", KIND_RISK)
+            self._raise_url_error(meta, info)
         m = {k: v for k, v in meta.items() if not k.startswith("_")}
         m["ext"] = info.get("ext") or "mp3"
         m["br"] = info.get("br") or 128000

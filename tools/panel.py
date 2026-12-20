@@ -52,7 +52,7 @@ from nr.sources import (  # noqa: E402
 
 import sync_radio as S  # noqa: E402
 
-VERSION = "2.1.4"
+VERSION = "2.1.5"
 TOKEN = secrets.token_urlsafe(18)
 JOB_LOCK = threading.Lock()
 JOB = {"id": 0, "name": "", "lines": [], "running": False, "done": True, "code": None}
@@ -182,7 +182,7 @@ def ui_json_for_html():
 
 
 LOGIN_LOCK = threading.Lock()
-LOGIN = {"seq": 0, "provider": None, "status": "idle", "message": "", "qr": None,
+LOGIN = {"seq": 0, "provider": None, "mode": "", "status": "idle", "message": "", "qr": None,
          "running": False, "done": True, "account": None, "result": None, "stop": False}
 LOGIN_THREAD = None
 
@@ -359,7 +359,7 @@ def api_state():
                       for p in PROVIDERS],
         "accounts": accounts,
         "prefs": {"pool_tracks": prefs.get("pool_tracks"),
-                  "playlists": prefs.get("playlists") or gr.get("playlists") or cfg.get("playlists") or ["fav"],
+                  "playlists": _selected_playlists(prefs, gr, cfg, provider),
                   "quality": prefs.get("quality") or gr.get("quality") or cfg.get("quality") or "exhigh"},
         "qualities": QUALITIES,
         "runners": runners,
@@ -389,13 +389,15 @@ def _save_settings(provider=None, quality=None, playlists=None, pool_tracks=None
     cfg, gr, dirs, primary, runner, prefs, cur = _ctx()
     pr = dict(prefs)
     changed = []
+    pby = _playlists_by_provider(prefs, gr, cfg, cur)
+    target = cur
     if provider is not None:
         if not is_valid_provider(provider):
             raise ValueError("不认识的音源：%r" % (provider,))
-        p = normalize_provider(provider)
-        pr["provider"] = p
-        cfg["provider"] = p
-        changed.append("音源 → %s" % provider_name(p))
+        target = normalize_provider(provider)
+        pr["provider"] = target
+        cfg["provider"] = target
+        changed.append("音源 → %s" % provider_name(target))
     if quality is not None:
         q = str(quality).strip().lower()
         if q not in [x[0] for x in QUALITIES]:
@@ -415,11 +417,20 @@ def _save_settings(provider=None, quality=None, playlists=None, pool_tracks=None
                 clean.append(t)
         if not clean:
             raise ValueError("至少选一个歌单来源")
-        pr["playlists"] = clean
-        gr["playlists"] = clean
+        pby[target] = clean
+        changed.append("歌单来源 → %d 项（%s）" % (len(clean), provider_name(target)))
+    if provider is not None or playlists is not None:
+        # 当前音源的歌单来源 = 它自己那一份（每个音源各自记住自己的歌单，互不串）；
+        # 同时把这份镜像到 playlists 字段，兼容只读 prefs.playlists 的老逻辑（sync_radio / 安装器回填）。
+        chosen = list(pby.get(target) or _PL_DEFAULT.get(target, ["fav"]))
+        pby[target] = chosen
+        pr["provider"] = target
+        pr["playlists"] = chosen
+        pr["playlists_by_provider"] = pby
+        gr["playlists"] = chosen
+        cfg["provider"] = target
+        cfg["playlists"] = chosen
         cfg["game_radio"] = gr
-        cfg["playlists"] = clean
-        changed.append("歌单来源 → %d 项" % len(clean))
     if pool_tracks is not None:
         try:
             n = int(pool_tracks)
@@ -440,10 +451,10 @@ def _save_settings(provider=None, quality=None, playlists=None, pool_tracks=None
 
 
 # ---------------------------------------------------------------------- 登录（扫码）
-def _login_worker(seq, provider):
-    src = get_source(provider, "")
+def _login_worker(seq, provider, mode=""):
     try:
-        qr = src.login_qr()
+        src = get_source(provider, "")
+        qr = src.login_qr(mode) if (mode and provider == "qq") else src.login_qr()
     except Exception as e:
         with LOGIN_LOCK:
             if LOGIN["seq"] == seq:
@@ -478,7 +489,7 @@ def _login_worker(seq, provider):
 
     try:
         res = A.qr_login(src, provider, on_qr=on_qr, on_status=on_status, stop=stop,
-                         poll_interval=2.0, timeout=300)
+                         poll_interval=2.0, timeout=300, mode=(mode if provider == "qq" else None))
     except Exception as e:
         res = {"status": "error", "message": "登录异常：%r" % (e,), "account": None}
     with LOGIN_LOCK:
@@ -494,26 +505,38 @@ def _login_worker(seq, provider):
         oplog("登录成功：%s（%s）" % (acc.get("nickname") or "已登录", provider_name(provider)))
 
 
-def login_start(provider):
+def login_start(provider, mode=""):
     global LOGIN_THREAD
     if not is_valid_provider(provider):
         return False, "不认识的音源：%r" % (provider,)
     p = normalize_provider(provider)
+    mode = str(mode or "")
+    if p != "qq":
+        mode = ""
+    elif mode not in ("", "qq", "qqmusic"):
+        mode = "qq"
     with LOGIN_LOCK:
-        if LOGIN["running"]:
-            return False, "已有登录流程在进行中（%s），请先等它结束或取消" % LOGIN["provider"]
-        LOGIN.update({"seq": LOGIN["seq"] + 1, "provider": p, "status": "starting",
+        # 上一次扫码还没结束（换了音源 / 直接关了弹窗 / 二维码过期没关）就直接作废它，
+        # 让新登录总能开始：seq + 1 后旧线程的 stop() 会返回 True 自行退出，回调也因
+        # seq 不匹配写不进状态。以前这里是报「已有登录流程在进行中」把玩家卡死。
+        LOGIN["stop"] = True
+        LOGIN.update({"seq": LOGIN["seq"] + 1, "provider": p, "mode": mode, "status": "starting",
                       "message": "正在获取二维码…", "qr": None, "running": True,
                       "done": False, "account": None, "result": None, "stop": False})
         seq = LOGIN["seq"]
-    t = threading.Thread(target=_login_worker, args=(seq, p), daemon=True)
-    LOGIN_THREAD = t
+    t = threading.Thread(target=_login_worker, args=(seq, p, mode), daemon=True)
     t.start()
+    LOGIN_THREAD = t
     return True, ""
 
 
 def login_state():
     with LOGIN_LOCK:
+        t = LOGIN_THREAD
+        # 兜底：worker 线程意外没了但状态还是 running → 别让登录流程一直卡着
+        if LOGIN["running"] and t is not None and not t.is_alive():
+            LOGIN.update({"running": False, "done": True, "status": "error",
+                          "message": "登录流程异常中断，请重新扫码"})
         d = dict(LOGIN)
     d.pop("stop", None)
     return d
@@ -528,6 +551,33 @@ def login_cancel():
         LOGIN["status"] = "stopped"
         LOGIN["message"] = "已取消"
     return True
+
+
+def login_client_cookie(provider="netease"):
+    """复用本机网易云音乐 PC 客户端登录态（扫码被风控 8821 时的兜底）。
+
+    返回 (True, {"account": acc}) 或 (False, 错误文案)。
+    """
+    p = normalize_provider(provider or "netease")
+    if p != "netease":
+        return False, "只有网易云音乐支持复用本机客户端登录"
+    try:
+        from nr.client_cookie import read_client_cookie_string
+        ck = read_client_cookie_string()
+    except Exception as e:
+        return False, "读取本机网易云客户端登录态失败：%s" % (e,)
+    if not ck:
+        return False, "没找到本机网易云音乐 PC 客户端的登录态：请先打开客户端并登录，再试一次"
+    try:
+        acc = get_source("netease", ck).fetch_account()
+    except Exception as e:
+        return False, "校验客户端登录态失败：%r" % (e,)
+    if not acc:
+        return False, "本机网易云客户端的登录态已失效：请在客户端里重新登录后再试"
+    A.set_account("netease", acc, ck)
+    oplog("已复用本机网易云客户端登录态：%s（%s）" %
+          (acc.get("nickname") or "已登录", acc.get("vip_label") or "普通用户"))
+    return True, {"account": acc}
 
 
 # ---------------------------------------------------------------------- 任务（子进程）
@@ -721,25 +771,73 @@ def open_folder(which):
 
 
 # ---------------------------------------------------------------------- 歌单
-def api_playlists():
+# 每个音源各自记住自己的歌单来源（网易云 / QQ / 酷狗 的歌单 ID 互不通用：
+# 酷狗是 collection_…、QQ 是 tid、网易云是数字，串在一起只会变成「当前账号无」的僵尸项）。
+# 第一次用某个音源 → 给它默认值（网易云沿用老默认 fav + daily，QQ / 酷狗默认只勾「我喜欢」）。
+_PL_DEFAULT = {"netease": ["fav", "daily"], "qq": ["fav"], "kugou": ["fav"]}
+
+
+def _playlists_by_provider(prefs, gr, cfg, current):
+    """{provider: [tokens]}：按音源分开存的歌单来源；老配置只有一份 playlists，归当前音源。"""
+    raw = prefs.get("playlists_by_provider")
+    pby = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if not is_valid_provider(k) or not isinstance(v, list):
+                continue
+            items = [str(x).strip() for x in v if str(x).strip()]
+            if items:
+                pby[normalize_provider(k)] = items
+    legacy = prefs.get("playlists") or gr.get("playlists") or cfg.get("playlists")
+    if current not in pby and isinstance(legacy, list) and legacy:
+        items = [str(x).strip() for x in legacy if str(x).strip()]
+        if items:
+            pby[current] = items
+    return pby
+
+
+def _selected_playlists(prefs, gr, cfg, current, view=None):
+    """某个音源当前勾选的歌单来源；没配置过的音源给默认值（不会把别的音源的歌单 ID 串过来）。"""
+    view = normalize_provider(view) if view else current
+    pby = _playlists_by_provider(prefs, gr, cfg, current)
+    if pby.get(view):
+        return list(pby[view])
+    if view == current:
+        legacy = prefs.get("playlists") or gr.get("playlists") or cfg.get("playlists") or ["fav"]
+        items = [str(x).strip() for x in legacy if str(x).strip()]
+        if items:
+            return items
+    return list(_PL_DEFAULT.get(view, ["fav"]))
+
+
+def _view_provider(raw, fallback):
+    """面板传进来的「正在查看哪个音源」（?provider=…）；不合法就用当前音源。"""
+    return normalize_provider(raw) if (raw and is_valid_provider(raw)) else fallback
+
+
+def api_playlists(view_provider=None):
+    """读取某个音源的歌单列表（view_provider 不传 = 当前音源；面板里切换音源时传它预览）。"""
     cfg, gr, dirs, primary, runner, prefs, provider = _ctx()
-    selected = prefs.get("playlists") or gr.get("playlists") or cfg.get("playlists") or ["fav"]
-    out = {"provider": provider, "provider_name": provider_name(provider),
-           "selected": list(selected), "playlists": [], "error": "", "daily": provider != "qq"}
-    acc = A.get_account(provider)
+    p = _view_provider(view_provider, provider)
+    selected = _selected_playlists(prefs, gr, cfg, provider, p)
+    out = {"provider": p, "provider_name": provider_name(p), "current": provider,
+           "selected": list(selected), "playlists": [], "error": "", "need_login": False,
+           "daily": p != "qq"}
+    acc = A.get_account(p)
     if not acc:
-        out["error"] = "还没登录 %s —— 请先到「账号与音源」页扫码登录" % provider_name(provider)
+        out["error"] = "还没登录 %s —— 请先到「账号与音源」页扫码登录" % provider_name(p)
+        out["need_login"] = True
         return out
     try:
-        src = get_source(provider, acc.get("cookie", ""))
+        src = get_source(p, acc.get("cookie", ""))
         info = src.fetch_account()
         if not info:
             out["error"] = "登录已失效，请重新扫码登录"
             return out
         pls = src.user_playlists(info.get("uid"))
-        out["playlists"] = [{"id": str(p.get("id")), "name": p.get("name") or "(未命名)",
-                             "count": int(p.get("count") or 0), "kind": p.get("kind") or "created"}
-                            for p in pls]
+        out["playlists"] = [{"id": str(x.get("id")), "name": x.get("name") or "(未命名)",
+                             "count": int(x.get("count") or 0), "kind": x.get("kind") or "created"}
+                            for x in pls]
         out["account"] = _public_account({**acc, **info})
     except SourceError as e:
         out["error"] = "读取歌单失败：%s" % e
@@ -753,30 +851,32 @@ _PL_SONGS_TTL = 120
 _PL_SONGS_MAX = 500        # 歌单预览最多返回 500 首（再多前端也看不完，还拖慢加载）
 
 
-def api_playlist_songs(pid):
+def api_playlist_songs(pid, view_provider=None):
     """歌单内歌曲预览（面板「歌单来源」展开用）：只要歌名/歌手，不取流、不下载。
 
     pid 支持 fav（我喜欢的音乐）/ daily（每日推荐）/ 具体歌单 id。
+    view_provider 不传 = 当前音源；面板里预览别的音源时传它。
     结果按 (音源, 账号, pid) 缓存 120 秒 —— 展开又收起不会反复打接口。
     """
     cfg, gr, dirs, primary, runner, prefs, provider = _ctx()
+    p = _view_provider(view_provider, provider)
     pid = str(pid or "").strip()
-    out = {"pid": pid, "provider": provider, "songs": [], "count": 0, "truncated": False, "error": ""}
+    out = {"pid": pid, "provider": p, "songs": [], "count": 0, "truncated": False, "error": ""}
     if not pid:
         out["error"] = "缺少歌单 ID"
         return out
-    acc = A.get_account(provider)
+    acc = A.get_account(p)
     if not acc:
-        out["error"] = "还没登录 %s —— 请先到「账号与音源」页扫码登录" % provider_name(provider)
+        out["error"] = "还没登录 %s —— 请先到「账号与音源」页扫码登录" % provider_name(p)
         return out
-    key = (provider, str(acc.get("uid") or ""), pid)
+    key = (p, str(acc.get("uid") or ""), pid)
     now = time.time()
     cached = _PL_SONGS_CACHE.get(key)
     if cached and now - cached[0] < _PL_SONGS_TTL:
         out.update(cached[1])
         return out
     try:
-        src = get_source(provider, acc.get("cookie", ""))
+        src = get_source(p, acc.get("cookie", ""))
         info = src.fetch_account()
         if not info:
             out["error"] = "登录已失效，请重新扫码登录"
@@ -1035,11 +1135,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(login_state())
                 return
             if path == "/api/playlists":
-                self._json(api_playlists())
+                self._json(api_playlists((qs.get("provider") or [""])[0] or None))
                 return
             if path == "/api/playlist_songs":
                 pid = (qs.get("pid") or [""])[0]
-                self._json(api_playlist_songs(pid))
+                self._json(api_playlist_songs(pid, (qs.get("provider") or [""])[0] or None))
                 return
             if path == "/api/pool_songs":
                 self._json(api_pool_songs())
@@ -1082,7 +1182,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "changed": changed})
                 return
             if path == "/api/playlists":
-                changed = _save_settings(playlists=body.get("playlists"))
+                # 带 provider = 在「歌单来源」里切了音源：保存这份歌单并把它设为当前音源（同步按当前音源走）
+                changed = _save_settings(provider=(body.get("provider") or None),
+                                         playlists=body.get("playlists"))
                 self._json({"ok": True, "changed": changed})
                 return
             if path == "/api/ui":
@@ -1098,12 +1200,19 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(r, 200 if r.get("ok") else 400)
                 return
             if path == "/api/login/start":
-                ok, err = login_start(body.get("provider") or "")
+                ok, err = login_start(body.get("provider") or "", body.get("mode") or "")
                 self._json({"ok": ok, "error": err}, 200 if ok else 409)
                 return
             if path == "/api/login/cancel":
                 login_cancel()
                 self._json({"ok": True})
+                return
+            if path == "/api/login/client":
+                ok, r = login_client_cookie(body.get("provider") or "netease")
+                if ok:
+                    self._json({"ok": True, "account": r.get("account")})
+                else:
+                    self._json({"error": r}, 400)
                 return
             if path == "/api/account/logout":
                 p = body.get("provider")
@@ -1598,6 +1707,17 @@ hr.sep{border:0;border-top:1px solid var(--line);margin:14px 0}
 .group-head .gs{font-size:12.5px;color:var(--muted);margin-top:3px;line-height:1.6;max-width:640px}
 .group-pad{padding:14px 20px 18px}
 /* ---------- 歌单 / 歌曲列表 ---------- */
+.pl-src{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:10px}
+.pl-src .lbl{font-size:12px;color:var(--muted);margin-right:1px}
+.pl-src button{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 12px;border:1px solid var(--line);border-radius:16px;background:var(--card);color:var(--text-2);font:500 12.5px/1 var(--font);cursor:pointer;white-space:nowrap;transition:background .15s,border-color .15s,color .15s}
+.pl-src button:hover{background:var(--card-2)}
+.pl-src button .dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--muted)}
+.pl-src button.p-netease .dot{background:var(--netease)}
+.pl-src button.p-qq .dot{background:var(--qq)}
+.pl-src button.p-kugou .dot{background:var(--kugou)}
+.pl-src button.on{border-color:var(--primary);background:var(--primary-tint);color:var(--primary);font-weight:600}
+.pl-src button .tagx{font-size:10.5px;font-weight:500;color:var(--muted)}
+.pl-src button.on .tagx{color:inherit;opacity:.78}
 .plist{margin-top:10px;border-radius:20px;background:var(--card-2);border:1px solid var(--line);padding:6px;max-height:420px;overflow:auto}
 .pl-search{width:100%;margin-top:8px}
 .plist .plrow{display:flex;align-items:center;gap:2px;border-radius:16px;transition:background .15s}
@@ -1739,7 +1859,7 @@ pre#joblog .jl.dim{color:var(--muted)}
 .modal.on{display:flex}
 .modal .box{background:var(--card-solid);color:var(--text);border-radius:28px;padding:26px 28px;width:min(440px,92vw);text-align:center;
   box-shadow:0 30px 80px rgba(20,25,70,.30);animation:m-pop-in var(--m-spring-default-spatial-duration) var(--m-spring-default-spatial) backwards}
-.modal img{width:216px;height:216px;image-rendering:pixelated;border:1px solid var(--line);border-radius:20px;background:#fff}
+.modal img{width:216px;height:216px;image-rendering:pixelated;border:1px solid var(--line);border-radius:20px;background:#fff;padding:8px;box-sizing:border-box}
 .modal .qurl{word-break:break-all;font-size:11.5px;color:var(--muted);margin-top:8px}
 .modal .st{margin:10px 0 4px;font-size:15px;font-weight:600}
 .modal .cbox{width:min(380px,92vw);padding:24px 26px 22px;border-radius:28px}
@@ -1857,7 +1977,7 @@ body.desktop.maxed .resize-grip{display:none}
         <button class="status-chip" id="h-provider" title="切换音源 / 账号" onclick="toggleProvDrop(event)"><span class="dot"></span><span id="h-provider-t">—</span><svg class="caret" viewBox="0 0 12 12" fill="none"><path d="m3 4.5 3 3 3-3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
         <div class="prov-drop" id="prov-drop"></div>
       </div>
-      <button class="status-chip off" id="h-account" title="管理账号 / 扫码登录" onclick="go('settings','accounts')">未登录</button>
+      <button class="status-chip off" id="h-account" title="点击登录 / 管理账号" onclick="loginFromHeader()">未登录</button>
       <div class="win-ctl">
         <button class="wbtn" id="win-min" title="最小化" onclick="winMin()"><svg viewBox="0 0 12 12"><path d="M2 6h8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>
         <button class="wbtn" id="win-max" title="最大化 / 还原" onclick="winMax()"><svg viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.4"/></svg></button>
@@ -2159,7 +2279,7 @@ body.desktop.maxed .resize-grip{display:none}
                 </div>
                 <div class="grow">
                   <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h13M4 16h13"/><path d="m14 5 3 3-3 3M10 13l-3 3 3 3"/></svg></span>
-                  <div class="gmain"><div class="gt">切换音源之后</div><div class="gs">「歌单来源 / 同步」都按当前音源走；歌曲池里已经下好的歌不受影响（歌曲列表带来源徽标，可按音源筛选）。</div></div>
+                  <div class="gmain"><div class="gt">切换音源之后</div><div class="gs">「歌单来源 / 同步」都按当前音源走，每个音源各自记住自己的歌单来源（在「歌单来源」页也能直接切换音源）；歌曲池里已经下好的歌不受影响（歌曲列表带来源徽标，可按音源筛选）。</div></div>
                 </div>
               </div>
             </div>
@@ -2170,7 +2290,7 @@ body.desktop.maxed .resize-grip{display:none}
                 <div class="group-head">
                   <div>
                     <div class="gt">从哪些歌单里选歌</div>
-                    <div class="gs">勾选歌单（至少保留一个），点「看歌」可看歌单里的歌；点「保存」会把所选歌单的歌全部加入歌曲池（超上限自动扩容）。</div>
+                    <div class="gs">勾选歌单（至少保留一个），点「看歌」可看歌单里的歌；上方可切换音源（网易云 / QQ / 酷狗），每个音源各自记住自己的歌单来源；点「保存」会把所选歌单的歌全部加入歌曲池（超上限自动扩容）。</div>
                   </div>
                   <div class="row">
                     <button class="btn tonal sm" onclick="loadPlaylists(true)">重新读取</button>
@@ -2178,6 +2298,7 @@ body.desktop.maxed .resize-grip{display:none}
                   </div>
                 </div>
                 <div class="group-pad" style="padding-top:6px">
+                  <div class="pl-src" id="pl-src"></div>
                   <div id="pl-status" class="muted small"></div>
                   <input type="text" id="pl-search" class="pl-search" placeholder="搜索歌单名称（支持模糊）…" oninput="applyPlFilter('pl')">
                   <div class="plist" id="pl-list"></div>
@@ -2189,6 +2310,7 @@ body.desktop.maxed .resize-grip{display:none}
                   <li>点「保存」会把所选歌单的歌全部加入歌曲池（去重合并；VIP / 无版权自动跳过）。</li>
                   <li>要加的歌超过上限时自动扩容（只增不减）。</li>
                   <li>之前删掉的歌再点「保存」会重新尝试加入；「每日推荐」每天刷新，再点一次「保存」即可加入新推荐。</li>
+                  <li>每个音源各自记住自己的歌单来源；切换音源后点「保存」，当前音源会跟着切过去（同步按当前音源走）。</li>
                 </ul>
               </div>
             </div>
@@ -2255,11 +2377,20 @@ body.desktop.maxed .resize-grip{display:none}
 <div class="modal" id="qr-modal">
   <div class="box">
     <div class="st" id="qr-title">扫码登录</div>
+    <div id="qr-choose" class="row" style="justify-content:center;gap:10px;margin:14px 0;display:none">
+      <button class="btn primary" onclick="startLogin('qq','qq')">用 QQ 扫码</button>
+      <button class="btn tonal" onclick="startLogin('qq','qqmusic')">用 QQ音乐 App 扫码</button>
+    </div>
     <img id="qr-img" alt="二维码" style="display:none">
     <div id="qr-noimg" class="muted small hide">这个音源没有返回二维码图片，请用手机打开下面的链接扫码/授权。</div>
     <div class="qurl" id="qr-url"></div>
     <div class="st" id="qr-status" style="font-size:13px;font-weight:500"></div>
+    <div class="row" id="qr-switch" style="justify-content:center;margin-top:8px;display:none">
+      <button class="btn tonal sm" onclick="switchQqMode()">切换扫码方式</button>
+    </div>
     <div class="row" style="justify-content:center;margin-top:12px">
+      <button class="btn tonal" id="qr-refresh" onclick="refreshLogin()" style="display:none">刷新二维码</button>
+      <button class="btn tonal" id="qr-client" onclick="clientLoginFromModal()" style="display:none">复用本机客户端登录</button>
       <button class="btn tonal" onclick="cancelLogin()">取消</button>
       <button class="btn primary" onclick="closeQr()">关闭</button>
     </div>
@@ -2320,10 +2451,11 @@ body.desktop.maxed .resize-grip{display:none}
       <div class="st">歌单来源</div>
       <button class="btn tonal sm" onclick="loadPlaylists(true, 'plm')">重新读取</button>
     </div>
+    <div class="pl-src" id="plm-src"></div>
     <div id="plm-status" class="muted small" style="margin-top:6px"></div>
     <input type="text" id="plm-search" class="pl-search" placeholder="搜索歌单名称（支持模糊）…" oninput="applyPlFilter('plm')">
     <div class="plist" id="plm-list"></div>
-    <p class="plnote">点「保存」会把所选歌单的歌全部加入歌曲池（超上限自动扩容，VIP / 无版权跳过）。</p>
+    <p class="plnote">点「保存」会把所选歌单的歌全部加入歌曲池（超上限自动扩容，VIP / 无版权跳过）；如果上面切到了别的音源，保存后当前音源会切过去。</p>
     <div class="row" style="justify-content:center;margin-top:14px">
       <button class="btn tonal" onclick="closePlModal()">取消</button>
       <button class="btn primary" onclick="savePlaylists('plm', true)">保存</button>
@@ -2392,7 +2524,8 @@ function fuzzyScore(text, query) {
 }
 function fuzzyMatch(text, query) { return fuzzyScore(text, query) >= 0; }
 const $ = (s) => document.querySelector(s);
-let ST = null, TAB = "overview", SUB = "accounts", PL = null, LOGIN = null, JOB_OFFSET = 0, JOB_ID = -1, LOGIN_POLL = null, JOB_POLL = null;
+let ST = null, TAB = "overview", SUB = "accounts", PL = null, LOGIN = null, JOB_OFFSET = 0, JOB_ID = -1, LOGIN_POLL = null, JOB_POLL = null, LOGIN_MODE = "";
+let PL_VIEW = "", PL_VIEW_BASE = "";   // 「歌单来源」正在查看的音源 / 当时面板的当前音源（切了当前音源就回到它）
 // 最近一次「已看过结果」的任务 id（导航上的绿 / 红点 = 未读结果，进过任务输出页就消）
 let POOL_LIVE_N = 0;   // 同步中在歌曲池页每隔几次轮询刷一次列表
 let JOB_SEEN_ID = -1;
@@ -2452,6 +2585,7 @@ function fmtMB(mb) {
 async function refresh(force) {
   try { ST = await api("/api/state"); } catch (e) { toast("读取状态失败：" + e.message); return; }
   renderHeader(); renderBanner(); renderAccounts(); renderPool(); renderEnv();
+  renderPlSources("pl"); renderPlSources("plm");
   if (ST.job && ST.job.running && !JOB_POLL) attachJob();
   if (TAB === "overview") { renderOverview(); loadOverview(); }
   if (TAB === "settings" && SUB === "lyrics") loadLyricsInfo();
@@ -2494,6 +2628,7 @@ function renderAccounts() {
     }
     h += '</div><div class="gtrail">';
     if (!cur) h += '<button class="btn tonal sm" onclick="setProvider(\'' + p.id + '\')">切换为当前音源</button>';
+    if (p.id === "netease") h += '<button class="btn tonal sm" onclick="clientLogin(\'netease\')" title="复用本机网易云音乐 PC 客户端的登录态（扫码被风控时用）">复用本机客户端</button>';
     h += '<button class="btn sm" onclick="startLogin(\'' + p.id + '\')">' + (acc ? "重新扫码登录" : "扫码登录") + '</button>';
     if (acc) h += '<button class="btn danger sm" onclick="logout(\'' + p.id + '\')">退出登录</button>';
     h += '</div></div>';
@@ -2548,16 +2683,68 @@ async function logout(p) {
 }
 
 /* ---- 扫码登录 ---- */
-async function startLogin(p) {
-  try { await api("/api/login/start", {method: "POST", body: {provider: p}}); }
+/* 顶栏「未登录」：跳到账号页，并直接弹出当前音源的扫码登录（已登录就只跳转管理页） */
+function loginFromHeader() {
+  go('settings', 'accounts');
+  const p = (ST && ST.provider) || 'netease';
+  const acc = ((ST && ST.accounts) || {})[p];
+  if (!acc) startLogin(p);
+}
+function qqModeLabel(mode) { return mode === "qqmusic" ? "QQ音乐 App 扫码" : "QQ 扫码"; }
+async function startLogin(p, mode) {
+  // QQ 音乐支持两种扫码：手机 QQ（默认）和 QQ 音乐 App；没指定就先让玩家选
+  if (p === "qq" && !mode) {
+    LOGIN = null; LOGIN_MODE = "";
+    clearInterval(LOGIN_POLL); LOGIN_POLL = null;
+    $("#qr-modal").classList.add("on");
+    $("#qr-title").textContent = "扫码登录 · QQ 音乐";
+    $("#qr-choose").style.display = "flex";
+    $("#qr-switch").style.display = "none";
+    const rf0 = $("#qr-refresh"); if (rf0) rf0.style.display = "none";
+    const qc0 = $("#qr-client"); if (qc0) qc0.style.display = "none";
+    $("#qr-img").style.display = "none"; $("#qr-noimg").classList.add("hide");
+    $("#qr-url").textContent = ""; $("#qr-status").textContent = "选择扫码方式";
+    return;
+  }
+  try { await api("/api/login/start", {method: "POST", body: {provider: p, mode: mode || ""}}); }
   catch (e) { toast(e.message); return; }
+  LOGIN = null; LOGIN_MODE = mode || "";
   $("#qr-modal").classList.add("on");
-  $("#qr-title").textContent = "扫码登录 · " + (ST.providers.find(x => x.id === p) || {}).name;
+  $("#qr-choose").style.display = "none";
+  $("#qr-title").textContent = "扫码登录 · " + ((ST && ST.providers || []).find(x => x.id === p) || {}).name + (p === "qq" ? "（" + qqModeLabel(mode) + "）" : "");
   $("#qr-img").style.display = "none"; $("#qr-noimg").classList.add("hide");
   $("#qr-url").textContent = ""; $("#qr-status").textContent = "正在获取二维码…";
+  const rf = $("#qr-refresh"); if (rf) rf.style.display = "none";
+  const qc = $("#qr-client"); if (qc) qc.style.display = "none";
+  const sw = $("#qr-switch");
+  if (sw) {
+    sw.style.display = (p === "qq") ? "flex" : "none";
+    const sb = sw.querySelector("button");
+    if (sb) sb.textContent = (mode === "qqmusic") ? "改用 手机 QQ 扫码" : "改用 QQ音乐 App 扫码";
+  }
   clearInterval(LOGIN_POLL);
   LOGIN_POLL = setInterval(pollLogin, 1200);
   pollLogin();
+}
+function switchQqMode() {
+  startLogin("qq", LOGIN_MODE === "qqmusic" ? "qq" : "qqmusic");
+}
+function refreshLogin() {
+  const p = (LOGIN && LOGIN.provider) || (ST && ST.provider) || 'netease';
+  startLogin(p, p === "qq" ? (LOGIN_MODE || "qq") : "");
+}
+async function clientLogin(p, fromModal) {
+  try {
+    const r = await api("/api/login/client", {method: "POST", body: {provider: p || "netease"}});
+    toast("登录成功：" + ((r.account || {}).nickname || ""));
+    if (LOGIN) LOGIN.running = false;
+    closeQr(); await refresh();
+    if (TAB === "settings" && SUB === "playlists") loadPlaylists();
+  } catch (e) { toast(e.message); }
+}
+function clientLoginFromModal() {
+  const p = (LOGIN && LOGIN.provider) || (ST && ST.provider) || "netease";
+  clientLogin(p, true);
 }
 async function pollLogin() {
   let st;
@@ -2565,10 +2752,14 @@ async function pollLogin() {
   LOGIN = st;
   $("#qr-status").textContent = st.message || st.status || "";
   if (st.qr) {
-    if (st.qr.image) { $("#qr-img").src = st.qr.image; $("#qr-img").style.display = "block"; }
-    else { $("#qr-noimg").classList.remove("hide"); }
+    if (st.qr.image) { $("#qr-img").src = st.qr.image; $("#qr-img").style.display = "block"; $("#qr-noimg").classList.add("hide"); }
+    else { $("#qr-img").style.display = "none"; $("#qr-noimg").classList.remove("hide"); }
     $("#qr-url").textContent = st.qr.url || "";
   }
+  const rf = $("#qr-refresh");
+  if (rf) rf.style.display = (st.done && st.status !== "success" && st.status !== "stopped") ? "" : "none";
+  const qc = $("#qr-client");
+  if (qc) qc.style.display = (st.done && st.status !== "success" && st.status !== "stopped" && st.provider === "netease") ? "" : "none";
   if (st.done) {
     clearInterval(LOGIN_POLL); LOGIN_POLL = null;
     if (st.status === "success") {
@@ -2584,9 +2775,18 @@ async function pollLogin() {
 }
 async function cancelLogin() {
   try { await api("/api/login/cancel", {method: "POST", body: {}}); } catch (e) {}
+  if (LOGIN) LOGIN.running = false;
   clearInterval(LOGIN_POLL); LOGIN_POLL = null; closeQr();
 }
-function closeQr() { $("#qr-modal").classList.remove("on"); clearInterval(LOGIN_POLL); LOGIN_POLL = null; }
+function closeQr() {
+  $("#qr-modal").classList.remove("on");
+  clearInterval(LOGIN_POLL); LOGIN_POLL = null;
+  // 关弹窗 = 放弃这次扫码：通知后端取消，别让旧登录流程占着（不然换音源登录会被挡住）
+  if (LOGIN && LOGIN.running) {
+    LOGIN.running = false;
+    try { api("/api/login/cancel", {method: "POST", body: {}}).catch(() => {}); } catch (e) {}
+  }
+}
 
 /* ---- 概览 ---- */
 async function loadOverview() {
@@ -2647,9 +2847,10 @@ function renderOverview() {
 }
 
 /* ---- 歌单来源 ---- */
-let PL_SONGS = {};   // pid -> {loading} | {error} | {songs,count,truncated}（同页展开缓存，不重复请求）
+let PL_SONGS = {};   // 缓存 key（音源:pid）-> {loading} | {error} | {songs,count,truncated}（同页展开缓存，不重复请求）
 let PL_OPEN = new Set();
 function pidKey(pid) { return String(pid).replace(/[^a-zA-Z0-9_-]/g, "_"); }
+function plCk(pid) { return (PL_VIEW || (PL && PL.provider) || "") + ":" + pid; }
 
 function plEls(pfx) {
   return {
@@ -2657,6 +2858,47 @@ function plEls(pfx) {
     status: document.getElementById(pfx + "-status"),
   };
 }
+/* 音源切换条：直接在「歌单来源」里切换要看哪个音源的歌单（不用先跑去「账号与音源」页） */
+function renderPlSources(pfx) {
+  const box = document.getElementById(pfx + "-src");
+  if (!box) return;
+  const cur = (ST && ST.provider) || "";
+  const view = PL_VIEW || cur;
+  const accs = (ST && ST.accounts) || {};
+  const provs = (ST && ST.providers) || [];
+  // 状态没变就不重绘（refresh 每 6 秒一次，别让按钮在鼠标下被替换掉）
+  const sig = cur + "|" + view + "|" + provs.map(p => p.id + "=" + (accs[p.id] ? (accs[p.id].nickname || accs[p.id].uid || "1") : "")).join(",");
+  if (box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
+  let h = '<span class="lbl">音源</span>';
+  for (const p of provs) {
+    const acc = accs[p.id];
+    h += '<button class="p-' + p.id + (p.id === view ? " on" : "") + '" onclick="switchPlView(\'' + p.id + '\',\'' + pfx + '\')"' +
+         ' title="' + esc(acc ? ("已登录：" + (acc.nickname || ("UID " + acc.uid))) : "还没登录，点这里切换后点「去登录」") + '">' +
+         '<span class="dot"></span>' + esc(p.name) +
+         (p.id === cur ? '<span class="tagx">当前</span>' : '') +
+         (acc ? '' : '<span class="tagx">未登录</span>') +
+         '</button>';
+  }
+  box.innerHTML = h;
+}
+async function switchPlView(p, pfx) {
+  pfx = pfx || "pl";
+  if (p === (PL_VIEW || "")) return;
+  PL_VIEW = p;
+  PL_SONGS = {}; PL_OPEN = new Set();
+  const si = document.getElementById(pfx + "-search"); if (si) si.value = "";
+  renderPlSources(pfx);
+  await loadPlaylists(false, pfx);
+}
+/* 打开页面 / 弹窗时回到「当前音源」；保存后当前音源变了也回到它 */
+function plResetView() { PL_VIEW = (ST && ST.provider) || ""; PL_VIEW_BASE = PL_VIEW; }
+function plGoLogin(p, pfx) {
+  if (pfx === "plm") closePlModal();
+  go("settings", "accounts");
+  startLogin(p);
+}
+
 function plRowHtml(r, sel, pfx) {
   const key = pfx + "-" + pidKey(r.pid);
   const on = sel.has(r.v) || (r.aliases || []).some(a => sel.has(a));
@@ -2708,7 +2950,7 @@ function renderPlaylistRows(pfx) {
     const b = w.previousElementSibling && w.previousElementSibling.querySelector(".pl-exp");
     if (b) setExpBtn(b, true);
     const pid = b && b.dataset.pid;
-    if (pid && PL_SONGS[pid]) renderPlSongs(pid, key);
+    if (pid && PL_SONGS[plCk(pid)]) renderPlSongs(plCk(pid), key);
   }
 }
 
@@ -2750,18 +2992,29 @@ async function loadPlaylists(force, pfx) {
   }
   const e = plEls(pfx);
   if (!e.list) return;
+  const curProv = (ST && ST.provider) || "";
+  // 面板当前音源变了（顶栏切换 / 保存时切换）→ 回到当前音源，不留在上次预览的音源上
+  if (!PL_VIEW || PL_VIEW_BASE !== curProv) { PL_VIEW = curProv; PL_VIEW_BASE = curProv; }
+  renderPlSources(pfx);
   e.list.innerHTML = '<div class="muted small" style="padding:10px">正在读取歌单…</div>';
   e.status.textContent = "";
-  try { PL = await api("/api/playlists"); } catch (err) { e.list.innerHTML = ""; e.status.textContent = err.message; return; }
+  const q = PL_VIEW ? ("?provider=" + encodeURIComponent(PL_VIEW)) : "";
+  try { PL = await api("/api/playlists" + q); } catch (err) { e.list.innerHTML = ""; e.status.textContent = err.message; return; }
+  if (PL && PL.provider) PL_VIEW = PL.provider;
+  if (!PL_VIEW_BASE) PL_VIEW_BASE = PL.current || curProv;   // 首屏 ST 还没到时用接口返回的当前音源兜底
+  renderPlSources(pfx);
   if (PL.error) {
     // 错误显示在列表上方（#pl-status）—— 原来写进 box 又被 renderManualOnly() 立刻覆盖，玩家看不到原因
-    e.status.textContent = PL.error;
+    const acc = ((ST && ST.accounts) || {})[PL.provider];
+    e.status.innerHTML = esc(PL.error) + (acc ? "" :
+      ' <button class="btn tonal sm" onclick="plGoLogin(\'' + esc(PL.provider) + '\',\'' + pfx + '\')">去登录</button>');
     renderManualOnly(pfx); return;
   }
   renderPlaylistRows(pfx);
   applyPlFilter(pfx);
   const staleTip = PL._stale ? '；<span class="warn">另有 ' + PL._stale + ' 个之前选的歌单当前账号找不到（已标黄）</span>' : '';
-  e.status.innerHTML = esc("当前音源：" + PL.provider_name + "；共 " + (PL.playlists || []).length + " 个歌单（点「看歌」看歌单里有哪些歌）") + staleTip;
+  const swTip = (PL.provider !== (PL.current || curProv)) ? '；<span class="warn">保存后当前音源会切换为 ' + esc(PL.provider_name) + '</span>' : '';
+  e.status.innerHTML = esc("正在查看：" + PL.provider_name + "；共 " + (PL.playlists || []).length + " 个歌单（点「看歌」看歌单里有哪些歌）") + staleTip + swTip;
 }
 
 async function togglePlSongs(btn) {
@@ -2772,20 +3025,22 @@ async function togglePlSongs(btn) {
     PL_OPEN.delete(key); wrap.classList.remove("on"); setExpBtn(btn, false); return;
   }
   PL_OPEN.add(key); wrap.classList.add("on"); setExpBtn(btn, true);
-  if (PL_SONGS[pid]) { renderPlSongs(pid, key); return; }
-  PL_SONGS[pid] = {loading: true};
-  renderPlSongs(pid, key);
+  const ck = plCk(pid);
+  if (PL_SONGS[ck]) { renderPlSongs(ck, key); return; }
+  PL_SONGS[ck] = {loading: true};
+  renderPlSongs(ck, key);
+  const prov = PL_VIEW || (PL && PL.provider) || "";
   try {
-    const r = await api("/api/playlist_songs?pid=" + encodeURIComponent(pid));
-    PL_SONGS[pid] = r.error ? {error: r.error} : {songs: r.songs || [], count: r.count || 0, truncated: !!r.truncated};
-  } catch (err) { PL_SONGS[pid] = {error: err.message}; }
-  renderPlSongs(pid, key);
+    const r = await api("/api/playlist_songs?pid=" + encodeURIComponent(pid) + (prov ? "&provider=" + encodeURIComponent(prov) : ""));
+    PL_SONGS[ck] = r.error ? {error: r.error} : {songs: r.songs || [], count: r.count || 0, truncated: !!r.truncated};
+  } catch (err) { PL_SONGS[ck] = {error: err.message}; }
+  renderPlSongs(ck, key);
 }
 
-function renderPlSongs(pid, key) {
+function renderPlSongs(ck, key) {
   const wrap = document.getElementById("pls-" + key);
   if (!wrap) return;
-  const st = PL_SONGS[pid] || {loading: true};
+  const st = PL_SONGS[ck] || {loading: true};
   if (st.loading) { wrap.innerHTML = '<div class="pls-tip">正在读取歌单里的歌…</div>'; return; }
   if (st.error) { wrap.innerHTML = '<div class="pls-tip err">' + esc(st.error) + '</div>'; return; }
   const songs = st.songs || [];
@@ -2800,18 +3055,25 @@ function renderManualOnly(pfx) {
   const e = plEls(pfx);
   if (!e.list) return;
   const sel = PL ? (PL.selected || []) : [];
-  e.list.innerHTML = sel.map(t => '<div class="plrow"><label class="plmain"><input type="checkbox" class="pl-cb" value="' + esc(t) + '" checked><span class="nm">' + esc(t) + '</span></label></div>').join("");
+  const nm = {fav: "我喜欢的音乐", daily: "每日推荐", all_mine: "我创建的全部歌单"};
+  e.list.innerHTML = sel.map(t => '<div class="plrow"><label class="plmain"><input type="checkbox" class="pl-cb" value="' + esc(t) + '" checked><span class="nm">' + esc(nm[t] || t) + '</span></label></div>').join("");
 }
 async function savePlaylists(pfx, closeAfter) {
   pfx = pfx || "pl";
   const box = document.getElementById(pfx + "-list");
   const vals = box ? [...box.querySelectorAll(".pl-cb:checked")].map(c => c.value) : [];
   if (!vals.length) { toast("至少选一个歌单来源"); return; }
+  if (PL && PL.error) { toast(PL.error); return; }
+  const curProv = (ST && ST.provider) || "";
+  const prov = PL_VIEW || (PL && PL.provider) || curProv;
   try {
-    const r = await api("/api/playlists", {method: "POST", body: {playlists: vals}});
+    const body = {playlists: vals};
+    if (prov && prov !== curProv) body.provider = prov;   // 只有真的切了音源才带上 provider
+    const r = await api("/api/playlists", {method: "POST", body: body});
     toast("已保存：" + r.changed.join("，") + "；正在把所选歌单的歌加入歌曲池…");
     await refresh();
     if (closeAfter) closePlModal();
+    if (!closeAfter && TAB === "settings" && SUB === "playlists") loadPlaylists(false, pfx);
     job("sync-all", null, {stay: true});
   } catch (err) { toast("保存失败：" + err.message); }
 }
@@ -2820,6 +3082,7 @@ async function savePlaylists(pfx, closeAfter) {
 function openPlModal() {
   const m = $("#pl-modal"); if (!m) return;
   m.classList.add("on");
+  plResetView();
   loadPlaylists(false, "plm");
 }
 function closePlModal() { const m = $("#pl-modal"); if (m) m.classList.remove("on"); }
@@ -3179,7 +3442,7 @@ function renderEnv() {
     'music 目录', (ST.music_dir || "（未找到）") + (pool.count != null ? (" · " + pool.count + " / " + pool.cap + " 首 · " + pool.mb + " MB") : "")]);
   rows.push([_ico('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6 3 12l5 6M16 6l5 6-5 6M13.5 4l-3 16"/></svg>'),
     'Python ' + esc(ST.python || "—"),
-    ST.deps_ok ? '依赖齐全（requests / mutagen / cryptography / pillow / qrcode）' : '缺少部分依赖 —— 到「设置 › 工具」点「一键安装 / 更新」会自动补装']);
+    ST.deps_ok ? '依赖齐全（requests / mutagen / cryptography / pillow）' : '缺少部分依赖 —— 到「设置 › 工具」点「一键安装 / 更新」会自动补装']);
   el.innerHTML = rows.map(r => '<div class="grow">' + r[0] + '<div class="gmain"><div class="gt">' + r[1] + '</div><div class="gs">' + esc(r[2]) + '</div></div></div>').join("");
 }
 async function openDir(which) {
@@ -3429,7 +3692,7 @@ function go(tab, sub) {
     const st = $("#sub-title"), sd = $("#sub-desc");
     if (st) st.textContent = meta[0];
     if (sd) sd.textContent = meta[1];
-    if (SUB === "playlists") loadPlaylists();
+    if (SUB === "playlists") { plResetView(); loadPlaylists(); }
     if (SUB === "lyrics") loadLyricsInfo();
   }
   const m = $("#main"); if (m) m.scrollTop = 0;

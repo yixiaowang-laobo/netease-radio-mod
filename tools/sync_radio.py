@@ -1261,6 +1261,9 @@ def main():
             try:
                 prefs = dict(prefs)
                 prefs["provider"] = provider
+                _pby = prefs.get("playlists_by_provider")
+                if isinstance(_pby, dict) and isinstance(_pby.get(provider), list) and _pby[provider]:
+                    prefs["playlists"] = list(_pby[provider])   # 每个音源各自的歌单来源
                 P.save_prefs(runner, prefs)
             except Exception as e:
                 log.info("保存音源设置失败（不影响本次同步）: %r", e)
@@ -1565,7 +1568,11 @@ def main():
     if args.source:
         playlists = [t.strip() for t in str(args.source).split(",") if t.strip()]
     else:
-        playlists = prefs.get("playlists") or gr.get("playlists") or cfg.get("playlists") or ["fav"]
+        # 每个音源各自的歌单来源（面板「歌单来源」按音源分别保存）；老配置没有这份就沿用 playlists
+        _pby = prefs.get("playlists_by_provider")
+        _mine = _pby.get(provider) if isinstance(_pby, dict) else None
+        playlists = (_mine if isinstance(_mine, list) and _mine else None) or \
+            prefs.get("playlists") or gr.get("playlists") or cfg.get("playlists") or ["fav"]
     try:
         all_ids, labels = collect_candidates(src, uid, playlists, log)
     except SourceError as e:
@@ -1896,7 +1903,10 @@ def main():
                  for k, n in sorted(skip_counts.items(), key=lambda kv: -kv[1])]
         log.info("跳过原因：%s", "；".join(parts))
         if skip_counts.get(KIND_VIP):
-            log.info("  （VIP / 付费歌不做跨平台找源，直接跳过；想听可以在对应平台客户端里听）")
+            if provider == "kugou":
+                log.info("  （酷狗：付费单曲 / 数字专辑 VIP 会员也不含，需在酷狗单独购买；其余会员曲需豪华VIP / 音乐包）")
+            else:
+                log.info("  （VIP / 付费歌不做跨平台找源，直接跳过；想听可以在对应平台客户端里听）")
     # 池子还是没满 —— 说明可选歌曲不够（或大量被跳过），给出补救办法（--all 时不是按上限填，不提示）
     if not args.all:
         _warn_if_pool_short(len(tracks), pool_target, len(all_ids), log)
