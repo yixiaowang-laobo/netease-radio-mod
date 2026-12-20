@@ -9,6 +9,14 @@
 
 ---
 
+## v2.1.2 · 2026-12-20
+
+### 修复
+
+- **歌单翻页把电台切走 → 翻页键改右摇杆（RX 轴）+ PageUp/PageDown**（2026-12-20 21:29）：`DISABLE_CONTROL_ACTION` 第三参改 true 后 `IS_CONTROL_PRESSED` 已被压成 false（ui_kit 的 `game action left fires` 日志消失），但 GTA6 车载电台轮盘是**引擎层直接读手柄输入**的，不受 control 禁用影响（只有 DpadLeft 会切：它就是游戏电台轮盘键）；翻页改 `vise.input.pad_axis("RX")`（阈值 ±0.6、回中 ±0.3 重新武装）+ 键盘 PageUp/PageDown，hints 改 `btn_rs_left/btn_rs_right`。保留 RADIO_BLOCK / NAV_BLOCK（12 个方向键 hash）/ block_pause 的 true（暂停菜单、歌词调整模式屏蔽仍受益）。
+- **歌单页操作提示与游戏按键提示重叠**（2026-12-20 21:38）：`ui_kit_page.luau` 加可选 `hints_lift`（UI 单位，1080 高坐标自动适配分辨率），`Parts.hints(hints, nil, G.hints_cap_top - hints_lift)`；歌单页传 `hints_lift = 80`（95% → 约 88% 屏高），让开游戏右下角「B 跳舞」等提示。
+- **`DISABLE_CONTROL_ACTION` 第三参修正（false → true）**（2026-12-20 21:13）：`netease_playlist.luau`（block_pause / block_radio）、`netease_lyrics.luau`（ADJUST_BLOCK）、`lib/ui_kit_game.luau`（block()）——第三参 `disable` 传 true 才是禁用，之前传 false 等于没禁。
+
 ## v2.1.1 · 2026-12-20
 
 ### 变更

@@ -36,6 +36,9 @@ function Page.new(o: { [string]: any })
     self.bar = o.bar or "boxed"
     self.save = o.save
     self.extra_hints = o.hints
+    -- 操作提示整体上移（UI 单位，1080 高；默认 0 = 游戏原本的底部位置）。
+    -- 给「页脚提示会和游戏自己的右下角按键提示重叠」的页面用（如歌单页）。
+    self.hints_lift = tonumber(o.hints_lift) or 0
     self.on_open = o.on_open
     self.on_close = o.on_close
     self.on_key = o.on_key
@@ -332,7 +335,7 @@ function Page:draw(on_top: boolean?)
             table.insert(hints, h)
         end
         table.insert(hints, { "back", if top then "Exit" else "Back" })
-        Parts.hints(hints, nil, G.hints_cap_top)
+        Parts.hints(hints, nil, G.hints_cap_top - (self.hints_lift or 0))
     end
 end
 

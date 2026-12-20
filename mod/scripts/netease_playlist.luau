@@ -156,13 +156,16 @@ local function page_title(tab)
 end
 
 local page_hints = cjk_ok
-    and { { "accept", "播放" }, { "left", "上一页" }, { "right", "下一页" }, { "tab_left", "切换来源" } }
-    or { { "accept", "Play" }, { "left", "Prev" }, { "right", "Next" }, { "tab_left", "Source" } }
+    and { { "accept", "播放" }, { "btn_rs_left", "上一页" }, { "btn_rs_right", "下一页" }, { "tab_left", "切换来源" } }
+    or { { "accept", "Play" }, { "btn_rs_left", "Prev" }, { "btn_rs_right", "Next" }, { "tab_left", "Source" } }
 
 local page = UI.page({
     title = page_title(tabs_data[1]),
     tabs = page_tabs,
     hints = page_hints,
+    -- 页脚操作提示上移 80 单位（1080 高坐标，随分辨率自动缩放）：
+    -- 原来贴在底部（约 95% 屏高）会和游戏自己的右下角按键提示（「B 跳舞」等）叠在一起。
+    hints_lift = 80,
 })
 page_ref = page
 
@@ -247,36 +250,101 @@ end
 -- VEH_NEXT_RADIO_TRACK 0xF7FA2DDC / VEH_PREV_RADIO_TRACK 0x0A94C4FF。
 -- ui_kit 的 BLOCK 只禁了 NEXT/PREV_RADIO，没禁轮盘本身，所以这里单独补上。
 local RADIO_BLOCK = { 0x4915AC0A, 0xF9FA6BC8, 0x14C7291D, 0x22E0F7E7, 0x9785CE13, 0xF7FA2DDC, 0x0A94C4FF }
+-- 2026-12-20 21:22 实机日志定位：按十字键左时 INPUT_GAME_MENU_LEFT (0xAD7FCC5B) /
+-- INPUT_FRONTEND_LEFT (0xA65EBAB4) 为 true，紧接着电台就被切走 —— 游戏的电台轮盘走的是
+-- 「前端/菜单」方向键，不是上面那组车载电台 control。把三组方向键（game menu / script pad /
+-- frontend 的 left/right/up/down）一起禁掉；ui_kit 菜单的按键读取有 vise.input 的 pad / 键盘
+-- 兜底（不走 IS_CONTROL_PRESSED），所以歌单翻页、上下选行不受影响。
+local NAV_BLOCK = {
+    0xAD7FCC5B, 0x1AF81D9E, 0xA65EBAB4, -- left  (game menu / script pad / frontend)
+    0x65F9EC5B, 0x82A9B758, 0xDEB34313, -- right
+    0x911CB09E, 0x0DC15ADD, 0x6319DB71, -- up
+    0x4403F97F, 0xB1DA5574, 0x05CA7C52, -- down
+}
+local dbg_dis_logged = false
 local function block_radio()
-    for _, h in ipairs(RADIO_BLOCK) do
-        for _, grp in ipairs({ 0, 1, 2 }) do
-            -- 第三参必须是 true（禁用）；false 是不禁用，以前写 false 所以翻页仍会切台
-            pcall(vise.native.call, "PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", grp, h, true)
+    local first = not dbg_dis_logged
+    for _, list in ipairs({ RADIO_BLOCK, NAV_BLOCK }) do
+        for _, h in ipairs(list) do
+            for _, grp in ipairs({ 0, 1, 2 }) do
+                -- 第三参必须是 true（禁用）；false 是不禁用，以前写 false 所以翻页仍会切台
+                local ok, err = pcall(vise.native.call, "PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", grp, h, true)
+                if first and not ok then
+                    pcall(vise.log, "[netease-playlist] dbg disable err: " .. tostring(err))
+                end
+            end
         end
+    end
+    if first then
+        dbg_dis_logged = true
+        pcall(vise.log, "[netease-playlist] dbg block_radio first call ok")
     end
 end
 
--- 翻页键：十字键左/右（手柄）或 ←/→（键盘），只在歌单开着时响应。
--- 用 just_pressed（不是 is_down）：打开歌单时按住左键开轮盘的那一下不会立刻翻页。
+-- 诊断（2026-12-20 21:2x：翻页仍切台时定位是 hash 不对还是 DISABLE 没生效）：
+-- 歌单打开时每 0.25s 读一次候选 control，按下时把命中的 hash 打进日志。
+-- 日志里出现 "dbg pressed: xxx=1" → 该 hash 就是游戏在读的 control；
+-- 一个都没有 → 候选 hash 不对（GTA6 换了 control）。
+local DBG_HASHES = {
+    { "VEH_RADIO_WHEEL", 0x4915AC0A }, { "RADIO_WHEEL_LR", 0xF9FA6BC8 }, { "RADIO_WHEEL_UD", 0x14C7291D },
+    { "VEH_NEXT_RADIO", 0x22E0F7E7 }, { "VEH_PREV_RADIO", 0x9785CE13 },
+    { "VEH_NEXT_TRACK", 0xF7FA2DDC }, { "VEH_PREV_TRACK", 0x0A94C4FF },
+    { "NEXT_RADIO", 0x2C50A1BB }, { "PREV_RADIO", 0xDA8E6051 }, { "RADIO_WHEEL", 0x964B5966 },
+    { "VEH_RADIO_WHEEL_LR", 0x8FDF44CF },
+    { "GAME_MENU_LEFT", 0xAD7FCC5B }, { "FRONTEND_LEFT", 0xA65EBAB4 },
+    { "GAME_MENU_RIGHT", 0x65F9EC5B }, { "FRONTEND_RIGHT", 0xDEB34313 },
+}
+local dbg_last = -1.0
+local function dbg_probe(now)
+    if now - dbg_last < 0.25 then
+        return
+    end
+    dbg_last = now
+    local hits = {}
+    for _, it in ipairs(DBG_HASHES) do
+        local okp, pr = pcall(vise.native.call, "PAD::IS_CONTROL_PRESSED", "i32,u32->b", 0, it[2])
+        if okp and pr then
+            hits[#hits + 1] = it[1]
+        end
+    end
+    if #hits > 0 then
+        pcall(vise.log, "[netease-playlist] dbg pressed: " .. table.concat(hits, " "))
+    end
+end
+
+-- 翻页键：手柄右摇杆左右（RX 轴，推一下翻一页，回中后才算下一次）或键盘 PageUp / PageDown。
+-- ⚠ 不能用十字键左右：2026-12-20 21:29 实机确认——GTA6 车载 DpadLeft 是引擎层直接读手柄输入
+--   打开电台轮盘/切台的，DISABLE_CONTROL_ACTION 拦不住（禁了 frontend/game menu left 后
+--   IS_CONTROL_PRESSED 已经是 false，电台照样被切走；只有左键会切、右键不会）。
+--   右摇杆左右在车里只转镜头，不碰电台。
+local rx_armed = true
 local function page_key()
-    local ok_l, pl = pcall(vise.input.pad_just_pressed, "DPAD_LEFT")
-    if ok_l and pl then
+    local rx = 0.0
+    local ok_rx, v = pcall(vise.input.pad_axis, "RX")
+    if ok_rx and type(v) == "number" then
+        rx = v
+    end
+    if rx_armed and rx <= -0.6 then
+        rx_armed = false
         return -1
-    end
-    local ok_r, pr = pcall(vise.input.pad_just_pressed, "DPAD_RIGHT")
-    if ok_r and pr then
+    elseif rx_armed and rx >= 0.6 then
+        rx_armed = false
         return 1
+    elseif rx > -0.3 and rx < 0.3 then
+        rx_armed = true
     end
-    local ok_kl, kl = pcall(vise.input.just_pressed, "LEFT")
+    local ok_kl, kl = pcall(vise.input.just_pressed, "PAGEUP")
     if ok_kl and kl then
         return -1
     end
-    local ok_kr, kr = pcall(vise.input.just_pressed, "RIGHT")
+    local ok_kr, kr = pcall(vise.input.just_pressed, "PAGEDOWN")
     if ok_kr and kr then
         return 1
     end
     return 0
 end
+
+pcall(vise.log, "[netease-playlist] loaded rev 2026-12-20-2130")
 
 vise.on_tick(function(dt)
     local now = 0.0
@@ -330,6 +398,7 @@ vise.on_tick(function(dt)
     -- 歌单开着：禁掉电台轮盘 / 切台（十字键左右只翻页，不切歌台）
     if open then
         block_radio()
+        dbg_probe(now)
     end
 
     UI.tick(dt)
