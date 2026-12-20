@@ -80,6 +80,16 @@ git status -sb
 5. `README_必读.txt` 首行
 6. `AI安装指令.md` 首行（及示例目录名 `网易云电台Mod_vX.Y[.Z]/`）
 
+**自动升版（2026-12-20 起，用户要求「以后版本号要自动更新」）**：不再手改这六处，跑
+`python tools\bump_version.py --auto`（或 `--bump minor|patch` / `--to 2.2`）——
+自动改六处 + `docs/AI协作指南.md` / `docs/工作流.md` 的「当前版本」+ `release-notes/更新说明_vX.txt`
+（改名 / 版本行 / 打包日期）+ `docs/CHANGELOG.md` 新节（列出上次升版后的提交）+ 重算 `SHA256SUMS.txt`。
+`tools\make_clean_pkg.py` 打包前**默认自动调用**：上次升版之后有新改动（git 提交或工作区改动）就升
+（`feat` 提交升次版本，否则升修订号；没改动不动），`--no-bump` 关闭。
+
+**更新说明（`release-notes/更新说明_vX.txt` → 包内 `更新说明.txt`）是给玩家看的**：保持简洁，
+只写玩家能感知的变化 + 简短安装 / 升级说明；别贴内部实现细节（VA / 钩子 / 字段名 / 脚本内部流程）。
+
 ### 打玩家发布包（纯净版）的规则
 
 **外发给玩家的「纯净版」用 `python tools\make_clean_pkg.py`**（不是 `make_release.py` —— 后者是完整仓库快照，只给开发者/备份）：

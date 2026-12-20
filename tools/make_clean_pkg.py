@@ -38,6 +38,8 @@
   · SHA256SUMS.txt ← 按纯净版**实际文件**重新生成（仓库那份含被排掉的开发文件条目，不能直接用）
 
 版本号取自 tools/install_mod.py 的 VERSION（单一来源，不单独维护）。
+打包前默认自动调用 tools/bump_version.py：上次升版之后有新改动（git 提交或工作区改动）就自动升版
+（feat 提交升次版本，否则升修订号），六处版本号 + 更新说明 + CHANGELOG 一起改；`--no-bump` 可关闭。
 
 用法：
     python tools\\make_clean_pkg.py                       # 默认写到 K:\\全部产物归档\\<今天>\\其他_未分类\\
@@ -109,6 +111,7 @@ EXCLUDE_NAME = {
     "make_sums.py",
     "make_release.py",
     "make_clean_pkg.py",
+    "bump_version.py",
     "localize_custom_radio.py",
     "diagnose_npc_voice.py",
     "test_split_song_name.py",
@@ -142,6 +145,7 @@ PRIVATE_NAMES = {"config.json", "accounts.json", "runner_paths.json", "sync_stat
 
 # 开发侧脚本（自检：包内不能出现这些 .py）
 DEV_PY_NAMES = {"check_repo.py", "make_sums.py", "make_release.py", "make_clean_pkg.py",
+                "bump_version.py",
                 "localize_custom_radio.py", "diagnose_npc_voice.py",
                 "test_split_song_name.py", "test_sources.py",
                 "launcher.py", "build_exe.py"}
@@ -232,12 +236,28 @@ def _zip_write_bytes(zf, arc, data):
 
 
 def main():
-    ver = read_version()
     ap = argparse.ArgumentParser(description="打纯净版外发包（只留玩家运行必需 + 更新说明 + 包内 SHA256SUMS）")
     ap.add_argument("--out", default="", help="输出 zip 路径（默认 K:\\全部产物归档\\<今天>\\其他_未分类\\网易云电台Mod_v<版本>_纯净版.zip）")
     ap.add_argument("--top", default="", help="zip 内顶层目录名（默认 网易云电台Mod_v<版本>）")
     ap.add_argument("--notes", default="", help="玩家版更新说明 txt（默认自动找 更新说明_v<版本>.txt）")
+    ap.add_argument("--no-bump", action="store_true",
+                    help="不自动升版本号（默认：上次升版后又有改动时，自动调用 tools/bump_version.py 升版）")
     args = ap.parse_args()
+
+    # 2026-12-20 用户要求「以后版本号要自动更新」：打包前默认自动升版。
+    # 规则见 tools/bump_version.py：上次升版后的提交有 feat → 升次版本，否则升修订号；
+    # 没有新改动就跳过（所以升版 commit 之后再打包不会重复升）。
+    if not args.no_bump:
+        try:
+            import bump_version
+            res = bump_version.auto_bump(quiet=True)
+            if res.get("bumped"):
+                print("[版本] 自动升版 v%s -> v%s（%s）—— 记得把升版改动 commit 进仓库"
+                      % (res["old"], res["new"], res["kind"]))
+        except Exception as e:
+            print("[提示] 自动升版跳过：%s" % e)
+
+    ver = read_version()
 
     if args.out:
         zpath = os.path.abspath(args.out)
