@@ -4,7 +4,11 @@
 做什么：
   1. 扫描 runner 的音乐目录（plugins\\gta6-custom-radio\\music），读每首歌的音频标签（title / artist，
      和游戏里轮盘显示的一致；读不到标签就按文件名「歌名 - 歌手」）
-  2. 歌词：本地缓存 tools\\lyrics_cache.json 命中直接用，没有就查网易云搜索 / 歌词接口
+  2. 歌词：本地缓存 tools\\lyrics_cache.json 命中直接用（按「音源|歌手|歌名」分键）；
+     没有就按歌曲来源音源查歌词（酷狗来源→酷狗、QQ 来源→QQ、网易云来源→网易云，
+     找不到再用其它音源兜底）；候选要同名 + 歌手对得上 + 时长接近音频
+     每行尽量带「句尾秒」（逐字歌词：同源网易云 YRC / 酷狗 KRC；网易云没 YRC 的用酷狗 KRC 跨源补，带门控），
+     游戏里卡拉OK 粉条扫到句尾就停（换气 / 间奏时不再继续滚）
   3. 用 PIL 把每首歌的歌词渲染成透明长条 PNG（白字黑描边、右对齐，每页 52 行）：
        <runner>\\scripts\\lyrics\\<id>_<内容指纹>_p<N>.png
      文件名带内容指纹：歌词没变就直接复用已有图片，不重画
@@ -22,6 +26,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -198,6 +203,8 @@ def is_credit_line(body):
         return True
     if re.match(r"^(ISRC|UPC)\b", s, re.IGNORECASE):
         return True
+    if re.match(r"^(?:OP|SP)(?:\s*[/&]\s*(?:OP|SP))?\s*[:：]", s, re.IGNORECASE):
+        return True                      # OP：/ SP：/ OP/SP：（版权方 / 代理公司，酷狗/QQ 官方 LRC 常见）
     if re.match(r"^.{0,30}出品$", s):     # 「-某某制作组-出品」「网易云音乐特别企划“…”出品」
         return True
     m = re.match(r"^([^:：]{1,80})[:：]", s)
@@ -244,8 +251,25 @@ def clean_lyric_text(s):
     return (s or "").translate(_ZW_CHARS).strip()
 
 
-def parse_lrc(text):
-    """LRC -> [[t_seconds, text], ...]（按时间排序；保留空行作为间奏/静音标记）。"""
+def _is_title_line(body, title, artist=None):
+    """「歌名 - 歌手 (Jay Chou)」这类标题行（酷狗/QQ 官方 LRC 0 秒处）→ 当元信息过滤。
+
+    只在给了歌名时启用（parse_lrc 传了 title）。正常歌词句不会出现「整句含歌名 + 空格-空格」的结构。
+    """
+    s = (body or "").strip()
+    if not s or len(s) > 60:
+        return False
+    nt = _norm(title)
+    if not nt or nt not in _norm(s):
+        return False
+    return bool(re.search(r"\s[-–—]\s", s))
+
+
+def parse_lrc(text, title=None, artist=None):
+    """LRC -> [[t_seconds, text], ...]（按时间排序；保留空行作为间奏/静音标记）。
+
+    title/artist 可选：给了就顺带过滤「歌名 - 歌手 (英文名)」标题行（酷狗/QQ 官方 LRC 第一行）。
+    """
     rows = []
     offset = 0.0
     for raw in (text or "").splitlines():
@@ -273,11 +297,154 @@ def parse_lrc(text):
             continue
         if body and is_credit_line(body):
             continue
+        if body and title and _is_title_line(body, title, artist):
+            continue
         for mm in tags:
             t = int(mm.group(1)) * 60.0 + float(mm.group(2)) + offset
             rows.append([round(max(0.0, t), 2), body])
     rows.sort(key=lambda x: x[0])
     return rows
+
+
+# ---- 逐字句尾（卡拉OK 换气停）：rows 的第三元素是「句尾秒」（0 = 没有）----
+TIMED_MATCH_WIN = 0.8      # 逐字行首和 LRC 行首最多差这么多秒（同版本实测 ≤0.5s；YRC 有版本偏移时先 _estimate_off 对齐）
+TIMED_MIN_DUR = 0.15       # 逐字句长至少这么久才当句尾（再短视为拆字/标记）
+TIMED_OFF_LIMIT = 2.5      # 估版本偏移时只看 |差| ≤ 这么多秒的同文本行
+TIMED_CROSS_MIN_LINES = 4  # 跨源补句尾：总非空行至少这么多才试
+TIMED_CROSS_NEED_FRAC = 0.20   #   缺句尾的行占非空行 ≥20%（且 ≥4 行）才试
+TIMED_CROSS_EFF_FRAC = 0.35    #   新增「有效句尾」（early 停在下一行前）≥35% 非空行才采用
+
+
+def _norm_timed(s):
+    """逐字对齐用的文本归一化：保留中英文数字，去掉一切标点和空白（比 _norm 宽）。"""
+    return re.sub(r"[\W_]+", "", str(s or "").lower())
+
+
+def _row_end(r):
+    """取一行的句尾秒（没有 / 无效返回 0.0）。"""
+    if len(r) > 2:
+        try:
+            e = float(r[2] or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        return e if e > float(r[0]) + 0.05 else 0.0
+    return 0.0
+
+
+def _estimate_off(rows, timed):
+    """估「逐字歌词版本」相对 LRC 的整体偏移（中位数）。
+    同歌的 YRC 有时和 LRC 不是同一版本（整体差几秒，如《两只恋人》首行 +6.6s、副歌 +1s）；
+    文本相同、|st - t| ≤ TIMED_OFF_LIMIT 的样本取中位数当 off；样本 <3 返回 0。"""
+    by = {}
+    for st, en, tt in timed or []:
+        n = _norm_timed(tt)
+        if n:
+            by.setdefault(n, []).append(float(st))
+    if not by:
+        return 0.0
+    diffs = []
+    for r in rows:
+        n = _norm_timed(r[1] if len(r) > 1 else "")
+        if not n:
+            continue
+        t = float(r[0])
+        for st in by.get(n, ()):
+            d = st - t
+            if abs(d) <= TIMED_OFF_LIMIT:
+                diffs.append(d)
+    if len(diffs) < 3:
+        return 0.0
+    diffs.sort()
+    return diffs[len(diffs) // 2]
+
+
+def attach_timed_ends(rows, timed, win=TIMED_MATCH_WIN):
+    """用逐字歌词 timed=[(行首秒, 句尾秒, 文本), ...] 给 rows 补句尾（返回新 rows）。
+    规则：按归一化文本精确匹配；行首对得上 t+off（|差|≤win）才认；句尾 = t + 本行逐字时长；
+    钳到下一行时间，且必须 > t+0.05。已有有效句尾的行不覆盖。认不上的行不填（end=0）。
+    """
+    out = [[r[0], r[1] if len(r) > 1 else "", float(r[2]) if len(r) > 2 and r[2] else 0.0]
+           for r in rows]
+    if not timed or not out:
+        return out
+    off = _estimate_off(out, timed)
+    by = {}
+    for st, en, tt in timed:
+        n = _norm_timed(tt)
+        if n:
+            by.setdefault(n, []).append((float(st), float(en)))
+    nrow = len(out)
+    for i, r in enumerate(out):
+        if _row_end(r) > 0:
+            continue
+        txt = r[1]
+        if not str(txt or "").strip():
+            continue
+        cands = by.get(_norm_timed(txt))
+        if not cands:
+            continue
+        t = float(r[0])
+        target = t + off
+        st, en = min(cands, key=lambda c: abs(c[0] - target))
+        if abs(st - target) > win:
+            continue
+        dur = en - st
+        if dur < TIMED_MIN_DUR:
+            continue
+        end_t = t + dur
+        if i + 1 < nrow and end_t > float(out[i + 1][0]):
+            end_t = float(out[i + 1][0])
+        if end_t <= t + 0.05:
+            continue
+        r[2] = round(end_t, 2)
+    return out
+
+
+def _timed_effective(rows):
+    """有「有效句尾」的非空行数：句尾 > 行首+0.05 且明显早于下一行（< 下一行 - 0.3s，
+    或者就是最后一行）。贴到下一行的句尾对卡拉OK 停没有意义，不算。"""
+    cnt = 0
+    nrow = len(rows)
+    for i, r in enumerate(rows):
+        if not str(r[1] if len(r) > 1 else "").strip():
+            continue
+        e = _row_end(r)
+        if e <= 0:
+            continue
+        if i + 1 < nrow and e >= float(rows[i + 1][0]) - 0.3:
+            continue
+        cnt += 1
+    return cnt
+
+
+def _grants_cross_timed(rows):
+    """跨源逐字补句尾的门控前条件：非空行 ≥4 且缺句尾的非空行 ≥ max(4, 20% 非空行)。"""
+    total = 0
+    need = 0
+    for r in rows:
+        if not str(r[1] if len(r) > 1 else "").strip():
+            continue
+        total += 1
+        if _row_end(r) <= 0:
+            need += 1
+    if total < TIMED_CROSS_MIN_LINES:
+        return False, 0
+    return need >= max(4, int(math.ceil(total * TIMED_CROSS_NEED_FRAC))), total
+
+
+def _attach_cross_timed(rows, timed):
+    """跨源补句尾（带门控）：返回补完的 rows 或 None（不采用）。
+    只有「新增有效句尾 ≥ max(4, 35% 总非空行)」才采用 —— 版本对不上（如《赤伶》整首偏 4s）
+    强行套会把句尾配错，宁可不要（游戏退回旧行为：扫到下一行）。"""
+    ok, total = _grants_cross_timed(rows)
+    if not ok:
+        return None
+    before = _timed_effective(rows)
+    trial = attach_timed_ends(rows, timed)
+    gained = _timed_effective(trial) - before
+    if gained < max(4, int(math.ceil(total * TIMED_CROSS_EFF_FRAC))):
+        return None
+    return trial
 
 
 # ---------------------------------------------------------------------- 歌词接口
@@ -295,11 +462,21 @@ class LyricsCache:
         self.normalize()
 
     def normalize(self):
-        """把缓存里的歌词文本统一清洗（去掉旧缓存里混入的 BOM/零宽字符），有变化就写回。"""
+        """载入时清洗旧缓存：去 BOM/零宽字符 + 滤制作名单行 + 丢弃不再信任的旧格式条目。
+
+        缓存条目只有一种现行形态：dict { v, src, dur, ts, rows: [[t, text, end], ...] }
+        （带来源音源 + 音频时长 + 每行句尾秒）。v2 的 [[t, text], ...] 没有句尾、旧版裸数组更
+        「不知道从哪个音源来的」（错歌词的来源）—— 一律丢掉，等下次按来源音源重抓
+        （v2.1.6 之后首次预生成会全部重抓一遍，顺带把逐字句尾补上）。
+        """
         changed = False
-        for k, rows in list(self.data.items()):
-            if not isinstance(rows, list):
+        for k, val in list(self.data.items()):
+            if not (isinstance(val, dict) and val.get("v") == LYRIC_CACHE_VER
+                    and isinstance(val.get("rows"), list)):
+                self.data.pop(k, None)
+                changed = True
                 continue
+            rows = val["rows"]
             out = []
             for r in rows:
                 try:
@@ -311,12 +488,19 @@ class LyricsCache:
                     # 旧缓存里混进来的制作名单行：统一过滤掉（新抓的歌词在 parse_lrc 里就滤了）
                     changed = True
                     continue
-                if txt != r[1] or len(r) != 2:
+                try:
+                    end = float(r[2] or 0.0) if len(r) > 2 else 0.0
+                except (TypeError, ValueError):
+                    end = 0.0
+                if end <= t + 0.05:
+                    end = 0.0
+                end = round(end, 2) if end else 0.0
+                if txt != r[1] or len(r) != 3 or (end and end != r[2]):
                     changed = True
-                out.append([r[0], txt])
+                out.append([r[0], txt, end])
             if out != rows:
                 changed = True
-            self.data[k] = out
+            val["rows"] = out
         if changed:
             self.save()
         return changed
@@ -335,37 +519,10 @@ class LyricsCache:
                 pass
 
 
-def cache_key(artist, title):
-    return _norm(artist) + "|" + _norm(title)
-
-
-def _search_songs(session, title, artist):
-    q = (title + " " + artist).strip()
-    for path, params in (
-        ("/api/search/get", {"s": q, "type": 1, "offset": 0, "limit": 8, "total": "true"}),
-        ("/api/cloudsearch/pc", {"s": q, "type": 1, "offset": 0, "limit": 8, "total": "true"}),
-    ):
-        try:
-            r = session.get(BASE + path, params=params, timeout=10)
-            d = r.json()
-        except Exception:
-            continue
-        songs = (d.get("result") or {}).get("songs") or []
-        if songs:
-            return songs
-    return []
-
-
-def _fetch_lrc(session, sid):
-    """返回歌词文本；请求失败返回 None。"""
-    try:
-        r = session.get(BASE + "/api/song/lyric",
-                        params={"id": sid, "lv": 1, "kv": 1, "tv": -1,
-                                "timestamp": int(time.time() * 1000)}, timeout=10)
-        d = r.json()
-        return ((d.get("lrc") or {}).get("lyric") or "")
-    except Exception:
-        return None
+def cache_key(artist, title, provider="netease"):
+    """歌词缓存键：音源前缀 + 规范化歌手 + 规范化歌名（不同音源的歌词各存各的）。"""
+    p = str(provider or "netease").strip().lower()
+    return p + "|" + _norm(artist) + "|" + _norm(title)
 
 
 def _artists_text(artists):
@@ -379,55 +536,132 @@ def _artists_text(artists):
                 parts.append(a.get("name") or "")
             elif a:
                 parts.append(str(a))
-        return "".join(parts)
+        return " / ".join(str(p).strip() for p in parts if str(p).strip())
     return ""
 
 
-def _rank_candidates(songs, title, artist):
-    nt, na = _norm(title), _norm(artist)
-    both, title_only, rest = [], [], []
-    for s in songs:
-        sn = _norm(s.get("name") or "")
-        sa = _norm(_artists_text(s.get("artists")))
-        if sn == nt and na and (na in sa or sa in na):
-            both.append(s)
-        elif sn == nt:
-            title_only.append(s)
-        else:
-            rest.append(s)
-    # 同名但歌手对不上的也排后面，先不放进来
-    return both + title_only + rest
+# 歌词从哪找：「从哪个音源导入的歌，就优先从哪个音源找歌词」（来源音源排第一，其余两家兜底）
+PROVIDER_ORDER = ("netease", "qq", "kugou")
+PROVIDER_LABEL = {"netease": "网易云音乐", "qq": "QQ 音乐", "kugou": "酷狗音乐", "local": "本地"}
+LYRIC_CACHE_VER = 3      # 缓存条目格式版本（v3：rows=[t,text,end] 带句尾；v2 没有句尾一并丢弃重抓）
 
 
-def _fallback_sources():
-    """按顺序给「网易云搜不到/抓不到」的歌兜底：QQ 音乐 → 酷狗音乐（都是公开搜索/歌词接口，不用登录）。
+def _provider_order(provider):
+    """这首歌查歌词的音源顺序：来源音源优先，其余两家兜底；未知 / 本地文件走默认顺序。"""
+    p = str(provider or "").strip().lower()
+    if p not in PROVIDER_ORDER:
+        return list(PROVIDER_ORDER)
+    return [p] + [x for x in PROVIDER_ORDER if x != p]
 
-    只在首次真正需要时创建（单例缓存）—— 大多数歌网易云就能抓到，不必白白建两个 Session。
-    返回 list[(name, source)]；import 失败（缺依赖/文件）时返回空列表，不影响网易云主路径。
+
+def _split_artists(s):
+    """「A / B、C & D」→ ["A", "B", "C", "D"]。"""
+    return [a.strip() for a in re.split(r"\s*[/、,，&＆]\s*", _artists_text(s)) if a.strip()]
+
+
+def _artist_match(want, got):
+    """歌手是否对得上：规范化后，任一位「想要」的歌手和候选任一位相同 / 互相包含。"""
+    wl = [_norm(a) for a in _split_artists(want) if _norm(a)]
+    gl = [_norm(a) for a in _split_artists(got) if _norm(a)]
+    if not wl or not gl:
+        return False
+    for w in wl:
+        for g in gl:
+            if w == g or w in g or g in w:
+                return True
+    return False
+
+
+def _dur_sec(v):
+    """候选时长统一成秒：网易云接口给毫秒（>10000），QQ / 酷狗给秒。"""
+    try:
+        f = float(v or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if f <= 0:
+        return 0.0
+    return f / 1000.0 if f > 10000 else f
+
+
+def _dur_ok(cand_sec, dur_sec):
+    """候选时长和音频时长是否对得上（±max(8s, 4%)）；任一方未知时不当否决项。"""
+    if not dur_sec or dur_sec <= 0 or not cand_sec or cand_sec <= 0:
+        return True
+    return abs(cand_sec - dur_sec) <= max(8.0, dur_sec * 0.04)
+
+
+def _cand_tier(s, title, artist, dur=0.0):
+    """候选可信度分级（越小越可信；只有 0/1/2 会被采用）。
+
+    0 同名 + 歌手对得上 + 时长对得上（或时长未知）
+    1 同名 + 歌手对得上，但时长对不上（可能音频时长读不到 / 候选时长标注不准）
+    2 同名 + 候选没写歌手 + 时长对得上（歌曲无歌手标签时靠时长认）
+    3 同名，但歌手对不上（别人的版本 / 翻唱，如《花海》的「中孝介」日文版、「全网找歌君」翻唱）
+    4 不同名，只是歌手对得上
+    5 其余
     """
-    global _FALLBACK_SOURCES
-    if _FALLBACK_SOURCES is not None:
-        return _FALLBACK_SOURCES
-    out = []
+    nt, na = _norm(title), _norm(artist)
+    sn = _norm(s.get("name") or "")
+    same = bool(nt) and sn == nt
+    sa = _artists_text(s.get("artists"))
+    if not sa.strip():
+        a_state = "unknown"
+    elif not na or _artist_match(artist, sa):
+        a_state = "ok"
+    else:
+        a_state = "bad"
+    d_ok = _dur_ok(_dur_sec(s.get("duration")), dur)
+    if same:
+        if a_state == "ok" and d_ok:
+            return 0
+        if a_state == "ok":
+            return 1
+        if a_state == "unknown" and d_ok:
+            return 2
+        return 3
+    if a_state == "ok" and na:
+        return 4
+    return 5
+
+
+def _rank_candidates(songs, title, artist, dur=0.0):
+    """候选排序：先按可信度分级（_cand_tier），同级的按时长和音频的差从小到大。"""
+    scored = []
+    for i, s in enumerate(songs or []):
+        t = _cand_tier(s, title, artist, dur)
+        cs = _dur_sec(s.get("duration"))
+        diff = abs(cs - dur) if (dur and dur > 0 and cs > 0) else 0.0
+        scored.append((t, diff, i, s))
+    scored.sort(key=lambda x: (x[0], x[1], x[2]))
+    return [s for _, _, _, s in scored]
+
+
+_SOURCE_CACHE = {}
+
+
+def _source_for_provider(provider):
+    """按音源拿一个 source 实例（公开接口匿名调用，不用登录；同一音源只建一个 Session）。
+
+    三家的歌词接口匿名都能调（酷狗 krcs/lyrics、QQ fcg_query_lyric、网易云 song/lyric）。
+    """
+    if provider in _SOURCE_CACHE:
+        return _SOURCE_CACHE[provider]
+    src = None
     try:
         from nr.sources import get_source
-        for p, label in (("qq", "QQ 音乐"), ("kugou", "酷狗音乐")):
-            try:
-                out.append((label, get_source(p, "")))
-            except Exception:
-                continue
+        src = get_source(provider, "")
     except Exception:
-        out = []
-    _FALLBACK_SOURCES = out
-    return out
+        src = None
+    _SOURCE_CACHE[provider] = src
+    return src
 
 
-_FALLBACK_SOURCES = None
+def _fetch_lyrics_from_source(src, title, artist, dur=0.0):
+    """用某个音源的 search()/lyric() 搜歌 + 取 LRC，返回 (rows, tried_ok)。
 
-
-def _fetch_lyrics_from_source(src, title, artist):
-    """用某个音源（匿名）搜歌 + 取 LRC，返回 (rows, tried_ok)。
-
+    候选按 _cand_tier 分级取 tier 0/1/2：同名 + 歌手对得上（时长尽量对得上）优先；
+    候选没写歌手时，要「同名 + 时长对得上」才认；同名但歌手对不上的（别人的版本 / 翻唱）
+    一律不取（以前只按歌名排序，《花海》就拿到了网易云 251s「全网找歌君」翻唱版的错词）。
     tried_ok=True 表示「接口确实通、只是这首没歌词」（可以写空缓存，下次不再重抓）；
     False 表示搜索/请求失败（不写缓存，下次重试）。
     """
@@ -438,8 +672,105 @@ def _fetch_lyrics_from_source(src, title, artist):
         return [], False
     if not songs:
         return [], False
+    ranked = _rank_candidates(songs, title, artist, dur)
+    cand = []
+    for s in ranked[:8]:
+        t = _cand_tier(s, title, artist, dur)
+        if t <= 2:
+            cand.append((t, s))
     tried_ok = False
-    for s in _rank_candidates(songs, title, artist)[:5]:
+    for tiers in ((0, 1), (2,)):
+        for t, s in cand:
+            if t not in tiers:
+                continue
+            sid = s.get("id")
+            if not sid:
+                continue
+            try:
+                lrc = src.lyric(sid)
+            except Exception:
+                continue
+            if lrc is None:
+                continue
+            tried_ok = True
+            rows = parse_lrc(lrc, title, artist)
+            if rows:
+                return _attach_same_source_timed(src, sid, rows), True
+    return [], tried_ok
+
+
+def _attach_same_source_timed(src, sid, rows):
+    """同一音源、同一个 id 的逐字歌词给 rows 附句尾（YRC / KRC 都是同一份歌词的逐字版）：
+      · 网易云：同 sid 的 YRC（有版本偏移时 _estimate_off 会对齐）；
+      · 酷狗：同候选（id+accesskey）的 KRC（和 LRC 行 100% 对齐）；
+      · QQ 音乐：没有（lyric_timed 默认返回 []）。
+    取不到 / 异常 / 对不上 -> rows 原样（end=0），不影响主流程。"""
+    fn = getattr(src, "lyric_timed", None)
+    if not callable(fn):
+        return rows
+    try:
+        timed = fn(sid) or []
+    except Exception:
+        timed = []
+    if not timed:
+        return rows
+    return attach_timed_ends(rows, timed)
+
+
+def _fetch_lyrics_from_provider(provider, title, artist, dur=0.0):
+    """从指定音源找歌词。返回 (rows, tried_ok)。"""
+    src = _source_for_provider(provider)
+    if src is None:
+        return [], False
+    return _fetch_lyrics_from_source(src, title, artist, dur)
+
+
+def _cand_alt_score(s, title, artist, dur=0.0):
+    """同名「其他版本」候选的合适度（越小越合适；_cand_tier == 3 才用）。
+
+    排序键：(时长差, 候选是否写了歌手)。时长对得上 = 最可能是同一首歌的另一份
+    歌词（不同歌手标注 / 合唱版 / 翻唱版）；时长未知的排最后（不冒险）；没写歌手
+    的排在有歌手标注的后面（信息少，更可能是杂项）。
+    """
+    cs = _dur_sec(s.get("duration"))
+    if dur and dur > 0 and cs > 0:
+        diff = abs(cs - dur)
+    else:
+        diff = 10 ** 6
+    a_state = _artists_text(s.get("artists")).strip()
+    return (diff, 0 if a_state else 1)
+
+
+def _fetch_alt_from_source(src, title, artist, dur=0.0, src_provider=""):
+    """主路径（tier 0/1/2）全都没歌词时，找「同名其他版本」里最合适的歌词补库。
+
+    只在 _cand_tier == 3（同名、但歌手对不上 / 候选没写歌手且时长对不上）里挑：
+      · 要求歌名规范化后完全相同（不要「名字包含」的近似歌，那些多半不是同一首）；
+      · 按时长差从小到大排（时长越接近越可能是同一首歌的另一种标注），时长未知排最后；
+      · 候选没写歌手的排在有歌手标注的后面（信息少、更可能是杂项）；
+      · 取前 3 个候选逐个试 lyric()，第一个解析出非空歌词的就用。
+    返回 (rows, alt_info) 或 ([], None)；alt_info = {"name","artists","dur","diff","provider"}，
+    diff = -1.0 表示音频时长未知（没法比较）。
+    """
+    q = (title + " " + artist).strip()
+    try:
+        songs = src.search(q, page=1, limit=8) or []
+    except Exception:
+        return [], None
+    cands = []
+    for i, s in enumerate(songs):
+        if _cand_tier(s, title, artist, dur) != 3:
+            continue
+        # 只接受「歌名完全一样」的版本（规范化后）；tier 3 里也可能混入近似名
+        if _norm(s.get("name") or "") != _norm(title):
+            continue
+        sc = _cand_alt_score(s, title, artist, dur)
+        cands.append((sc[0], sc[1], i, s))
+    if not cands:
+        return [], None
+    cands.sort(key=lambda x: (x[0], x[1], x[2]))
+    best = None
+    for diff, no_artist, _i, s in cands[:3]:
         sid = s.get("id")
         if not sid:
             continue
@@ -449,54 +780,143 @@ def _fetch_lyrics_from_source(src, title, artist):
             continue
         if lrc is None:
             continue
-        tried_ok = True
-        rows = parse_lrc(lrc)
-        if rows:
-            return rows, True
-    return [], tried_ok
+        rows = parse_lrc(lrc, title, artist)
+        if not rows:
+            continue
+        info = {
+            "name": str(s.get("name") or ""),
+            "artists": _artists_text(s.get("artists")),
+            "dur": round(_dur_sec(s.get("duration")), 1),
+            "diff": round(diff, 1) if diff < 10 ** 5 else -1.0,
+            "provider": src_provider,
+        }
+        best = (rows, info)
+        break
+    if not best:
+        return [], None
+    rows, info = best
+    if (src_provider or "") == "netease":
+        rows = _fill_ends_cross_kugou(rows, title, artist, dur)
+    return rows, info
 
 
-def fetch_lyrics(session, title, artist):
-    """返回 (rows, ok)。ok=False 表示搜索/请求失败（不写缓存，下次重试）。
+def fetch_lyrics(session, title, artist, provider="netease", dur=0.0, allow_alt=True):
+    """返回 (rows, ok, alt)。
 
-    顺序：网易云（主）→ QQ 音乐 → 酷狗音乐（兜底，公开接口匿名可用）。
+    ok=False 表示搜索/请求失败（不写缓存，下次重试）。
+    顺序：歌曲来源音源优先（provider：netease / qq / kugou），找不到 / 没歌词时
+    其它两家依次兜底。候选必须「同名 + 歌手对得上」（或时长对得上）——
+    单纯同名的同名翻唱不再采用（网易云搜不到周杰伦官方版时曾拿「全网找歌君」翻唱版凑数）。
     任何一家「接口通了、只是没歌词」都算 ok=True（写空缓存，避免每次重跑都重复搜）；
     只有全都没连上才 ok=False。
+    allow_alt=True：三家主路径都没找到时，再找「同名其他版本」里最合适的歌词补库，
+    并在 alt 里带回版本信息（调用方负责提示「歌词来自其他版本，可能有差异」）。
+    allow_alt=False：不降级（返回的空结果就是真空，用于「重抓歌词」想强制重跑主路径时）。
+    alt=None 表示不是降级来的；alt={"name","artists","dur","diff","provider"} 表示来自其他版本。
+    session 参数保留只为兼容老调用，现在内部按音源各自建 source 实例。
     """
-    songs = _search_songs(session, title, artist)
     tried_ok = False
-    if songs:
-        for s in _rank_candidates(songs, title, artist)[:5]:
-            sid = s.get("id")
-            if sid is None:
-                continue
-            lrc = _fetch_lrc(session, str(sid))
-            if lrc is None:
-                continue
-            tried_ok = True
-            rows = parse_lrc(lrc)
-            if rows:
-                return rows, True
-    else:
-        # 网易云搜索接口本身失败（网络等）—— 先记下来，兜底那两家若也全失败才返回 False
-        pass
-    for _label, src in _fallback_sources():
-        rows, ok = _fetch_lyrics_from_source(src, title, artist)
+    for prov in _provider_order(provider):
+        rows, ok = _fetch_lyrics_from_provider(prov, title, artist, dur)
         if rows:
-            return rows, True
+            if prov == "netease":
+                rows = _fill_ends_cross_kugou(rows, title, artist, dur)
+            return rows, True, None
         tried_ok = tried_ok or ok
-    return [], tried_ok
+    if allow_alt:
+        # 主路径（三家）全都没有可信歌词 → 找同名其他版本里最合适的补库（标注差异）
+        for prov in _provider_order(provider):
+            src = _source_for_provider(prov)
+            if src is None:
+                continue
+            rows, alt = _fetch_alt_from_source(src, title, artist, dur, prov)
+            if rows and alt:
+                return rows, True, alt
+    return [], tried_ok, None
 
 
-def get_lyrics(session, cache, title, artist):
-    key = cache_key(artist, title)
-    if key in cache.data:
-        rows = cache.data[key]
-        return rows if isinstance(rows, list) else []
-    rows, ok = fetch_lyrics(session, title, artist)
+def _fill_ends_cross_kugou(rows, title, artist, dur=0.0):
+    """网易云歌词缺句尾时，拿酷狗的 KRC（逐字）跨源补（带门控，见 _attach_cross_timed）。
+    网易云没 YRC 的歌不少（30 首里 11 首）；其中有 KRC 的同名同歌手酷狗歌能补上一部分。
+    版本对不上的（赤伶整首偏 4s）过不了门控自动放弃。"""
+    try:
+        ok_need, _total = _grants_cross_timed(rows)
+        if not ok_need:
+            return rows
+        src = _source_for_provider("kugou")
+        if src is None:
+            return rows
+        q = (title + " " + artist).strip()
+        songs = src.search(q, page=1, limit=8) or []
+        ranked = _rank_candidates(songs, title, artist, dur)
+        for s in ranked[:8]:
+            if _cand_tier(s, title, artist, dur) > 2:
+                continue
+            sid = s.get("id")
+            if not sid:
+                continue
+            try:
+                timed = src.lyric_timed(sid) or []
+            except Exception:
+                timed = []
+            if not timed:
+                continue
+            filled = _attach_cross_timed(rows, timed)
+            if filled is not None:
+                return filled
+    except Exception:
+        pass
+    return rows
+
+
+def _cache_entry_ok(ent, provider, dur=0.0):
+    """缓存条目还能不能用：版本对、来源音源对、音频时长没变（旧版裸数组一律不认）。"""
+    if not isinstance(ent, dict):
+        return False
+    if ent.get("v") != LYRIC_CACHE_VER or str(ent.get("src") or "") != str(provider or ""):
+        return False
+    try:
+        cd = float(ent.get("dur") or 0.0)
+    except (TypeError, ValueError):
+        cd = 0.0
+    if dur and dur > 0 and cd > 0 and not _dur_ok(cd, dur):
+        return False
+    return isinstance(ent.get("rows"), list)
+
+
+def get_lyrics_ex(session, cache, title, artist, provider="netease", dur=0.0, allow_alt=True):
+    """同 get_lyrics，但把「降级信息」也带回来：返回 (rows, alt, known)。
+
+    rows: 歌词行列表（可能为空）
+    alt: None 或 {"name","artists","dur","diff","provider"}（歌词来自同名其他版本，可能有差异）
+    known: True = 这首已经有结论（命中缓存 / 接口通了但就是没歌词），下次重跑不用再搜；
+           False = 获取失败（网络等），不写缓存、下次重试
+    """
+    key = cache_key(artist, title, provider)
+    ent = cache.data.get(key)
+    if _cache_entry_ok(ent, provider, dur):
+        alt = ent.get("alt") if isinstance(ent, dict) else None
+        return ent["rows"], (alt if isinstance(alt, dict) else None), True
+    rows, ok, alt = fetch_lyrics(session, title, artist, provider, dur, allow_alt=allow_alt)
     if ok:
-        cache.data[key] = rows
+        entry = {
+            "v": LYRIC_CACHE_VER,
+            "src": str(provider or "netease"),
+            "dur": round(float(dur or 0.0), 2),
+            "ts": int(time.time()),
+            "rows": rows,
+        }
+        if alt:
+            entry["alt"] = alt
+        cache.data[key] = entry
         cache.save()
+        return rows, alt, True
+    return [], None, False
+
+
+def get_lyrics(session, cache, title, artist, provider="netease", dur=0.0):
+    """取歌词：命中「同音源 + 同时长 + 当前版本」的缓存直接用，否则按来源音源重新抓并写缓存。"""
+    rows, _alt, _known = get_lyrics_ex(session, cache, title, artist, provider, dur, allow_alt=True)
     return rows
 
 
@@ -639,7 +1059,7 @@ def build_strip(script_dir, artist, title, rows, stats=None):
     """
     font = _pil_font()
     nol = not rows
-    texts = [MSG_NOLYRIC] if nol else [str(s or "") for _, s in rows]
+    texts = [MSG_NOLYRIC] if nol else [str(r[1] if len(r) > 1 else "") for r in rows]
     # 文件名带内容指纹：歌词内容不变就复用同一张图（VISE 的图片缓存按路径命中），变了就换新文件
     sig = hashlib.sha1(json.dumps(texts, ensure_ascii=False).encode("utf-8")).hexdigest()[:8]
     sid = "%s_%s" % (strip_id(artist, title), sig)
@@ -682,10 +1102,11 @@ def build_strip(script_dir, artist, title, rows, stats=None):
     if reuse and stats is not None:
         stats["reused"] = stats.get("reused", 0) + page_count
     if nol:
-        info_lines = [{"t": 0.0, "r": 0, "w": round(widths.get(0, 0.0), 1)}]
+        info_lines = [{"t": 0.0, "r": 0, "w": round(widths.get(0, 0.0), 1), "e": 0.0}]
     else:
-        info_lines = [{"t": float(t), "r": i, "w": round(widths.get(i, 0.0), 1)}
-                      for i, (t, _s) in enumerate(rows)]
+        info_lines = [{"t": float(r[0]), "r": i, "w": round(widths.get(i, 0.0), 1),
+                       "e": round(_row_end(r), 2)}
+                      for i, r in enumerate(rows)]
     return {
         "nol": nol,
         "pages": pages,
@@ -704,8 +1125,16 @@ LIB_SHARD_PREFIX = "netease_lyrics_s"
 
 
 def _lines_pack(lines):
-    """把一首歌的 lines 压成一个字符串（"t,row,w;t,row,w;..."）—— 不再生成几万个小表。"""
-    return ";".join("%.2f,%d,%.1f" % (ln["t"], ln["r"], ln["w"]) for ln in lines)
+    """把一首歌的 lines 压成一个字符串（"t,row,w,e;t,row,w,e;..."）—— 不再生成几万个小表。
+    e = 句尾秒（逐字歌词才有；没有就只写 "t,row,w" 三段，老脚本 / 老数据都认）。"""
+    out = []
+    for ln in lines:
+        e = float(ln.get("e") or 0.0)
+        if e > float(ln["t"]) + 0.05:
+            out.append("%.2f,%d,%.1f,%.2f" % (ln["t"], ln["r"], ln["w"], e))
+        else:
+            out.append("%.2f,%d,%.1f" % (ln["t"], ln["r"], ln["w"]))
+    return ";".join(out)
 
 
 def write_library(lib_dir, entries, index, meta=None):
@@ -814,16 +1243,48 @@ def runner_from_music_dir(d):
     return None
 
 
+def _state_providers(root):
+    """读 <runner>.radio_state.json -> {文件名: 音源}（纯数字=网易云，qq:=QQ，kg:=酷狗，file:=本地）。"""
+    out = {}
+    try:
+        with open(os.path.join(root, ".radio_state.json"), "r", encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        return out
+    tracks = d.get("tracks") if isinstance(d, dict) else None
+    if not isinstance(tracks, dict):
+        return out
+    for key, it in tracks.items():
+        if not isinstance(it, dict):
+            continue
+        fn = str(it.get("file") or "")
+        if not fn:
+            continue
+        k = str(key or "")
+        if k.startswith("qq:"):
+            prov = "qq"
+        elif k.startswith("kg:"):
+            prov = "kugou"
+        elif k.startswith("file:"):
+            prov = "local"
+        else:
+            prov = "netease"
+        out[fn] = prov
+    return out
+
+
 def scan_pool(root, quiet=False):
     """读 runner 音乐目录，返回歌曲列表（去重后的 dict 列表）。
 
-    每项: {title, artist（查歌词用，标签优先、没标签用文件名）, tt, ta, ft, fa, dur}
+    每项: {title, artist（查歌词用，标签优先、没标签用文件名）, tt, ta, ft, fa, dur, provider}
     tt/ta = 音频标签里的歌名/歌手（游戏轮盘原生读到的就是它们）；ft/fa = 文件名拆出来的；
-    dur = 音频时长（秒），给歌词脚本判断「离开期间歌会不会播完」用。
+    dur = 音频时长（秒），给歌词脚本判断「离开期间歌会不会播完」用；
+    provider = 这首歌从哪个音源导入（读 .radio_state.json 的 key 前缀；读不到为空）。
     """
     music_dir = os.path.join(root, "plugins", "gta6-custom-radio", "music")
     if not os.path.isdir(music_dir):
         return []
+    prov_map = _state_providers(root)   # 文件名 -> 来源音源
     songs = {}
     for fn in sorted(os.listdir(music_dir)):
         if os.path.splitext(fn)[1].lower() not in AUDIO_EXTS:
@@ -839,9 +1300,13 @@ def scan_pool(root, quiet=False):
         key = (title, artist)
         if key not in songs:
             songs[key] = {"title": title, "artist": artist, "tt": tt, "ta": ta, "ft": ft, "fa": fa,
-                          "dur": read_song_duration(path), "files": [fn]}
-        elif fn not in songs[key]["files"]:
-            songs[key]["files"].append(fn)
+                          "dur": read_song_duration(path), "files": [fn],
+                          "provider": prov_map.get(fn, "")}
+        else:
+            if fn not in songs[key]["files"]:
+                songs[key]["files"].append(fn)
+            if not songs[key].get("provider") and prov_map.get(fn):
+                songs[key]["provider"] = prov_map.get(fn)
     return [songs[k] for k in sorted(songs.keys())]
 
 
@@ -989,6 +1454,17 @@ def render_now_png(script_dir, s):
 
 def pregen(runner_roots, quiet=False, refetch=None):
     """对每个 runner 生成 lyrics PNG + 歌词库索引/分片（netease_lyrics_index.luau + netease_lyrics_sNN.luau）。返回汇总 dict。
+
+    quiet=True 不逐首打印进度（但「未找到歌词 / 歌词来自其他版本 / 这次没放进歌词库」三张清单
+    和 main 的最后一行汇总照常打印）。
+    返回 dict 额外带每首结果：
+      results: [{"root","title","artist","provider","state","lines","neff","alt"}]，
+               state ∈ lyric（有歌词）/ alt（歌词来自同名其他版本，可能有差异）/ none（确认无歌词）/
+                       fail（接口获取失败，下次重试）/ skip（这次没放进歌词库）
+      missing: 确认无歌词的歌（已用「暂无歌词」占位放进歌词库；游戏里显示占位）
+      alt:     歌词来自同名其他版本（可能有差异）的清单
+      skipped: 这次没放进歌词库的歌（获取失败，下次预生成重试）
+      pool:    扫到的歌曲总数（去重后 = 面板歌曲池页的数；和 songs 的差 = 没进歌词库的 skipped）
     refetch: 关键词列表，命中这些关键词的歌会先清缓存再重新抓歌词；传 ["*"] 清全部。"""
     runner_roots = [os.path.abspath(r) for r in runner_roots]
     session = make_session()
@@ -998,7 +1474,7 @@ def pregen(runner_roots, quiet=False, refetch=None):
     stats = {"rendered": 0, "reused": 0}
     summary = []
 
-    # 先收集所有 runner 的歌（同一首歌可能在多个 runner 里）
+    # 先收集所有 runner 的歌（同一首歌可能在多个 runner 里；不同来源音源各算一份）
     plans = []
     all_keys = {}
     for root in runner_roots:
@@ -1006,26 +1482,57 @@ def pregen(runner_roots, quiet=False, refetch=None):
         cut_n = song_max_chars_from_runner(root)
         plans.append((root, pool, cut_n))
         for s in pool:
-            all_keys.setdefault((s["title"], s["artist"]), True)
+            k = (s["title"], s["artist"], s.get("provider") or "")
+            if k not in all_keys:
+                all_keys[k] = float(s.get("dur") or 0.0)
+            elif not all_keys[k] and s.get("dur"):
+                all_keys[k] = float(s.get("dur") or 0.0)
 
-    # 取歌词（缓存/在线），每首只取一次
+    # 取歌词（缓存/在线），每首只取一次；来源音源决定去哪个音源找
     lyrics = {}
     found = 0
+    missing = []      # 确认无歌词 / 获取失败（游戏里显示「暂无歌词」占位）
+    alt_list = []     # 主路径没找到，歌词来自同名其他版本（可能有差异）
+    results = []
     items = sorted(all_keys.keys())
-    for i, (title, artist) in enumerate(items, 1):
-        key = cache_key(artist, title)
-        rows = get_lyrics(session, cache, title, artist)
-        known = key in cache.data
-        lyrics[(title, artist)] = (rows, known)
+    n_items = len(items)
+    for i, (title, artist, provider) in enumerate(items, 1):
+        dur = all_keys[(title, artist, provider)]
+        rows, alt, known = get_lyrics_ex(session, cache, title, artist, provider, dur, allow_alt=True)
+        lyrics[(title, artist, provider)] = (rows, known, alt)
         if rows:
             found += 1
+        if rows and alt:
+            state = "alt"
+            alt_list.append({"title": title, "artist": artist, "provider": provider, "alt": alt})
+        elif rows:
+            state = "lyric"
+        elif known:
+            state = "none"
+            missing.append({"title": title, "artist": artist, "provider": provider, "why": "全网未找到歌词"})
+        else:
+            state = "fail"
+            # 获取失败（网络 / 接口）：这次不放歌词库，进 plans 循环里的 skipped，下次预生成再试
+        neff = _timed_effective(rows) if rows else 0
+        results.append({"root": "", "title": title, "artist": artist, "provider": provider,
+                        "state": state, "lines": len(rows), "neff": neff, "alt": alt})
         if not quiet:
-            print("[%3d/%d] %s - %s : %s" % (
-                i, len(items), artist or "?", title,
-                ("%d 行" % len(rows)) if rows else ("无歌词" if known else "获取失败（下次重试）")))
+            if rows:
+                msg = ("%d 行" % len(rows)) + (("，%d 行带句尾" % neff) if neff else "")
+                if alt:
+                    d = alt.get("diff")
+                    dtxt = ("时长差 %.0fs" % d) if (d is not None and d >= 0) else "时长未知"
+                    msg += " [警告] 主路径没找到，歌词来自同名其他版本：%s - %s（%s，%s），可能有差异" % (
+                        alt.get("artists") or "?", alt.get("name") or "?",
+                        PROVIDER_LABEL.get(alt.get("provider"), alt.get("provider") or "?"), dtxt)
+            else:
+                msg = "无歌词（游戏里显示「暂无歌词」）" if known else "获取失败（下次重试）"
+            print("[%3d/%d] %s | %s - %s : %s" % (
+                i, n_items, PROVIDER_LABEL.get(provider, provider or "?"), artist or "?", title, msg))
 
     total_songs = 0
     with_lyrics = 0
+    skipped = []      # 这次没放进歌词库的（获取失败，下次重试）
     for root, pool, cut_n in plans:
         script_dir = os.path.join(root, "scripts")
         entries = []
@@ -1048,8 +1555,14 @@ def pregen(runner_roots, quiet=False, refetch=None):
                 used_png.add(os.path.basename(orel))
                 for fn in s.get("files", []):
                     now_map[fn] = (orel, ow)
-            rows, known = lyrics.get((title, artist), ([], False))
+            prov = s.get("provider") or ""
+            rows, known, alt = lyrics.get((title, artist, prov), ([], False, None))
             if not rows and not known:
+                skipped.append({"title": title, "artist": artist, "provider": prov, "why": "歌词获取失败（下次重试）"})
+                results.append({"root": root, "title": title, "artist": artist, "provider": prov,
+                                "state": "skip", "lines": 0, "neff": 0, "alt": None})
+                if not quiet:
+                    print("  [跳过] %s - %s（歌词获取失败，下次预生成再试）" % (artist or "?", title))
                 continue  # 歌词获取失败（网络等）：这次先不放，下次预生成再试
             info = build_strip(script_dir, artist, title, rows or [], stats=stats)
             info["dur"] = float(s.get("dur") or 0.0)
@@ -1073,6 +1586,10 @@ def pregen(runner_roots, quiet=False, refetch=None):
             song_n += 1
             if rows:
                 song_lyric += 1
+            for r in reversed(results):
+                if r["root"] == "" and r["title"] == title and r["artist"] == artist and r["provider"] == prov:
+                    r["root"] = root
+                    break
         lib_dir = os.path.join(script_dir, "lib")
         size, max_part = write_library(lib_dir, entries, index,
                                        {"songs": song_n, "with_lyrics": song_lyric})
@@ -1118,25 +1635,85 @@ def pregen(runner_roots, quiet=False, refetch=None):
         with_lyrics += song_lyric
         summary.append((root, song_n, song_lyric, len(used_png), size, pruned, len(index)))
         if not quiet:
-            print("  -> %s : %d 首 (%d 首有歌词)，图片 %d 张，library %.0f KB，清掉旧图 %d 张" % (
+            print("  -> %s : 歌词库 %d 首（%d 首有歌词），图片 %d 张，library %.0f KB，清掉旧图 %d 张" % (
                 root, song_n, song_lyric, len(used_png), size / 1024.0, pruned))
             lim = max_source_bytes(root)
             if max_part > lim:
                 print("  [警告] 歌词库单片 %.0f KB 超过 VISE 单模块上限 %d KB（vise.ini [luau] max_source_bytes），"
                       "游戏里可能加载失败" % (max_part / 1024.0, lim // 1024))
+    # 汇总清单：未找到歌词 / 歌词来自其他版本（可能有差异）/ 这次没放进歌词库的
+    # —— 要显示在面板「任务输出」里（「每一首处理的结果都要显示在这边」），所以逐首打印出来，
+    #    最后一行必须是汇总（sync_radio._run_lyrics_pregen 取最后一行当总结）。
+    if alt_list:
+        print("")
+        print("[警告] 歌词来自同名其他版本（可能有差异）%d 首：" % len(alt_list))
+        for x in alt_list:
+            a = x.get("alt") or {}
+            d = a.get("diff")
+            dtxt = ("时长差 %.0fs" % d) if (d is not None and d >= 0) else "时长未知"
+            print("   - %s - %s（原版 %s）→ 降级：%s - %s（%s，%s）" % (
+                x.get("artist") or "?", x.get("title") or "?",
+                PROVIDER_LABEL.get(x.get("provider"), x.get("provider") or "?"),
+                a.get("artists") or "?", a.get("name") or "?",
+                PROVIDER_LABEL.get(a.get("provider"), a.get("provider") or "?"), dtxt))
+    if missing:
+        print("")
+        print("[提示] 未找到歌词 %d 首（游戏里显示「暂无歌词」占位）：" % len(missing))
+        for x in missing:
+            print("   - %s - %s（%s）" % (x.get("artist") or "?", x.get("title") or "?", x.get("why") or ""))
+    if skipped:
+        print("")
+        print("[提示] 这次获取失败没放进歌词库 %d 首（下次预生成再试）：" % len(skipped))
+        for x in skipped:
+            print("   - %s - %s（%s）" % (x.get("artist") or "?", x.get("title") or "?", x.get("why") or ""))
     return {
+        "pool": n_items,
         "songs": total_songs,
         "with_lyrics": with_lyrics,
         "rendered": stats["rendered"],
         "reused": stats["reused"],
         "summary": summary,
+        "results": results,
+        "missing": missing,
+        "alt": alt_list,
+        "skipped": skipped,
     }
+
+
+def format_summary(res, elapsed=None):
+    """最后一行汇总（面板「任务输出」的最后一行，也是 sync_radio 逐行透传的最后一行）。
+
+    口径（2026-12-22 修「任务输出说 215 首歌、歌曲池却是 244 首」）：
+      歌曲池 = 扫到的全部歌（去重后的条数，= 面板歌曲池页看到的数）；
+      歌词库 = 真正写进 netease_lyrics_index.luau 的条数（有歌词 + 暂无歌词占位）；
+      没进歌词库 = 获取失败、下次预生成再试（skipped）。
+    """
+    n_pool = int(res.get("pool") or 0)
+    n_lib = int(res.get("songs") or 0)
+    n_lyr = int(res.get("with_lyrics") or 0)
+    n_nol = max(0, n_lib - n_lyr)
+    nol_txt = ("，%d 首暂无歌词占位" % n_nol) if n_nol else ""
+    if n_pool and n_pool > n_lib:
+        tail = "预生成完成：歌曲池 %d 首 → 歌词库 %d 首（%d 首有歌词%s）" % (n_pool, n_lib, n_lyr, nol_txt)
+    else:
+        tail = "预生成完成：歌曲池 %d 首，歌词库 %d 首（%d 首有歌词%s）" % (n_pool or n_lib, n_lib, n_lyr, nol_txt)
+    if res.get("skipped"):
+        tail += "，%d 首获取失败没进歌词库（下次预生成再试）" % len(res["skipped"])
+    if res.get("alt"):
+        tail += "，%d 首歌词来自其他版本（可能有差异）" % len(res["alt"])
+    if res.get("missing"):
+        tail += "，%d 首未找到歌词（游戏里显示「暂无歌词」）" % len(res["missing"])
+    tail += "；新渲染图片 %d 张，复用 %d 张" % (res.get("rendered", 0), res.get("reused", 0))
+    if elapsed is not None:
+        tail += "；用时 %.1f 秒" % elapsed
+    return tail
 
 
 def main():
     ap = argparse.ArgumentParser(description="网易云电台歌词预生成（PNG 长条 + 打包成 Luau 库模块）")
     ap.add_argument("--runner", action="append", default=[], help="runner 目录（可多次）")
-    ap.add_argument("--quiet", action="store_true", help="只输出最后一行汇总")
+    ap.add_argument("--quiet", action="store_true",
+                    help="不逐首打印；仍会打「未找到 / 其他版本」清单和最后一行汇总（给面板任务输出用）")
     ap.add_argument("--refetch", action="append", default=[], metavar="关键词",
                     help="强制重新抓取：按歌名/歌手关键词清缓存后重抓（可多次）；传 * 清空全部缓存")
     args = ap.parse_args()
@@ -1154,8 +1731,7 @@ def main():
         return 0
     t0 = time.time()
     res = pregen(roots, quiet=args.quiet, refetch=args.refetch)
-    tail = "预生成完成：%d 首歌（%d 首有歌词）；新渲染图片 %d 张，复用 %d 张；用时 %.1f 秒" % (
-        res["songs"], res["with_lyrics"], res["rendered"], res["reused"], time.time() - t0)
+    tail = format_summary(res, time.time() - t0)
     print(tail if args.quiet else ("\n" + tail))
     return 0
 

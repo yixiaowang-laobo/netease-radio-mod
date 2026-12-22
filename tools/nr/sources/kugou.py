@@ -14,12 +14,14 @@
 """
 import base64
 import hashlib
+import html
 import json
 import os
 import random
 import re
 import time
 import uuid
+import zlib
 from urllib.parse import unquote
 
 import requests
@@ -57,11 +59,143 @@ RSA_PUBLIC_B64 = (
 _AUTH_CODES = (20006, 20010, 20017, 20018, 20020, 20021)
 _RISK_CODES = (20028, 30020)
 
+# 面板 / sync_radio 的音质档位（standard/higher/exhigh/lossless）→ 酷狗 /tracker/v5/url 的 quality 参数。
+# 酷狗取值（参考 KuGouMusicApi song_url.js）：128 / 320 / flac / high（高品无损，需会员）/
+# super / viper_*。面板「标准 128k」→ 128、「较高 192k」→ 128（酷狗无 192 档，取 128）、
+# 「极高 320k」→ 320、「无损 FLAC」→ flac（v5 不认 flac 时 v6 的多档列表里也带 flac）。
+# 也接受旧写法 hq / sq / 128 / 320。
+KG_QUALITY_MAP = {
+    "standard": "128", "higher": "128", "exhigh": "320", "lossless": "flac",
+    "hq": "320", "sq": "flac", "128": "128", "320": "320", "flac": "flac",
+}
+
+
+# 酷狗 KRC 逐字歌词（卡拉OK 时间戳）——句子「真正唱完」的时刻从这里来：
+#   [行首 ms,行时长 ms]<字 offset ms,字时长 ms,0>字<...>...
+#   行首 = LRC 行首时间戳（同一候选 id 的 LRC/KRC 实测 1299/1299 行对得上），
+#   末字 offset+dur = 实际唱完（句尾），换气/间奏期间卡拉OK 进度就停在这里。
+KRC_KEY = bytes([0x40, 0x47, 0x61, 0x77, 0x5E, 0x32, 0x74, 0x47,
+                 0x51, 0x36, 0x31, 0x2D, 0xCE, 0xD2, 0x6E, 0x69])
+KRC_LINE_RE = re.compile(r"^\[(\d+),(\d+)\](.*)$")
+KRC_WORD_RE = re.compile(r"<(\d+),(\d+),\d+>")
+
+
+def krc_decrypt(content):
+    """酷狗 KRC 内容（base64）→ 明文文本：base64 解 → 去掉前 4 字节 → 逐字节 XOR KRC_KEY → zlib。"""
+    try:
+        raw = base64.b64decode(content or "")[4:]
+        if not raw:
+            return ""
+        buf = bytearray(len(raw))
+        for i, b in enumerate(raw):
+            buf[i] = b ^ KRC_KEY[i % 16]
+        return zlib.decompress(bytes(buf)).decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+def parse_krc(text):
+    """KRC 文本 → [(行首秒, 句尾秒, 文本)]（已去 HTML 实体；空行 / 无法解析的行跳过）。
+
+    句尾 = 行首 + 本行最后一个字/词段的 offset+dur（实测 花海 27.25→32.96、125.58→129.59）。
+    """
+    out = []
+    for ln in (text or "").splitlines():
+        m = KRC_LINE_RE.match(ln.strip())
+        if not m:
+            continue
+        st = int(m.group(1)) / 1000.0
+        parts = KRC_WORD_RE.split(m.group(3))
+        if len(parts) < 4:
+            continue
+        words = []
+        for k in range(1, len(parts) - 2, 3):
+            try:
+                words.append((int(parts[k]), int(parts[k + 1]), parts[k + 2]))
+            except ValueError:
+                continue
+        if not words:
+            continue
+        txt = html.unescape("".join(w[2] for w in words)).replace("\u3000", " ")
+        txt = txt.strip()
+        if not txt:
+            continue
+        end = st + max(w[0] + w[1] for w in words) / 1000.0
+        out.append((round(st, 2), round(end, 2), txt))
+    return out
+
+
+def map_quality(quality):
+    """把统一音质档位映射成酷狗 quality 参数；不认识的一律 128（默认档）。"""
+    return KG_QUALITY_MAP.get(str(quality or "").strip().lower(), "128")
+
+
+# 扩展名判定（2026-12-21）：以前 `extName` 缺失或 url 不含 .mp3 时一律兜底成 "m4a"，
+# 酷狗登录态返回 Ogg 流时就落成了「假 .m4a」→ 游戏插件按扩展名选解码器直接 skipped unreadable。
+# 现在只认服务端 extName / URL 后缀，认不出就给空串，交给 sync_radio 按文件头嗅探真实格式。
+def pick_ext(ext_name="", url=""):
+    """从酷狗返回的 extName / URL 路径猜扩展名；认不出返回空串（不再盲猜 m4a）。"""
+    e = str(ext_name or "").strip().lower().lstrip(".")
+    if e == "mp4":
+        e = "m4a"
+    if e in ("mp3", "flac", "m4a", "ogg", "wav", "aac", "wma", "opus"):
+        return e
+    path = str(url or "").split("?", 1)[0].split("#", 1)[0].lower()
+    for cand in ("mp3", "flac", "m4a", "ogg", "wav", "aac", "wma", "opus"):
+        if path.endswith("." + cand):
+            return cand
+    return ""
+
 
 def md5(s):
     if isinstance(s, str):
         s = s.encode("utf-8")
     return hashlib.md5(s).hexdigest()
+
+
+# 歌手串里的多位歌手分隔符（酷狗 songname 用「、」，singerinfo 拼成「 / 」，还有「,，&」等写法）。
+# 2026-12-21 踩坑：公开歌单行 filename 是「歌手A、歌手B - 歌名」，artist 从 singerinfo 拼成
+# 「歌手A / 歌手B」——分隔符写法不同，以前 fn.startswith(artist + " - ") 永远不命中，
+# 退到 split_song_name(fn)（只认「歌名 - 歌手」方向）→ 把「歌手A、歌手B」当成歌名，
+# 27 首双歌手/合唱歌下载时歌名被写成歌手名（state title=歌手串、文件「歌手串 - 歌手串.mp3」），
+# 歌词也因此搜不到。方向判断按「成员集合」比，不按分隔符字面。
+_ARTIST_SPLIT_RE = re.compile(r"\s*[/、,，&＆]\s*")
+
+
+def _artist_members(s):
+    """歌手串 → 归一化成员集合（去空白、统一小写；「A / B」「A、B」得到同一个集合）。"""
+    return {re.sub(r"\s+", "", x).lower() for x in _ARTIST_SPLIT_RE.split(str(s or "")) if x.strip()}
+
+
+def _row_split_name(fn, artist=""):
+    """歌单行的「文件名 / name」+ 已知歌手 → (歌名, 歌手)。
+
+    酷狗行有两种方向：歌手侧（「歌手A、歌手B - 歌名」）和歌名侧（「歌名 - 歌手」）。
+      · 已知 artist 时：分隔符左边（去掉分隔符差异后）的成员集合 == artist 成员集合
+        （或左边每一项都在 artist 成员里）→ 判为「歌手 - 歌名」，右边就是歌名；
+      · 否则照旧走 split_song_name（「歌名 - 歌手」方向），artist 为空时才用它拆出的歌手。
+    返回 (name, artist_or_empty)；name 为空串表示 fn 拆不出东西。
+    """
+    fn = str(fn or "").strip()
+    if not fn:
+        return "", ""
+    m = re.split(r"\s+[-–—]\s+", fn, maxsplit=1)
+    if len(m) == 2 and m[0].strip() and m[1].strip():
+        left, right = m[0].strip(), m[1].strip()
+        am = _artist_members(artist)
+        lm = _artist_members(left)
+        if am and lm and (lm == am or lm <= am):
+            # 左边整串就是歌手（或歌手的一部分）→ 方向是「歌手 - 歌名」
+            return right, artist
+        if not artist:
+            t, a = split_song_name(fn)
+            return (t or fn), a
+        # 左边不像歌手：按「歌名 - 歌手」处理（已知 artist 不被拆出的歌手上限覆盖）
+        return left, ""
+    if not artist:
+        t, a = split_song_name(fn)
+        return (t or fn), a
+    return fn, ""
 
 
 def _sign_str(v):
@@ -827,9 +961,9 @@ class KugouSource(Source):
     def _row_preview(self, s):
         """酷狗歌单行 → {"id","name","artists"}；各接口字段名不统一，做多路兜底。
 
-        公开歌单行：name = "歌手 - 歌名"（如「禾一一 - 北京没有你」），singerinfo = [{"name": ...}]；
+        公开歌单行：name = "歌手A、歌手B - 歌名"（如「禾一一 - 北京没有你」），singerinfo = [{"name": ...}]；
         云歌单行：songname / singername / filename 等字段。歌手名优先从 singerinfo / singername 拿，
-        歌名再从 name/filename 里去掉「歌手 - 」前缀。
+        歌名再从 name/filename 里按「歌手 - 歌名」方向去掉歌手前缀（方向判断见 _row_split_name）。
         """
         if not isinstance(s, dict):
             return None
@@ -844,12 +978,15 @@ class KugouSource(Source):
         if not name:
             fn = str(s.get("filename") or s.get("file_name") or s.get("name") or "").strip()
             if fn:
-                if artist and fn.startswith(artist + " - "):
-                    name = fn[len(artist) + 3:].strip()
-                else:
-                    t, a = split_song_name(fn)
-                    name = t or fn
-                    artist = artist or a
+                nm, ar = _row_split_name(fn, artist)
+                name = nm or fn
+                if not artist and ar:
+                    artist = ar
+            elif artist:
+                # 2026-12-21：酷狗行有时 songname / filename 全空、只有 singerinfo / singername + hash
+                # （报告里「零一九零贰 / DJ名龙」那首就是：title 被写成歌手，artists 也全是歌手）。
+                # 这种情况歌名确实拿不到：留空让上层走 song_meta / _search_alt 补，别硬把歌手当歌名。
+                pass
         return {"id": make_key(PREFIX, str(h).lower()), "name": name, "artists": artist}
 
     def _cache_row_meta(self, s):
@@ -1128,7 +1265,7 @@ class KugouSource(Source):
         if st == 1:
             urls = j.get("url") or []
             if urls:
-                return {"url": urls[0], "ext": j.get("extName") or "mp3",
+                return {"url": urls[0], "ext": pick_ext(j.get("extName"), urls[0]),
                         "br": int(j.get("bitRate") or 128000),
                         "size": int(j.get("fileSize") or 0)}
         return {"status": st}
@@ -1139,6 +1276,9 @@ class KugouSource(Source):
         2026-12-20 修复：dfid 必须用注册设备拿到的真实 dfid（以前每次随机 24 位，
         服务端按 20028 风控处理）；album_id / album_audio_id 先按 meta 里的真实值试，
         不行再用 0（参考实现：歌单行里的 id 有时和 hash 错配，会取到别的歌）。
+        2026-12-21 修复：去掉 params 里的 `need_ogg: 1` —— 酷狗登录态带它请求会返回
+        Ogg 流（就是玩家反馈「酷狗下载的歌进游戏没声音」的源头：Ogg 流被按 m4a 落盘，
+        插件按扩展名选解码器直接 skipped unreadable）。现在走默认流（mp3/m4a/flac）。
         """
         if not self._logged_in():
             return ""
@@ -1153,7 +1293,7 @@ class KugouSource(Source):
                                       "area_code": 1, "module": "",
                                       "hash": h.lower(), "need_m": 0,
                                       "ssa_flag": "is_fromtrack", "version": 11430,
-                                      "open_time": 0, "ptype": 0, "need_ogg": 1,
+                                      "open_time": 0, "ptype": 0,
                                       "page_id": 151369488, "auth": "", "mtype": 0,
                                       "quality": str(quality),
                                       "album_audio_id": auid,
@@ -1173,22 +1313,53 @@ class KugouSource(Source):
             urls = [urls]
         for u in urls:
             if u:
-                ext = data.get("extName") or ("mp3" if ".mp3" in str(u) else "m4a")
+                # 不再盲猜 m4a：extName 没有、URL 也看不出后缀 → 空串，由 sync 嗅探真实格式
+                ext = pick_ext(data.get("extName"), u)
                 return {"url": u, "ext": ext,
                         "br": int(data.get("bitRate") or data.get("bitrate") or 128000), "size": 0}
         return ""
 
-    def _v6_url(self, h, meta):
-        """VIP 兜底：POST /v6/priv_url（一次报多档音质，带 vip_token / vip_type）。"""
+    def _v5_any(self, h, meta, q):
+        """按 v5 取流：先传映射后的档位 q，取不到再退 128（免费歌不一定有 320/flac，
+        不退的话会从「以前 128 能下」变成取不到）；album_id/audio_id 再兜底 0/0。
+        本次请求返回 status=2/3（要 VIP / 付费单曲）时直接放弃，不再换档位重复请求。"""
+        v5 = self._v5_url(h, meta, quality=q)
+        if v5:
+            return v5
+        if self._v5_status in (2, 3):
+            return ""
+        if q != "128":
+            v5 = self._v5_url(h, meta, quality="128")
+            if v5:
+                return v5
+            if self._v5_status in (2, 3):
+                return ""
+        v5 = self._v5_url(h, meta, quality=q, album_id=0, audio_id=0)
+        if v5:
+            return v5
+        if q != "128" and self._v5_status not in (2, 3):
+            v5 = self._v5_url(h, meta, quality="128", album_id=0, audio_id=0)
+        return v5
+
+    def _v6_url(self, h, meta, quality=None):
+        """VIP 兜底：POST /v6/priv_url（一次报多档音质，带 vip_token / vip_type）。
+
+        2026-12-21：接受 quality 参数（统一档位 → map_quality），把最想要的那档排到
+        qualities 最前面（以前固定写死 128 在首位）；ext 用 pick_ext，不再盲猜 m4a。
+        """
         if not self._logged_in():
             return ""
         mid = self._mid
         userid = self.userid
         key = md5("%s%s%s%s%s" % (h.lower(), SALT_SIGNKEY_V6, APPID, mid, userid))
+        want = map_quality(quality) if quality else "128"
+        quals = ["128", "320", "flac", "high", "multitrack",
+                 "viper_atmos", "viper_tape", "viper_clear", "super"]
+        if want in quals:
+            quals = [want] + [q for q in quals if q != want]
         body = {
             "area_code": "1", "behavior": "play",
-            "qualities": ["128", "320", "flac", "high", "multitrack",
-                          "viper_atmos", "viper_tape", "viper_clear", "super"],
+            "qualities": quals,
             "resource": {"album_audio_id": int(meta.get("_audio_id") or 0),
                          "collect_list_id": "3", "collect_time": int(time.time() * 1000),
                          "hash": h.lower(), "id": 0, "page_id": 1, "type": "audio"},
@@ -1219,7 +1390,7 @@ class KugouSource(Source):
                     if not br:
                         kbps = int(e.get("kbps") or 0)
                         br = kbps * 1000 if kbps else 128000
-                    return {"url": u, "ext": e.get("extName") or ("mp3" if ".mp3" in u else "m4a"),
+                    return {"url": u, "ext": pick_ext(e.get("extName"), u),
                             "br": br, "size": int(e.get("filesize") or 0)}
         return ""
 
@@ -1242,15 +1413,16 @@ class KugouSource(Source):
         h = strip_prefix(sid, PREFIX).lower()
         meta = self.song_meta(h)
         self._v5_status = None
+        # 2026-12-21：以前 song_url 收了 quality 却从不往下传（v5 永远 quality="128"）。
+        # 现在映射成酷狗档位，传给 v5 / v6；v5 的 need_ogg 也已去掉（不再返回 Ogg 流）。
+        _q = map_quality(quality if quality is not None else self.default_quality)
         info = self._tracker_url(h)
         risk = False
         if not info.get("url") and self._logged_in():
             # 1) v5：先带 meta 里的 album_id/album_audio_id，不行再用 0/0（防歌单行 id 错配取错歌）
             v5 = ""
             try:
-                v5 = self._v5_url(h, meta)
-                if not v5:
-                    v5 = self._v5_url(h, meta, album_id=0, audio_id=0)
+                v5 = self._v5_any(h, meta, _q)
             except SourceError as e:
                 if e.kind == KIND_RISK:
                     risk = True
@@ -1260,7 +1432,7 @@ class KugouSource(Source):
                 info = v5
             else:
                 # 2) v6：带 vip_token 的多档取流（VIP 曲兜底）
-                v6 = self._v6_url(h, meta)
+                v6 = self._v6_url(h, meta, quality=quality)
                 if v6:
                     info = v6
         if not info.get("url"):
@@ -1271,10 +1443,10 @@ class KugouSource(Source):
                 info2 = self._tracker_url(h2)
                 if not info2.get("url") and self._logged_in():
                     try:
-                        v5b = self._v5_url(h2, meta2) or self._v5_url(h2, meta2, album_id=0, audio_id=0)
+                        v5b = self._v5_any(h2, meta2, _q)
                     except SourceError:
                         v5b = ""
-                    info2 = v5b or self._v6_url(h2, meta2) or info2
+                    info2 = v5b or self._v6_url(h2, meta2, quality=quality) or info2
                 if isinstance(info2, dict) and info2.get("url"):
                     info, h, meta = info2, h2, meta2
         if not info.get("url"):
@@ -1282,37 +1454,66 @@ class KugouSource(Source):
                 raise SourceError("酷狗风控拦截（20028）：登录态与设备不匹配，请退出登录后重新扫码", KIND_RISK)
             self._raise_url_error(meta, info)
         m = {k: v for k, v in meta.items() if not k.startswith("_")}
-        m["ext"] = info.get("ext") or "mp3"
+        # ext 可能是空串（服务端没标、URL 也看不出后缀）→ 交给 sync_radio 按文件头嗅探真实格式
+        m["ext"] = str(info.get("ext") or "").lower()
         m["br"] = info.get("br") or 128000
         return m, info["url"]
 
     def download_headers(self):
         return {"User-Agent": UA_ANDROID}
 
-    def lyric(self, sid):
+    def _lyric_candidate(self, sid):
+        """按歌曲 hash 查酷狗歌词候选，返回 krcs 的第一个候选（含 id / accesskey）；查不到返回 None。"""
         h = strip_prefix(sid, PREFIX).lower()
+        r = self.http.get("http://krcs.kugou.com/search",
+                          params={"ver": 1, "man": "yes", "client": "mobi",
+                                  "keyword": "", "duration": "", "hash": h},
+                          headers={"User-Agent": UA_WEB}, timeout=12)
+        j = r.json()
+        cands = j.get("candidates") or []
+        return cands[0] if cands else None
+
+    def _lyric_download(self, c, fmt):
+        """用同一候选（id + accesskey）下载 fmt 指定的歌词内容；失败返回 None。"""
         try:
-            r = self.http.get("http://krcs.kugou.com/search",
-                              params={"ver": 1, "man": "yes", "client": "mobi",
-                                      "keyword": "", "duration": "", "hash": h},
-                              headers={"User-Agent": UA_WEB}, timeout=12)
-            j = r.json()
-            cands = j.get("candidates") or []
-            if not cands:
-                return ""
-            c = cands[0]
             r2 = self.http.get("https://lyrics.kugou.com/download",
                                params={"ver": 1, "client": "pc", "id": c.get("id"),
-                                       "accesskey": c.get("accesskey"), "fmt": "lrc",
+                                       "accesskey": c.get("accesskey"), "fmt": fmt,
                                        "charset": "utf8"},
                                headers={"User-Agent": UA_WEB}, timeout=12)
             j2 = r2.json()
-            content = j2.get("content") or ""
+            return j2.get("content") or None
+        except Exception:
+            return None
+
+    def lyric(self, sid):
+        try:
+            c = self._lyric_candidate(sid)
+            if not c:
+                return ""
+            content = self._lyric_download(c, "lrc")
             if not content:
                 return ""
             return base64.b64decode(content).decode("utf-8", "replace")
         except Exception:
             return ""
+
+    def lyric_timed(self, sid):
+        """取逐字歌词（KRC）→ [(行首秒, 句尾秒, 文本)]；取不到返回 []。
+
+        KRC 与 LRC 来自同一候选（同一 id + accesskey），实测行首/文本逐行对得上
+        （1000 行级样本 100%），所以句尾可以按行首直接对回 LRC 的行。
+        """
+        try:
+            c = self._lyric_candidate(sid)
+            if not c:
+                return []
+            content = self._lyric_download(c, "krc")
+            if not content:
+                return []
+            return parse_krc(krc_decrypt(content))
+        except Exception:
+            return []
 
     def search(self, keyword, page=1, limit=10):
         try:

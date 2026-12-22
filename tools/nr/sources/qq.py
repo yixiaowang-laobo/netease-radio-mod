@@ -28,9 +28,10 @@ PREFIX = "qq:"
 SOURCE_ID = "qq"
 
 # 取流前缀链：按音质优先。O801=ogg(约192k) / M500=mp3(128k) / C400=m4a(128k) / AI00·Q001·F000=flac
-# ⚠ 不能下 ogg：游戏内 GTA6 Custom Radio 解码不了 ogg（插件 radio.log 实测
-#   "skipped unreadable file ...ogg"，只认 mp3 / wav / m4a / aac / wma / flac），
-#   下成 .ogg 进池后游戏里直接跳过、听不到。所以链里去掉 O801，只取 flac / mp3 / m4a。
+# ⚠ 仍然不取 O801（ogg），但原因 2026-12-21 修正：游戏插件按「扩展名」选解码器，
+#   Ogg Vorbis 存成 .ogg 是能播的；不可靠的是 QQ 的 O801 曾因老版本按其它扩展名落盘 /
+#   未按内容定名而在 radio.log 刷 "skipped unreadable"（且 Ogg Opus 插件不认）。
+#   链里继续只要 flac / mp3 / m4a —— 这三种扩展名最稳，不需要依赖 Ogg 解码。
 #   （media_mid 取不到 mp3/m4a 时会自动退回用 songmid 再取一次，见 song_url。）
 PREFIX_CHAIN = {
     "lossless": [("AI00", "flac"), ("Q001", "flac"), ("F000", "flac"),

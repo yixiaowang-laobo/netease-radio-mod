@@ -150,6 +150,15 @@ class Source:
         """按 id 取 LRC 文本；取不到返回 ""。"""
         return ""
 
+    def lyric_timed(self, sid):
+        """逐字歌词 → [(行首秒, 句尾秒, 文本)]；没有逐字歌词 / 取不到返回 []（默认没有）。
+
+        有逐字歌词的平台：网易云（YRC，`netease.py::lyric_timed`）、酷狗（KRC，
+        `kugou.py::lyric_timed`，和 LRC 同一候选）。QQ 音乐没有可取的逐字歌词（QRC 拿不到）。
+        给 lyrics_pregen.py 补每行的「句尾秒」，卡拉 OK 粉条扫到句尾就停（换气时不继续滚）。
+        """
+        return []
+
     def search(self, keyword, page=1, limit=10):
         """搜索歌曲：[{"id","name","artists","duration","album"}]。"""
         return []

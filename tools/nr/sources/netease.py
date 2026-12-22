@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """网易云音乐适配层：包装既有 nr/api.py 的 NetEase，补上扫码登录 / 搜索 / 歌词。"""
 import io
+import re
 import time
 
 from .base import (
@@ -43,6 +44,41 @@ def _qr_png(text):
         return make_png(text)
     except Exception:
         return None
+
+
+YRC_LINE_RE = re.compile(r"^\[(\d+),(\d+)\](.*)$")
+YRC_WORD_RE = re.compile(r"\((\d+),(\d+),\d+\)")
+
+
+def parse_yrc(text):
+    """网易云 YRC（逐字歌词）→ [(行首秒, 句尾秒, 文本)]。
+
+    YRC 行格式：`[行首ms,时长ms](字开始ms,字时长ms,0)字(…)…`。
+    注意每个字的时间戳是**绝对毫秒**（不是相对行首）；句尾 = 最后一个字的结束时间
+    （绝对开始 + 时长）÷ 1000。空行 / 拆不出字的行跳过（没有时返回 []）。
+    """
+    out = []
+    for raw in (text or "").splitlines():
+        raw = raw.strip()
+        m = YRC_LINE_RE.match(raw)
+        if not m:
+            continue
+        st = int(m.group(1)) / 1000.0
+        parts = YRC_WORD_RE.split(m.group(3))
+        words = []
+        for k in range(1, len(parts) - 2, 3):
+            try:
+                words.append((int(parts[k]), int(parts[k + 1]), parts[k + 2]))
+            except ValueError:
+                continue
+        if not words:
+            continue
+        txt = "".join(w[2] for w in words).strip()
+        if not txt:
+            continue
+        end = (words[-1][0] + words[-1][1]) / 1000.0
+        out.append((round(st, 2), round(end, 2), txt))
+    return out
 
 
 def _cookie_from_session(http):
@@ -250,6 +286,23 @@ class NetEaseSource(Source):
         except Exception:
             return ""
         return ((d.get("lrc") or {}).get("lyric") or "")
+
+    def lyric_timed(self, sid):
+        """逐字歌词（YRC）→ [(行首秒, 句尾秒, 文本)]；这首歌没有 / 请求失败返回 []。
+
+        和 lyric() 同一个接口，多要 yv/ytv/yrv=1：网易云对有逐字歌词的歌返回 `yrc.lyric`
+        （并非每首都有；句尾 = 最后一个字的结束时间）。注意：同首歌的 YRC 和 LRC 偶尔不是
+        同一版本（整体偏移几秒、个别行文案不同），对齐 / 偏移校验在 lyrics_pregen.py 里做。
+        """
+        raw = str(sid)
+        try:
+            d = self.api._json("/api/song/lyric",
+                               {"id": raw, "lv": 1, "kv": 1, "tv": -1,
+                                "yv": 1, "ytv": 1, "yrv": 1,
+                                "timestamp": int(time.time() * 1000)})
+        except Exception:
+            return []
+        return parse_yrc((d.get("yrc") or {}).get("lyric") or "")
 
     def search(self, keyword, page=1, limit=10):
         try:

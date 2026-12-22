@@ -11,6 +11,26 @@ local last_vol = 0.0
 local logged_skip = false
 local logged_vol = false
 
+-- 操作日志（2026-12-22，Task #28）：每一次按 X/B 切歌、按上下调音量都记一条（不再只记首次），
+-- 带 [HH:MM:SS] 时间戳；vise.log 单条上限 256 字节，超长按 UTF-8 边界截断。
+local function clip_bytes(s, maxb)
+    s = tostring(s or "")
+    if #s <= maxb then return s end
+    local i = maxb
+    while i > 0 do
+        local b = string.byte(s, i + 1)
+        if b == nil or b < 0x80 or b >= 0xC0 then break end
+        i = i - 1
+    end
+    return s:sub(1, i) .. "..."
+end
+
+local function log_op(tag, msg)
+    local ok, t = pcall(vise.time.date, "%H:%M:%S")
+    local stamp = (ok and type(t) == "string") and t or "--:--:--"
+    pcall(vise.log, clip_bytes(string.format("[%s] [radio-pad] %s %s", stamp, tag, tostring(msg or "")), 220))
+end
+
 local ok1, saved = pcall(vise.storage.get, "volume")
 if ok1 and type(saved) == "number" then
     volume = saved
@@ -38,8 +58,9 @@ vise.on_tick(function()
         local ok2 = pcall(vise.native.call, "AUDIO::SKIP_RADIO_FORWARD", "->")
         if not logged_skip then
             logged_skip = true
-            vise.log("[radio-pad] SKIP_RADIO_FORWARD -> " .. tostring(ok2))
+            log_op("once", "SKIP_RADIO_FORWARD on vanilla station (hash=0x" .. string.format("%08X", hash) .. ")")
         end
+        log_op("key", "SKIP_RADIO_FORWARD ok=" .. tostring(ok2) .. " station=0x" .. string.format("%08X", hash))
     end
 
     -- 十字键上 = 音量加，十字键下 = 音量减（音量是车载电台的实体级设置）
@@ -54,8 +75,13 @@ vise.on_tick(function()
             pcall(vise.storage.set, "volume", volume)
             if not logged_vol then
                 logged_vol = true
-                vise.log("[radio-pad] volume -> " .. string.format("%.1f", volume))
+                log_op("once", "DPAD_UP/DOWN = radio volume +-0.1 (vanilla station only)")
             end
+            log_op("key", string.format("VOLUME %s -> %.1f", up and "UP" or "DOWN", volume))
+        else
+            -- 没有可用车辆时也记一条：复盘时能知道「按了但没生效」是没车，不是脚本没跑
+            log_op("key", string.format("VOLUME %s ignored: no valid vehicle (ok=%s veh=%s)",
+                up and "UP" or "DOWN", tostring(ok3), tostring(veh)))
         end
     end
 end)
