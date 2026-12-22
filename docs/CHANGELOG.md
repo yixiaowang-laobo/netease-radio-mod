@@ -9,6 +9,17 @@
 
 ---
 
+## v2.2 · 2026-12-22
+
+### 新增
+
+- **当前音源取不到的歌自动「跨源兜底」（只去已登录的其他平台）**（2026-12-22，用户要求）：以前 VIP / 付费 / 无版权 / 不存在的歌直接跳过（「不做跨平台找源」）；现在当前音源永久取不到（`PERMANENT_KINDS` = vip / nocopyright / notfound）时：① 先照旧提示「跳过 歌名（原因）」并记 seen；② 检查「已登录的其他平台」（`_cross_probe`：accounts.json 有登录态且 `fetch_account()` 校验通过才算已登录；没登录的平台不碰、不匿名下载）；③ 已登录 → 日志「检测到你已登录 XX，自动执行跨源兜底…」，按「同名 + 歌手交集 + 时长 ±max(10s,4%)」保守匹配（`_match_candidates`，翻唱 / Live / remix / 歌手对不上 / 时长差太多一律不取），逐个候选取流下载（共用 `download_track`：嗅探真实格式 → 按真实扩展名落盘 → 写标签 → 同步副目录），成功写 `tracks[目标平台key]`（附 `cross_from` 溯源）+ `seen` + 清 pending，日志「[跨源兜底] 成功：已从 XX 下载「歌名 - 歌手」，加入歌曲池（文件名）」；失败记 pending（`tried` 记下已试平台）并日志「[跨源兜底] 失败：XX 也没取到（原因）」——**成功 / 失败都告知**；④ 没登录其他平台 → 日志「没有登录其他平台（QQ 音乐：未登录；酷狗音乐：未登录）—— 停在这一步，未执行跨源兜底；登录其他平台后再次同步，会自动再试一次」，记进 `state['cross_pending']`；⑤ 玩家之后登录其他平台再次同步 → `CrossFallback.retry_pending()` 对 pending 再自动兜底一次（成功 / 失败都告知；已登录且没试过的平台才试，试过记 `tried`，之后登录新平台还能再试）；⑥ 池满 / 额度用完 / 已试完 / 仍没登录各给一行明确提示；只读模式（`--dry-run` / `READ_ONLY`）不探测、不下载、不写 state；⑦ 池里已有同名同歌手版本 → 算成功但不重复下载（`outcome='existing'`，不占新增名额）；⑧ `load_state` 默认补 `cross_pending`、`wipe_pool` 一并清空；结尾 `fb._summarize()` 汇总「跨源兜底：成功 N 首，失败 N 首；还有 N 首待重试」+ 还缺哪些平台的登录。`sync_radio.py` 改动：新增 `CROSS_PENDING_KEY / _dur_sec / _cross_other_providers / _match_candidates / _cross_probe / _song_info / _cross_disp / CrossFallback / download_track`（从主循环抽出的落盘逻辑，主循环与跨源共用）；`main()` 建 `fb = CrossFallback(...)`，主循环 `except SourceError` 里 `if e.permanent and not args.dry_run:` 调 `fb.handle_failure(...)`，跨源成功 `added += 1; failed -= 1`（不算失败）；池满早退 / 当前音源未登录 / 歌单全在池 / 换血无新歌 / `want<=0` / 正常结束 6 处都接 `fb.retry_pending(...)`；`fb.pool_target` 随扩容 / 缩池 / 换血同步更新；删掉旧文案「VIP / 付费歌不做跨平台找源，直接跳过」。`tools/nr/sources/base.py` 顶部注释改为 2026-12-22 新约定（推翻 2026-12-18 旧约定）。`test_sources.py` 新增 `test_cross_fallback()`（约 90 项：`_dur_sec` / `_cross_other_providers` / `_match_candidates` 正反例与排序 / `_cross_probe` 四种状态与缓存 / `handle_failure` 未登录·已登录成功·池里已有·已登录失败·没歌名 / `retry_pending` 清已进池·未登录·只登录原音源自己·成功·失败·已试过·池满·额度用完·READ_ONLY / `_summarize` / `download_track` 嗅探·冲突改名·过小·Ogg Opus 清临时文件 / `load_state`·`wipe_pool` / 源码断言）；`README_必读.txt`、`AI安装指令.md`、`docs/AGENTS.md`、`docs/工作流.md`、`docs/AI协作指南.md`、`docs/踩坑记录.md` 同步改写。**本机无真实「已登录其他平台」环境，真机验证待用户点一次同步看日志。**
+
+### 变更
+
+- **VIP / 付费歌的处理从「跳过」改成「先跳过提示 → 再按登录情况跨源兜底」**（推翻 2026-12-18「不做跨平台找源」的旧约定）：`README_必读.txt` / `AI安装指令.md` 旧文案「VIP / 付费歌不做跨平台找源，直接跳过」改写为跨源兜底说明；同步结尾的「跳过原因」汇总保留（酷狗付费单曲备注保留），新增跨源兜底汇总。
+
+
 ## v2.1.6 · 2026-12-22
 
 ### 修复

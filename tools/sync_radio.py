@@ -5,7 +5,12 @@
   · netease 网易云音乐（沿用既有 nr/api.py；可扫码登录，也可复用本机 PC 客户端登录态）
   · qq      QQ 音乐（扫码登录 → musickey）
   · kugou   酷狗音乐（扫码登录 → token）
-三家都走 tools/nr/sources/ 的统一接口（Source）；VIP/付费歌跳过并提示，不做跨平台找源。
+三家都走 tools/nr/sources/ 的统一接口（Source）。
+当前音源永久取不到（VIP / 付费 / 无版权 / 不存在）时：先跳过并提示，再自动做一次「跨源兜底」——
+只去「玩家已登录的其他平台」按「同名 + 歌手交集 + 时长接近」找同名同歌手的版本下载；
+没登录其他平台就停在这一步并明确告知，记进 state["cross_pending"]，
+玩家之后登录了其他平台再次同步时，会再自动跨源兜底一次（成功 / 失败都告知）。
+（2026-12-22 用户要求；推翻了 2026-12-18「不做跨平台找源」的旧约定。）
 
 游戏内电台 = VISE + GTA6 Custom Radio 插件（<runner>\\plugins\\gta6-custom-radio\\music）。
 本脚本负责把账号歌单里随机挑的歌下载成 mp3/flac/m4a/ogg，写成「歌名 - 歌手.ext」并补齐标签，
@@ -57,8 +62,8 @@ from nr.song_name import split_song_name  # noqa: E402,F401
 from nr.sources import (  # noqa: E402
     KIND_AUTH, KIND_LABEL, KIND_NETWORK, KIND_NOCOPYRIGHT, KIND_NOTFOUND,
     KIND_OTHER, KIND_RATELIMIT, KIND_RISK, KIND_VIP, PERMANENT_KINDS,
-    PROVIDER_META, SourceError, err_kind, get_source, is_valid_provider, normalize_provider,
-    open_source, provider_name,
+    PROVIDER_META, PROVIDERS, SourceError, err_kind, get_source, is_valid_provider,
+    normalize_provider, open_source, provider_name,
 )
 
 STATE_NAME = ".radio_state.json"
@@ -226,6 +231,530 @@ def _skip_label(src, sid):
     """跳过日志的「歌名 + id」：拿得到名字写 `歌名 - 歌手 [id]`，拿不到就只写 id。"""
     nm = _skip_song_name(src, sid)
     return ("%s [%s]" % (nm, sid)) if nm else str(sid)
+
+
+# ---------------------------------------------------------------------- 跨源兜底（2026-12-22 新约定）
+# 用户 2026-12-22 要求（推翻 2026-12-18「不做跨平台找源」的旧约定）：
+#   · 当前音源永久取不到某首歌（VIP / 付费 / 无版权 / 不存在）时：先告知用户（主循环那行「跳过 …（原因）」）；
+#   · 然后检查「玩家已登录的其他平台」（网易云 / QQ 音乐 / 酷狗音乐 里除当前音源外的两家）：
+#       - 已登录 → 告知「检测到你已登录 XX，自动执行跨源兜底」，按「同名 + 歌手交集 + 时长接近」
+#         去搜同名同歌手的版本下载；**成功或失败都明确告知**（哪个平台成功 / 失败原因）；
+#       - 没登录 → 停在这一步，明确告知「没有登录 XX 平台」，并把这首歌记进 state["cross_pending"]；
+#   · 玩家之后登录了其他平台、再次点同步 → 对 cross_pending 里的歌再自动跨源兜底一次，
+#     成功或失败都告知（试过的平台记在 tried 里，之后登录了新的平台还能再试）。
+# 只去「已登录」的平台：不在未登录的平台匿名下载（用户明确要求「需要保证他登录了其他平台」）。
+# 只对永久不可用（PERMANENT_KINDS）兜底；限流 / 网络 / 风控 / 未登录是临时错误，下次在本源重试。
+
+CROSS_PENDING_KEY = "cross_pending"   # state 里的待跨源重试表：{原 sid: {...}}
+
+
+def _dur_sec(v):
+    """时长统一成秒：网易云给毫秒（>10000），QQ / 酷狗给秒。"""
+    try:
+        f = float(v or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if f <= 0:
+        return 0.0
+    return f / 1000.0 if f > 10000 else f
+
+
+def _cross_other_providers(current):
+    """除当前音源外的两家（跨源兜底的候选平台）。"""
+    cur = normalize_provider(current)
+    return [p for p in PROVIDERS if p != cur]
+
+
+def _match_candidates(cands, title, artists, duration=0.0):
+    """从某平台的搜索结果里挑「同名 + 歌手对得上 + 时长接近」的候选（按可信度排序）。
+
+    判据偏保守 —— 宁可跨源兜底失败，也不拿翻唱 / 别的版本顶替：
+      · 歌名：规范化后**完全相等**（_name_key；「晴天」≠「晴天 (Live)」「晴天remix」）；
+      · 歌手：双方都有歌手时，成员集合必须有交集（A / B 与 B / C 对得上，合唱版也行）；
+        任一方没写歌手时不当否决项，但排在后面；
+      · 时长：双方都已知时必须接近（±max(10 秒, 4%)）；未知不当否决项，但排在后面；
+      · 排序：免费优先（fee 不为 1）→ 歌手对得上 → 时长已知且接近 → 时长差小 → 搜索原顺序。
+    返回 [候选 dict, ...]，最多留前 4 个给上层逐个试流（同一个平台可能有多个同名版本，付费的先跳过）。
+    """
+    nt = _name_key(title)
+    want_arts = _artist_members(artists)
+    want_dur = _dur_sec(duration)
+    out = []
+    for i, c in enumerate(cands or []):
+        if not isinstance(c, dict) or not c.get("id"):
+            continue
+        if not nt or _name_key(c.get("name")) != nt:
+            continue
+        sa = _artist_members(c.get("artists"))
+        if want_arts and sa:
+            if not (want_arts & sa):
+                continue
+            ar_rank = 0 if want_arts == sa else 1
+        else:
+            ar_rank = 2
+        cs = _dur_sec(c.get("duration"))
+        if want_dur and cs:
+            diff = abs(cs - want_dur)
+            if diff > max(10.0, want_dur * 0.04):
+                continue
+            dur_rank = 0
+        else:
+            diff = 10 ** 6
+            dur_rank = 1
+        fee_rank = 0 if not c.get("fee") else 1
+        out.append((fee_rank, ar_rank, dur_rank, diff, i, c))
+    out.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4]))
+    return [x[5] for x in out[:4]]
+
+
+def _cross_probe(prov, cache=None):
+    """探测某个音源当前是不是登录着：返回 (src|None, 状态)。
+
+    状态："ok" 登录着 / "none" 从没登录过 / "expired" 有登录态但校验没通过（过期 / 失效）/
+    "error" 校验异常。只认 accounts.json（或 config.json 的 account 段）里存了登录态的 ——
+    没登录的平台不碰（跨源兜底只走「玩家已登录的其他平台」）。
+    """
+    prov = normalize_provider(prov)
+    if cache is not None and prov in cache:
+        return cache[prov]
+    res = (None, "none")
+    try:
+        acc = A.get_account(prov)
+    except Exception:
+        acc = None
+    if acc:
+        try:
+            src = _make_source(prov)
+            info = src.fetch_account()
+            res = (src, "ok") if info else (None, "expired")
+        except Exception:
+            res = (None, "error")
+    if cache is not None:
+        cache[prov] = res
+    return res
+
+
+def _song_info(src, sid):
+    """跨源兜底用：尽量拿当前音源这首歌的歌名 / 歌手 / 时长（song_meta 有缓存，跳过时通常命中）。"""
+    try:
+        m = src.song_meta(sid) or {}
+    except Exception:
+        return {}
+    return {"name": str(m.get("name") or "").strip(),
+            "artists": str(m.get("artists") or "").strip(),
+            "duration": m.get("duration") or 0}
+
+
+def _cross_disp(info, meta=None):
+    """「歌名 - 歌手」展示串（优先用目标平台返回的 meta）。"""
+    m = meta or info or {}
+    name = str(m.get("name") or "").strip()
+    artists = str(m.get("artists") or "").strip()
+    return ("%s - %s" % (name, artists)) if artists else (name or "?")
+
+
+class CrossFallback:
+    """跨源兜底的执行器（一次同步共用：登录探测缓存、state["cross_pending"] 记录、成功/失败计数）。
+
+    所有告知都走 log.info（面板「任务输出」逐行透传），统一带「[跨源兜底]」前缀方便玩家找。
+    probe_fn 可注入（单测用；正常走 _cross_probe）。
+    """
+
+    def __init__(self, state, tracks, dirs, log, quality="exhigh", pool_target=None, probe_fn=None):
+        self.state = state if isinstance(state, dict) else {}
+        self.tracks = tracks if tracks is not None else self.state.setdefault("tracks", {})
+        self.dirs = list(dirs or [])
+        self.log = log
+        self.quality = quality
+        self.pool_target = pool_target
+        self._probe_fn = probe_fn or _cross_probe
+        self.probe_cache = {}
+        self.ok_count = 0        # 主循环里跨源成功（新增入池）
+        self.fail_count = 0      # 主循环里跨源失败
+        self.pending_count = 0   # 主循环里记下的待重试
+        self.retry_ok = 0        # 再次同步时 pending 重试成功
+        self.retry_fail = 0      # 再次同步时 pending 重试失败
+        self._done = set()       # 本次同步已经处理过的 sid（避免同一次同步里重复尝试）
+
+    # ---- 登录探测 / 状态文案 ----
+    def probe(self, prov):
+        return self._probe_fn(prov, self.probe_cache)
+
+    def other_notes(self, current, skip_ok=True):
+        """其他平台的登录情况文案：["QQ 音乐：未登录", "酷狗音乐：登录已失效", ...]（skip_ok 时跳过登录着的）。"""
+        notes = []
+        for p in _cross_other_providers(current):
+            _src, st = self.probe(p)
+            if st == "ok":
+                if not skip_ok:
+                    notes.append("%s：已登录" % provider_name(p))
+            elif st == "none":
+                notes.append("%s：未登录" % provider_name(p))
+            elif st == "expired":
+                notes.append("%s：登录已失效" % provider_name(p))
+            else:
+                notes.append("%s：登录状态校验失败" % provider_name(p))
+        return notes
+
+    def logged_providers(self, current=None):
+        """当前登录着的其他平台：[(provider, src), ...]（current 给了就排除它）。"""
+        out = []
+        for p in PROVIDERS:
+            if current is not None and p == normalize_provider(current):
+                continue
+            src, st = self.probe(p)
+            if st == "ok" and src is not None:
+                out.append((p, src))
+        return out
+
+    # ---- pending 表 ----
+    def pending(self):
+        d = self.state.get(CROSS_PENDING_KEY)
+        if not isinstance(d, dict):
+            d = {}
+            self.state[CROSS_PENDING_KEY] = d
+        return d
+
+    def _remember_pending(self, sid, provider, info, kind, tried=None):
+        """记进待跨源重试表（tried 里累加这次试过的平台；之后登录了新平台还能再试）。"""
+        d = self.pending()
+        k = str(sid)
+        old = d.get(k)
+        old = old if isinstance(old, dict) else {}
+        tried0 = [x for x in (old.get("tried") or []) if x in PROVIDERS]
+        for t in (tried or []):
+            if t in PROVIDERS and t not in tried0:
+                tried0.append(t)
+        d[k] = {
+            "sid": k,
+            "provider": normalize_provider(provider),
+            "name": str((info or {}).get("name") or "").strip(),
+            "artists": str((info or {}).get("artists") or "").strip(),
+            "duration": _dur_sec((info or {}).get("duration") or 0) or 0,
+            "kind": kind or "",
+            "ts": time.time(),
+            "tried": tried0,
+        }
+        # 表太大时丢最旧的（正常不会到这么多，防止异常数据把 state 撑大）
+        if len(d) > 300:
+            for k2 in sorted(d, key=lambda x: float((d[x] or {}).get("ts") or 0))[:len(d) - 300]:
+                d.pop(k2, None)
+        save_state(self.state)
+
+    def _drop_pending(self, sid):
+        d = self.state.get(CROSS_PENDING_KEY)
+        if isinstance(d, dict) and str(sid) in d:
+            d.pop(str(sid), None)
+            save_state(self.state)
+
+    # ---- 池子扫描（判重复用）----
+    def _scan_pool(self):
+        pf, ps = set(), set()
+        if self.dirs:
+            try:
+                for fn in os.listdir(self.dirs[0]):
+                    if fn.lower().endswith(AUDIO_EXTS):
+                        pf.add(fn)
+                        ps.add(_stem_key(fn))
+            except Exception:
+                pass
+        return pf, ps
+
+    # ---- 在某个已登录平台上试一首 ----
+    def _try_one(self, prov, src, info):
+        """在一个已登录平台 src 上给一首歌做跨源兜底：搜同名同歌手 → 逐个候选取流 → 下载入池。"""
+        title = str(info.get("name") or "").strip()
+        artists = str(info.get("artists") or "").strip()
+        try:
+            cands = src.search((title + " " + artists).strip(), page=1, limit=10) or []
+        except Exception as e:
+            return {"ok": False, "provider": prov, "reason": "搜索失败（%r）" % (e,)}
+        matched = _match_candidates(cands, title, artists, info.get("duration") or 0)
+        if not matched:
+            return {"ok": False, "provider": prov, "reason": "没搜到同名同歌手的版本"}
+        pf, ps = self._scan_pool()
+        last = ""
+        for c in matched:
+            cid = c.get("id")
+            try:
+                meta, url = src.song_url(cid, self.quality, play_trial=False)
+            except SourceError as e:
+                lbl = KIND_LABEL.get(e.kind, "不可播放")
+                detail = str(e)
+                last = lbl if (not detail or detail == lbl) else ("%s：%s" % (lbl, detail))
+                continue
+            except Exception as e:
+                last = "取流异常（%r）" % (e,)
+                continue
+            ext0 = (meta.get("ext") or "mp3").lower().lstrip(".")
+            if _stem_key(track_filename(meta, ext0)) in ps:
+                m2 = {k: v for k, v in meta.items() if not k.startswith("_")}
+                return {"ok": True, "provider": prov, "key": cid, "file": "", "meta": m2,
+                        "existing": True,
+                        "reason": "歌曲池里已有同名同歌手的版本"}
+            if not self.dirs:
+                return {"ok": False, "provider": prov, "reason": "没有 music 目录可落盘"}
+            try:
+                fname, ext = download_track(src, cid, meta, url, self.dirs[0], self.dirs[1:],
+                                            pf, ps, self.log)
+            except _UnplayableAudio as e:
+                last = str(e)
+                continue
+            except Exception as e:
+                last = "下载失败（%r）" % (e,)
+                continue
+            m2 = {k: v for k, v in meta.items() if not k.startswith("_")}
+            m2["ext"] = ext
+            return {"ok": True, "provider": prov, "key": cid, "file": fname, "meta": m2}
+        return {"ok": False, "provider": prov, "reason": last or "匹配到的版本都取不到"}
+
+    def _try_providers(self, pairs, info):
+        """依次在多个已登录平台试同一首歌；第一个成功就返回。"""
+        reasons = []
+        for prov, src in pairs:
+            r = self._try_one(prov, src, info)
+            if r.get("ok"):
+                return r
+            reasons.append("%s（%s）" % (provider_name(prov), r.get("reason") or "取不到"))
+        return {"ok": False, "reason": "；".join(reasons) or "取不到"}
+
+    def _apply_success(self, sid, provider, info, kind, res):
+        """跨源成功：入池 / 清 pending / 记 seen / 告知玩家。
+
+        返回 "added"（新歌入池）/ "existing"（歌曲池里已有同名同歌手，不重复下载）。
+        """
+        prov = res.get("provider") or ""
+        pname = provider_name(prov)
+        meta = res.get("meta") or {}
+        fname = res.get("file") or ""
+        key = res.get("key") or ""
+        if fname and key:
+            if key not in self.tracks:
+                self.tracks[key] = {
+                    "file": fname,
+                    "title": meta.get("name", ""),
+                    "artists": meta.get("artists", ""),
+                    "ext": str(meta.get("ext") or "").lower(),
+                    "br": meta.get("br", 0),
+                    "ts": time.time(),
+                    # 记一下「这首歌是从哪首跨源兜底来的」，方便排查（不影响播放 / 歌词）
+                    "cross_from": {"provider": normalize_provider(provider), "sid": str(sid), "kind": kind or ""},
+                }
+            seen = self.state.setdefault("seen", [])
+            if key not in seen:
+                seen.append(key)
+            self.log.info("    [跨源兜底] 成功：已从 %s 下载「%s」，加入歌曲池（%s）", pname,
+                          _cross_disp(info, meta), fname)
+            self._drop_pending(sid)
+            save_state(self.state)
+            return "added"
+        self.log.info("    [跨源兜底] 成功：%s 有「%s」（歌曲池里已有同名同歌手的版本，不重复下载）",
+                      pname, _cross_disp(info, meta))
+        self._drop_pending(sid)
+        save_state(self.state)
+        return "existing"
+
+    # ---- 主循环里本源失败时调用 ----
+    def handle_failure(self, sid, provider, info, kind):
+        """当前音源永久取不到（VIP / 无版权 / 不存在）时：告知 + 按其他平台登录情况跨源兜底。
+
+        返回：成功（含「池里已有」）返回结果 dict；失败 / 停在未登录这一步返回 None。
+        """
+        if READ_ONLY:
+            # --dry-run / --summary 只读模式：不探测登录、不下载、不写 state（跨源兜底一点不动）
+            return None
+        if str(sid) in self._done:
+            return None
+        self._done.add(str(sid))
+        info = info or {}
+        title = str(info.get("name") or "").strip()
+        if not title or title == "?":
+            self.log.info("    [跨源兜底] 取不到歌名 / 歌手信息，没法跨源搜索（停在这一步）")
+            return None
+        logged = self.logged_providers(current=provider)
+        if not logged:
+            notes = self.other_notes(provider)
+            self.log.info("    [跨源兜底] 没有登录其他平台（%s）—— 停在这一步，未执行跨源兜底；"
+                          "登录其他平台后再次同步，会自动再试一次", "；".join(notes) or "其他平台都不可用")
+            self._remember_pending(sid, provider, info, kind, tried=[])
+            self.pending_count += 1
+            return None
+        pnames = "、".join(provider_name(p) for p, _ in logged)
+        self.log.info("    [跨源兜底] 检测到你已登录 %s，自动执行跨源兜底…", pnames)
+        res = self._try_providers(logged, info)
+        if res.get("ok"):
+            res["outcome"] = self._apply_success(sid, provider, info, kind, res)
+            self.ok_count += 1
+            return res
+        self.log.info("    [跨源兜底] 失败：%s 也没取到（%s）；已记下，之后登录新的平台再同步会自动重试",
+                      pnames, res.get("reason") or "取不到")
+        self._remember_pending(sid, provider, info, kind, tried=[p for p, _ in logged])
+        self.pending_count += 1
+        self.fail_count += 1
+        return None
+
+    # ---- 再次同步时：处理上次待重试 ----
+    def retry_pending(self, current=None, max_add=None):
+        """再次同步时对 state["cross_pending"] 里的歌再自动跨源兜底一次（成功 / 失败都告知）。
+
+        · 池里已有同名同歌手 / 文件已在盘上 → 清掉 pending，不重复下载；
+        · 有「已登录、且之前没试过的其他平台」→ 逐个试一次：成功入池清 pending；失败记进 tried；
+        · 没有任何已登录的其他平台（或都已试过 / 池子满了 / 本次新增额度满了）→ 统一提示一行，
+          pending 留着等下次。
+        max_add：本次还能新增几首（--count / 本次要补的首数）；None = 只看歌曲池上限。
+        返回本次成功入池的首数。
+        """
+        pend = self.state.get(CROSS_PENDING_KEY)
+        if not isinstance(pend, dict) or not pend:
+            return 0
+        if READ_ONLY:
+            # 只读模式（--dry-run）：不探测、不下载、不写 state，只报个数量
+            self.log.info("跨源兜底待重试：%d 首（预览模式，不实际执行）", len(pend))
+            return 0
+        # 1) 先清掉已经进池的（可能被 --all / 手动改 / 别的路径补进来了）
+        _pf, ps = self._scan_pool()
+        dropped = []
+        for k, e in list(pend.items()):
+            e = e if isinstance(e, dict) else {}
+            title, artists = str(e.get("name") or "").strip(), str(e.get("artists") or "").strip()
+            if not title:
+                dropped.append(k)
+                continue
+            stem = _stem_key(track_filename({"id": k, "name": title, "artists": artists}, "mp3"))
+            if stem in ps:
+                dropped.append(k)
+                self._done.add(str(k))
+        for k in dropped:
+            pend.pop(k, None)
+        if dropped:
+            save_state(self.state)
+        if not pend:
+            return 0
+
+        names = ["「%s」" % _cross_disp(e if isinstance(e, dict) else {})
+                 for e in list(pend.values())[:3]]
+        more = " 等" if len(pend) > 3 else ""
+        self.log.info("跨源兜底待重试：上次有 %d 首没取到的歌（%s%s）", len(pend), "、".join(names), more)
+
+        logged = self.logged_providers(current=None)   # [(prov, src)] 当前登录着的平台（含当前音源）
+
+        def _others_for(prov):
+            """这首歌「原音源以外」且已登录的平台。"""
+            return [(p, s) for p, s in logged if p != prov]
+
+        added = 0
+        cap_add = None if max_add is None else max(0, int(max_add))
+        # ⚠ 不能只看「有没有登录任何平台」：当前音源自己通常就是登录着的，
+        #   要排除「原音源自己」才算「登录了其他平台」（否则会误报「都试过了」）
+        if not any(_others_for(normalize_provider((e if isinstance(e, dict) else {}).get("provider") or current or ""))
+                   for e in pend.values()):
+            # 还没登录「原音源以外」的任何平台：仍然停在这一步
+            cur = normalize_provider(current) if current else ""
+            if not cur:
+                for e in pend.values():
+                    cur = normalize_provider((e if isinstance(e, dict) else {}).get("provider") or "")
+                    if cur:
+                        break
+            notes = self.other_notes(cur) if cur else []
+            self.log.info("  [跨源兜底] 仍然没有登录其他平台（%s）—— 停在这一步，这次没有执行；"
+                          "登录其他平台后再次同步会自动再试一次", "；".join(notes) or "其他平台都不可用")
+            return 0
+
+        exhausted = []     # 已登录的平台之前都试过了
+        no_other = []      # 这首歌的原音源以外一个平台都没登录
+        full = []          # 池子满了 / 本次新增额度用完了
+        for k, e in list(pend.items()):
+            e = e if isinstance(e, dict) else {}
+            if str(k) in self._done:
+                continue
+            prov = normalize_provider(e.get("provider") or current or "")
+            tried = [x for x in (e.get("tried") or []) if x in PROVIDERS]
+            if not _others_for(prov):
+                no_other.append((e, prov))
+                continue
+            avail = [(p, s) for p, s in logged if p != prov and p not in tried]
+            if not avail:
+                exhausted.append((e, prov, tried))
+                continue
+            if cap_add is not None and added >= cap_add:
+                full.append(e)
+                continue
+            if self.pool_target is not None and len(self.tracks) >= int(self.pool_target):
+                full.append(e)
+                continue
+            info = {"name": e.get("name") or "", "artists": e.get("artists") or "",
+                    "duration": e.get("duration") or 0}
+            pnames = "、".join(provider_name(p) for p, _ in avail)
+            self.log.info("  [跨源兜底] 检测到你已登录 %s，自动执行跨源兜底：「%s」…",
+                          pnames, _cross_disp(info))
+            res = self._try_providers(avail, info)
+            self._done.add(str(k))
+            if res.get("ok"):
+                outcome = self._apply_success(k, prov, info, e.get("kind") or "", res)
+                if outcome == "added":
+                    added += 1
+                    self.retry_ok += 1
+            else:
+                self.log.info("  [跨源兜底] 失败：「%s」%s 也没取到（%s）；已记下，之后登录新的平台再同步会自动重试",
+                              _cross_disp(info), pnames, res.get("reason") or "取不到")
+                self._remember_pending(k, prov, info, e.get("kind") or "", tried=[p for p, _ in avail])
+                self.retry_fail += 1
+        if full:
+            if self.pool_target is not None and len(self.tracks) >= int(self.pool_target):
+                self.log.info("  [跨源兜底] 还有 %d 首待重试，但歌曲池已满（%d/%d 首）—— 这次没加；"
+                              "先删掉不要的歌（腾位置）再同步会自动再试",
+                              len(full), len(self.tracks), int(self.pool_target or 0))
+            else:
+                self.log.info("  [跨源兜底] 还有 %d 首待重试，但本次新增额度已用完（本次补了 %d 首）—— "
+                              "下次同步会自动再试", len(full), added)
+        if no_other:
+            cur0 = normalize_provider(current) if current else no_other[0][1]
+            notes = self.other_notes(cur0) if cur0 else []
+            self.log.info("  [跨源兜底] 还有 %d 首仍然没有登录其他平台（%s）—— 停在这一步；"
+                          "登录其他平台后再次同步会自动再试一次",
+                          len(no_other), "；".join(notes) or "其他平台都不可用")
+        if exhausted:
+            tnames = []
+            for _e, _prov, _tr in exhausted:
+                for p in _tr:
+                    if p not in tnames:
+                        tnames.append(p)
+            self.log.info("  [跨源兜底] 还有 %d 首：已登录的平台（%s）之前都试过了仍取不到；"
+                          "如果你之后登录了新的平台，再次同步会自动再试一次",
+                          len(exhausted), "、".join(provider_name(p) for p in tnames) or "其他平台")
+        return added
+
+    def _summarize(self):
+        """结尾汇总：跨源兜底成功 / 失败各多少、还剩多少首待重试，以及下一步怎么做。"""
+        pend = self.state.get(CROSS_PENDING_KEY)
+        n_pend = len(pend) if isinstance(pend, dict) else 0
+        ok = self.ok_count + self.retry_ok
+        bad = self.fail_count + self.retry_fail
+        if not (ok or bad or n_pend):
+            return
+        if ok or bad:
+            bits = []
+            if ok:
+                bits.append("成功 %d 首" % ok + ("（含再次同步重试成功 %d 首）" % self.retry_ok if self.retry_ok else ""))
+            if bad:
+                bits.append("失败 %d 首" % bad)
+            self.log.info("跨源兜底：%s；还有 %d 首待重试", "，".join(bits), n_pend)
+        else:
+            self.log.info("跨源兜底：还有 %d 首待重试", n_pend)
+        if not n_pend:
+            return
+        notes = []
+        for p in PROVIDERS:
+            _s, st = self.probe(p)
+            if st != "ok":
+                notes.append("%s：%s" % (provider_name(p), {
+                    "none": "未登录", "expired": "登录已失效",
+                }.get(st, "登录状态校验失败")))
+        if notes:
+            self.log.info("  （还没登录：%s —— 登录后再次点「同步歌单」会自动再兜底一次，成功失败都会提示）",
+                          "；".join(notes))
+        else:
+            self.log.info("  （已登录的平台都试过了仍取不到；之后登录新平台或删掉不要的歌再同步，会自动再试一次）")
 
 
 def _run_lyrics_pregen(dirs, log):
@@ -843,10 +1372,14 @@ def load_state():
             d.setdefault("schema", STATE_SCHEMA)
             d.setdefault("tracks", {})
             d.setdefault("seen", [])
+            # 跨源兜底待重试表（2026-12-22）：{原 sid: {name, artists, duration, kind, provider, tried, ts}}
+            d.setdefault(CROSS_PENDING_KEY, {})
+            if not isinstance(d.get(CROSS_PENDING_KEY), dict):
+                d[CROSS_PENDING_KEY] = {}
             return d
         except Exception:
             pass
-    return {"schema": STATE_SCHEMA, "tracks": {}, "seen": []}
+    return {"schema": STATE_SCHEMA, "tracks": {}, "seen": [], CROSS_PENDING_KEY: {}}
 
 
 def prune_missing_tracks(state, music_dir, log=None):
@@ -1235,6 +1768,65 @@ def write_tags(path, ext, meta):
         pass  # 标签失败不影响播放：游戏会退回到文件名
 
 
+def download_track(src, sid, meta, url, primary, extra_dirs, pool_files, pool_stems, log):
+    """把一首歌（已拿到直链 url）下载落盘：临时文件 → 嗅探真实格式 → 定文件名 → 写标签 → 同步副目录。
+
+    返回 (fname, ext)（最终落盘的文件名 / 真实扩展名）；同时把文件名加进 pool_files / pool_stems。
+    失败直接抛异常（内容游戏播不了 → _UnplayableAudio；网络 / 文件过小 → IOError 等），
+    临时 .nr_dl_*.part 一定清掉。
+    主循环和跨源兜底（CrossFallback._try_one）共用这一份 —— 两处落盘规则必须完全一致。
+    """
+    ext = (meta.get("ext") or "mp3").lower().lstrip(".")
+    # 先下到临时文件（扩展名用音源 ext 只是占位），下完嗅探真实格式再定最终文件名
+    tmp_part = os.path.join(primary, ".nr_dl_%s.part" % hashlib.md5(
+        ("%s|%s|%s" % (sid, meta.get("name"), meta.get("artists"))).encode("utf-8")).hexdigest()[:10])
+    try:
+        # ⚠ 下载用全新的 requests.get（**不带** src.http 的 Cookie）：酷狗 CDN 收到带 token/userid 的
+        #   Cookie 会直接 502 Bad Gateway（实测带 Cookie 502、干净请求 200）；
+        #   网易云 / QQ 的直链也不需要 cookie，只靠 download_headers 里的 UA / Referer。
+        import requests as _requests
+        with _requests.get(url, stream=True, timeout=40, headers=src.download_headers()) as r:
+            r.raise_for_status()
+            with open(tmp_part, "wb") as f:
+                for chunk in r.iter_content(64 * 1024):
+                    if chunk:
+                        f.write(chunk)
+        if os.path.getsize(tmp_part) < 32 * 1024:
+            raise IOError("文件过小")
+        kind = sniff_audio_file(tmp_part)
+        if not _ext_playable(kind):
+            # 内容游戏播不了（Ogg Opus / 认不出）：不落成假扩展名害玩家「没声」，明确报原因
+            raise _UnplayableAudio(kind)
+        real_ext = _ext_from_sniff(kind)
+        if real_ext != ext:
+            log.info("  音源标为 .%s，实际内容是 %s，按 .%s 保存：%s — %s",
+                     ext, _sniff_label(kind), real_ext, meta.get("name"), meta.get("artists"))
+        real_fname = track_filename(meta, real_ext)
+        if real_fname in pool_files:
+            real_fname = "%s (%s).%s" % (os.path.splitext(real_fname)[0][:66], sid[-4:], real_ext)
+        dest = os.path.join(primary, real_fname)
+        write_tags(tmp_part, real_ext, meta)
+        os.replace(tmp_part, dest)
+    except Exception:
+        try:
+            if os.path.exists(tmp_part):
+                os.remove(tmp_part)
+        except Exception:
+            pass
+        raise
+    # 同步到副目录
+    for d in extra_dirs:
+        try:
+            link_or_copy(dest, os.path.join(d, real_fname))
+        except Exception as e:
+            log.info("  [警告] 复制到 %s 失败: %r", d, e)
+    if pool_files is not None:
+        pool_files.add(real_fname)
+    if pool_stems is not None:
+        pool_stems.add(_stem_key(real_fname))
+    return real_fname, real_ext
+
+
 # ---------------------------------------------------------------------- 歌单候选
 def plan_all_expand(pool_target, tracks, all_ids, seen=None):
     """--all 用：算出「把所选歌单里的歌全部加进来」要不要自动扩容上限。
@@ -1486,6 +2078,7 @@ def wipe_pool(state, dirs, log, dry_run=False):
         return deleted
     tracks.clear()
     state["seen"] = []
+    state[CROSS_PENDING_KEY] = {}      # 清空歌曲池后，跨源兜底待重试表也一并清掉
     return deleted
 
 
@@ -1592,6 +2185,11 @@ def main():
     def _eff_pool():
         # 必须走 resolve_pool：--pool 0 不能被 `or` 吞掉（v2.0 修）
         return resolve_pool(args.pool, prefs, gr, 30)
+
+    # 跨源兜底执行器（2026-12-22）：一次同步共用一个实例（登录探测缓存 / pending 表 / 成功失败计数都在这）
+    fb = CrossFallback(state, tracks, dirs, log,
+                       quality=prefs.get("quality") or gr.get("quality") or cfg.get("quality") or "exhigh",
+                       pool_target=len(tracks) if len(tracks) > _eff_pool() else _eff_pool())
 
     # ---- 音源：--provider > runner 设置 > config.json > netease
     provider = _pick_provider(args, prefs, cfg, log)
@@ -1894,6 +2492,9 @@ def main():
             and not args.dry_run and len(tracks) == _eff_pool()):
         log.info("歌曲已满 %d 首（上限 %d 首），没有要补的歌，跳过同步。",
                  len(tracks), _eff_pool())
+        # 池子虽然满了，上次跨源兜底没取到、记在 cross_pending 里的歌还是要再兜一次
+        # （玩家登录了其他平台后再次点同步 → 走这里；池子满了就提示先腾位置）
+        fb.retry_pending(current=provider)
         save_state(state)
         _run_lyrics_pregen(dirs, log)
         return 0
@@ -1922,6 +2523,9 @@ def main():
         #   （歌词走的是公开搜索接口，不用账号）。这里是「启动游戏」那条路最常走进来的
         #   分支 —— 很多人根本不登录客户端，就在手动管理音乐文件夹。直接 return
         #   会让他们的歌永远没有歌词，而脚本却什么都不说。
+        # 当前音源没登录时：如果玩家登录了别的平台，上次没取到的歌也可以先兜底一次
+        fb.retry_pending(current=provider)
+        save_state(state)
         if args.no_lyrics:
             return 1
         log.info("先给音乐文件夹里现有的歌跑一遍歌词预生成（不需要登录）...")
@@ -1964,6 +2568,7 @@ def main():
             log.info("自动扩容：歌曲池上限 %d → %d 首（要装下所选歌单里全部 %d 首可加的新歌）",
                      pool_target, _new_target, _n_fresh)
             pool_target = _new_target
+            fb.pool_target = _new_target     # 跨源兜底也按新上限判断「池子满没满」
         else:
             log.info("所选歌单可加的新歌 %d 首，现有上限 %d 首够用（现有 %d 首）",
                      _n_fresh, pool_target, len(tracks))
@@ -2046,8 +2651,10 @@ def main():
         else:
             log.info("已取消缩池：保留现有 %d 首，本次不缩池（上限仍是 %d 首）", len(tracks), pool_target)
             pool_target = len(tracks)
+            fb.pool_target = pool_target
 
     # ---- 先把候选池算出来（换血要先知道「有没有新歌可补」，不能先退旧歌再发现补不回来）
+    fb.pool_target = pool_target
     seen = set(state.get("seen") or [])
     in_pool = set(tracks)
     pool_files = set()
@@ -2070,6 +2677,7 @@ def main():
             if not args.all:
                 _warn_if_pool_short(len(tracks), pool_target, len(all_ids), log)
             state["seen"] = []
+            fb.retry_pending(current=provider)
             save_state(state)
             _run_lyrics_pregen(dirs, log)
             return 0
@@ -2096,6 +2704,7 @@ def main():
             else:
                 log.info("没有新歌可换（歌单里的歌基本都在池里了）。")
                 _warn_if_pool_short(len(tracks), pool_target, len(all_ids), log)
+                fb.retry_pending(current=provider)
                 save_state(state)
                 _run_lyrics_pregen(dirs, log)
                 return 0
@@ -2107,6 +2716,7 @@ def main():
         else:
             log.info("换血：退掉最旧的 %d 首（从歌曲池删除，本地文件一并删除）", n_rotate)
             retire_tracks(state, tracks, dirs, n_rotate, log)
+            fb.pool_target = pool_target
             save_state(state)
 
     # ---- 计算还要加几首
@@ -2123,6 +2733,7 @@ def main():
                  "想换歌：在面板「歌曲池」删掉不想要的，再重新运行本脚本补新歌；"
                  "想扩容：先在面板「歌曲池 → 更多操作」改上限，再重新运行本脚本。",
                  pool_target, pool_target)
+        fb.retry_pending(current=provider, max_add=0)
         save_state(state)
         _run_lyrics_pregen(dirs, log)
         return 0
@@ -2174,6 +2785,18 @@ def main():
             if e.permanent and sid not in seen:
                 seen.add(sid)
                 state["seen"].append(sid)
+            # 2026-12-22 跨源兜底：当前音源永久取不到（VIP / 无版权 / 不存在）→
+            # 先跳过并提示（上面那行），再检查「已登录的其他平台」自动跨源兜底一次（成功/失败都告知）；
+            # 没登录其他平台就停在这一步并明确告知（记进 cross_pending，下次同步再自动试）。
+            if e.permanent and not args.dry_run:
+                info = _song_info(src, sid)
+                res = fb.handle_failure(sid, provider, info, k)
+                if res and res.get("outcome") == "added":
+                    added += 1
+                    failed -= 1      # 跨源兜底补回来了，不算「跳过/失败」
+                    if added >= want:
+                        # 本次要加的都齐了，不再继续抽本源候选（pending 的等下次或结尾 retry）
+                        break
             if k == KIND_RATELIMIT:
                 time.sleep(1.5)
             if k == KIND_AUTH:
@@ -2209,44 +2832,12 @@ def main():
             log.info("  [dry-run] %s — %s  (%s, %s)", meta.get("name"), meta.get("artists"), ext, meta.get("br"))
             added += 1
             continue
-        # 先下到临时文件（扩展名用音源 ext 只是占位），下完嗅探真实格式再定最终文件名
-        tmp_part = os.path.join(primary, ".nr_dl_%s.part" % hashlib.md5(
-            ("%s|%s|%s" % (sid, meta.get("name"), meta.get("artists"))).encode("utf-8")).hexdigest()[:10])
-        kind = "unknown"
+        # 下载落盘（临时文件 → 按文件头嗅探真实格式 → 定文件名 → 写标签 → 同步副目录）走 download_track，
+        # 和跨源兜底共用同一份逻辑（2026-12-22 抽出）。
         try:
-            # ⚠ 下载用全新的 requests.get（**不带** src.http 的 Cookie）：酷狗 CDN 收到带 token/userid 的
-            #   Cookie 会直接 502 Bad Gateway（实测带 Cookie 502、干净请求 200）；
-            #   网易云 / QQ 的直链也不需要 cookie，只靠 download_headers 里的 UA / Referer。
-            import requests as _requests
-            with _requests.get(url, stream=True, timeout=40, headers=src.download_headers()) as r:
-                r.raise_for_status()
-                with open(tmp_part, "wb") as f:
-                    for chunk in r.iter_content(64 * 1024):
-                        if chunk:
-                            f.write(chunk)
-            if os.path.getsize(tmp_part) < 32 * 1024:
-                raise IOError("文件过小")
-            kind = sniff_audio_file(tmp_part)
-            if not _ext_playable(kind):
-                # 内容游戏播不了（Ogg Opus / 认不出）：不落成假扩展名害玩家「没声」，明确报原因
-                raise _UnplayableAudio(kind)
-            real_ext = _ext_from_sniff(kind)
-            if real_ext != ext:
-                log.info("  音源标为 .%s，实际内容是 %s，按 .%s 保存：%s — %s",
-                         ext, _sniff_label(kind), real_ext, meta.get("name"), meta.get("artists"))
-            real_fname = track_filename(meta, real_ext)
-            if real_fname in pool_files:
-                real_fname = "%s (%s).%s" % (os.path.splitext(real_fname)[0][:66], sid[-4:], real_ext)
-            dest = os.path.join(primary, real_fname)
-            write_tags(tmp_part, real_ext, meta)
-            os.replace(tmp_part, dest)
-            fname, ext = real_fname, real_ext
+            fname, ext = download_track(src, sid, meta, url, primary, extra_dirs,
+                                        pool_files, pool_stems, log)
         except Exception as e:
-            try:
-                if os.path.exists(tmp_part):
-                    os.remove(tmp_part)
-            except Exception:
-                pass
             if isinstance(e, _UnplayableAudio):
                 # 下载成功但内容是游戏播不了的格式（如 Ogg Opus）：不是网络/限流错，
                 # 别记进 seen（下次还能重试到别的档位），在跳过原因里单独计数提示
@@ -2256,23 +2847,20 @@ def main():
                 failed += 1
                 log.info("  下载失败 %s — %s: %r", meta.get("name"), meta.get("artists"), e)
             continue
-        # 同步到副目录
-        for d in extra_dirs:
-            try:
-                link_or_copy(dest, os.path.join(d, fname))
-            except Exception as e:
-                log.info("  [警告] 复制到 %s 失败: %r", d, e)
         added += 1
         tracks[sid] = {"file": fname, "title": meta.get("name", ""), "artists": meta.get("artists", ""),
                        "ext": ext, "br": meta.get("br", 0), "ts": time.time()}
-        pool_files.add(fname)
-        pool_stems.add(_stem_key(fname))
         if sid not in seen:
             seen.add(sid)
             state["seen"].append(sid)
         save_state(state)
         log.info("  + %s  (%s, %d kbps)", fname, ext, int((meta.get("br") or 0) / 1000))
 
+    # ---- 跨源兜底：上次没取到、记在 state["cross_pending"] 里的歌，这次再自动兜一次
+    #（玩家登录了新平台 / 删了歌腾出位置后再次点同步 → 走这里；成功失败都告知）
+    fb.pool_target = pool_target
+    _retry_left = max(0, want - added) + max(0, pool_target - len(tracks))
+    fb.retry_pending(current=provider, max_add=_retry_left)
     save_state(state)
     total_mb = 0.0
     for it in tracks.values():
@@ -2285,7 +2873,7 @@ def main():
     extra = ("（其中 %d 首是你自己加的）" % n_mine_end) if n_mine_end else ""
     log.info("完成：新增 %d 首，跳过/失败 %d 首；当前歌曲池 %d/%d 首%s，占 %.0f MB",
              added, failed, len(tracks), pool_target, extra, total_mb)
-    # 跳过原因汇总：VIP / 付费 明确提示（不做跨平台找源）
+    # 跳过原因汇总
     if skip_counts:
         parts = ["%s %d 首" % (KIND_LABEL.get(k, k), n)
                  for k, n in sorted(skip_counts.items(), key=lambda kv: -kv[1])]
@@ -2293,8 +2881,9 @@ def main():
         if skip_counts.get(KIND_VIP):
             if provider == "kugou":
                 log.info("  （酷狗：付费单曲 / 数字专辑 VIP 会员也不含，需在酷狗单独购买；其余会员曲需豪华VIP / 音乐包）")
-            else:
-                log.info("  （VIP / 付费歌不做跨平台找源，直接跳过；想听可以在对应平台客户端里听）")
+    # 跨源兜底汇总（2026-12-22）：当前音源取不到的歌已自动去「已登录的其他平台」兜底过，
+    # 成功 / 失败 / 卡在「没登录其他平台」都明确告知玩家
+    fb._summarize()
     # 池子还是没满 —— 说明可选歌曲不够（或大量被跳过），给出补救办法（--all 时不是按上限填，不提示）
     if not args.all:
         _warn_if_pool_short(len(tracks), pool_target, len(all_ids), log)

@@ -13,6 +13,8 @@
   · 音频格式嗅探（sniff_audio_bytes / _format_issue / repair_bad_format_tracks）：
     酷狗「假 .m4a」（内容是 Ogg Vorbis）要识别成扩展名错、改名 .ogg；Ogg Opus 判定不可播（v2.1.6）
   · 酷狗音质档位映射 + need_ogg 已去掉 + ext 不盲猜 m4a（v2.1.6）
+  · 跨源兜底（v2.2，2026-12-22）：候选匹配 / 登录探测 / 没登录停在这一步记 pending /
+    登录其他平台后自动兜底 / 再次同步重试 / download_track 共用落盘
 
 跑法：python tools\\test_sources.py   （check_repo.py 的 check_tests 会自动跑它）
 """
@@ -1355,6 +1357,477 @@ def test_lyrics_summary():
     check_true("main 用 format_summary 输出最后一行", "tail = format_summary(res, time.time() - t0)" in lsrc)
 
 
+# ---------------------------------------------------------------- 23. 跨源兜底（v2.2，2026-12-22）
+class _TLog:
+    """测试用日志：收集格式化后的每行。"""
+    def __init__(self):
+        self.lines = []
+
+    def info(self, *a, **k):
+        self.lines.append((a[0] % a[1:]) if len(a) > 1 else str(a[0]))
+
+
+class _FakeResp:
+    """requests.get 的假响应：iter_content 按块吐 data，支持 with。"""
+    def __init__(self, data):
+        self._d = data
+
+    def raise_for_status(self):
+        pass
+
+    def iter_content(self, n):
+        for i in range(0, len(self._d), n):
+            yield self._d[i:i + n]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+class _FakeSrc:
+    """假音源：固定搜索结果 + 固定取流结果（不联网）。"""
+    def __init__(self, cands=None, urlmap=None):
+        self.cands = cands or []
+        self.urlmap = urlmap or {}
+        self.search_calls = []
+
+    def fetch_account(self):
+        return None
+
+    def search(self, kw, page=1, limit=10):
+        self.search_calls.append(kw)
+        return list(self.cands)
+
+    def song_url(self, sid, quality=None, play_trial=False):
+        from nr.sources import base
+        r = self.urlmap.get(sid)
+        if isinstance(r, Exception):
+            raise r
+        if r is None:
+            raise base.SourceError("没这个", base.KIND_NOTFOUND)
+        return r
+
+    def download_headers(self):
+        return {"User-Agent": "test"}
+
+
+def test_cross_fallback():
+    """跨源兜底（v2.2，2026-12-22）：当前音源永久取不到 → 先告知 → 只去「已登录的其他平台」兜底一次；
+    没登录其他平台就停在这一步并记进 cross_pending；之后登录其他平台再次同步 → 再兜底一次（成功失败都告知）。"""
+    import sync_radio as S
+    from nr.sources import base
+
+    # 1) 时长归一：网易云毫秒 / QQ 酷狗秒
+    check("_dur_sec 毫秒→秒", S._dur_sec(269000), 269.0)
+    check("_dur_sec 秒不变", S._dur_sec(269), 269.0)
+    check("_dur_sec 0 → 0", S._dur_sec(0), 0.0)
+    check("_dur_sec None → 0", S._dur_sec(None), 0.0)
+    check("_dur_sec 乱码 → 0", S._dur_sec("abc"), 0.0)
+
+    # 2) 跨源候选平台 = 除当前音源外的两家
+    check("_cross_other_providers netease", S._cross_other_providers("netease"), ["qq", "kugou"])
+    check("_cross_other_providers qq", S._cross_other_providers("qq"), ["netease", "kugou"])
+    check("_cross_other_providers 别名归一", S._cross_other_providers("酷狗"), ["netease", "qq"])
+
+    # 3) _match_candidates：同名 + 歌手交集 + 时长接近（保守，不拿翻唱 / 其他版本顶替）
+    cands = [
+        {"id": "qq:a", "name": "晴天", "artists": "周杰伦", "duration": 269, "fee": 1},           # 付费 → 排最后
+        {"id": "qq:b", "name": "晴天", "artists": "周杰伦", "duration": 270, "fee": 0},           # 免费 + 全对 → 第一
+        {"id": "qq:c", "name": "晴天 (Live)", "artists": "周杰伦", "duration": 269, "fee": 0},    # 名字不同 → 拒
+        {"id": "qq:d", "name": "晴天remix", "artists": "周杰伦", "duration": 269, "fee": 0},      # 名字不同 → 拒
+        {"id": "qq:e", "name": "晴天", "artists": "翻唱者", "duration": 269, "fee": 0},           # 歌手无交集 → 拒
+        {"id": "qq:f", "name": "晴天", "artists": "周杰伦 / 费玉清", "duration": 269, "fee": 0},  # 成员部分交集 → 次之
+        {"id": "qq:g", "name": "晴天", "artists": "周杰伦", "duration": 200, "fee": 0},           # 时长差太多 → 拒
+        {"id": "qq:h", "name": "晴天", "artists": "周杰伦", "duration": 0, "fee": 0},             # 时长未知 → 排后
+    ]
+    m = S._match_candidates(cands, "晴天", "周杰伦", 269000)
+    # 排序：免费优先 → 歌手完全一致优先（时长未知的 qq:h 排在歌手只部分对上的 qq:f 前面）→ 时长差小 → 付费最后
+    check("_match_candidates 只留同名同歌手时长接近的", [c["id"] for c in m], ["qq:b", "qq:h", "qq:f", "qq:a"])
+    check("_match_candidates 歌名空 → []", S._match_candidates(cands, "", "周杰伦", 269), [])
+    check("_match_candidates 空候选 → []", S._match_candidates([], "晴天", "周杰伦", 269), [])
+    # 时长容差 ±max(10 秒, 4%)：300s 的歌 311s 可以（差 11 ≤ 12）、313s 不行（差 13 > 12）
+    mc = [{"id": "x1", "name": "歌", "artists": "A", "duration": 311},
+          {"id": "x2", "name": "歌", "artists": "A", "duration": 313}]
+    check("_match_candidates 时长容差 4% 内保留", [c["id"] for c in S._match_candidates(mc, "歌", "A", 300)], ["x1"])
+    # 最多返回 4 个
+    many = [{"id": "m%d" % i, "name": "歌", "artists": "A", "duration": 200, "fee": 0} for i in range(8)]
+    check("_match_candidates 最多 4 个", len(S._match_candidates(many, "歌", "A", 200)), 4)
+    # 一方没写歌手：不否决，但排在歌手对得上的后面
+    m2 = S._match_candidates([{"id": "noar", "name": "歌", "artists": "", "duration": 200},
+                              {"id": "ok", "name": "歌", "artists": "A", "duration": 200}], "歌", "A", 200)
+    check("_match_candidates 缺歌手排后不否决", [c["id"] for c in m2], ["ok", "noar"])
+    # 状态 key 去重：候选没 id 的丢掉
+    check("_match_candidates 无 id 丢弃", S._match_candidates([{"name": "歌", "artists": "A"}], "歌", "A", 0), [])
+
+    # 4) _cross_probe：只认 accounts 里存了登录态的；区分 ok / none / expired / error + 缓存
+    old_get_acc = S.A.get_account
+    old_make = S._make_source
+
+    class _ProbeSrc:
+        def __init__(self, ok):
+            self.ok = ok
+
+        def fetch_account(self):
+            return {"uid": "1"} if self.ok else None
+
+    def _fake_make(p):
+        if p == "qq":
+            return _ProbeSrc(True)
+        if p == "kugou":
+            return _ProbeSrc(False)
+        raise RuntimeError("boom")
+
+    try:
+        S.A.get_account = lambda p: {"cookie": "x"}
+        S._make_source = _fake_make
+        cache = {}
+        src, stt = S._cross_probe("qq", cache)
+        check("_cross_probe 已登录 → ok + 音源实例", (src is not None, stt), (True, "ok"))
+        check("_cross_probe 有登录态但校验不过 → expired", S._cross_probe("kugou", cache), (None, "expired"))
+        check("_cross_probe 校验异常 → error", S._cross_probe("netease", cache), (None, "error"))
+        check("_cross_probe 缓存命中（同一实例）", S._cross_probe("qq", cache)[0] is src, True)
+        S.A.get_account = lambda p: None
+        check("_cross_probe 没登录 → none（不建音源）", S._cross_probe("qq", {}), (None, "none"))
+    finally:
+        S.A.get_account = old_get_acc
+        S._make_source = old_make
+
+    tmp = tempfile.mkdtemp(prefix="nr_cross_")
+    old_state_path = S.STATE_PATH
+    old_read_only = S.READ_ONLY
+    old_write_tags = S.write_tags
+    S.STATE_PATH = os.path.join(tmp, ".radio_state.json")
+    S.READ_ONLY = False
+    tags_calls = []
+    S.write_tags = lambda path, ext, meta: tags_calls.append((os.path.basename(path), ext, dict(meta)))
+    import requests
+    old_get = requests.get
+    mp3_body = b"ID3" + b"\x00" * (40 * 1024)
+    requests.get = lambda url, **kw: _FakeResp(mp3_body)
+
+    def _mk_dirs(name):
+        a = os.path.join(tmp, name, "music")
+        b = os.path.join(tmp, name, "music2")
+        os.makedirs(a)
+        os.makedirs(b)
+        return [a, b]
+
+    try:
+        # 5) handle_failure：没登录其他平台 → 告知「没有登录 XX 平台」+ 停在这一步 + 记 pending
+        d = _mk_dirs("no_login")
+        st = {"tracks": {}, "seen": [], "cross_pending": {}}
+        log = _TLog()
+        probe_none = lambda p, c=None: (None, "ok" if p == "netease" else "none")
+        fb = S.CrossFallback(st, st["tracks"], d, log, probe_fn=probe_none, pool_target=30)
+        r = fb.handle_failure("123", "netease", {"name": "晴天", "artists": "周杰伦", "duration": 269000}, "vip")
+        check("handle_failure 未登录其他平台 → None", r, None)
+        check_true("未登录日志写「没有登录其他平台」+ 两家平台名",
+                   any("没有登录其他平台" in x and "QQ 音乐：未登录" in x and "酷狗音乐：未登录" in x for x in log.lines))
+        check_true("未登录日志写「停在这一步」+ 登录后再次同步会再试",
+                   any("停在这一步" in x and "再次同步" in x for x in log.lines))
+        check("未登录 → 记进 cross_pending", list(st["cross_pending"].keys()), ["123"])
+        e = st["cross_pending"]["123"]
+        check("pending 存歌名/歌手/原音源/原因", (e["name"], e["artists"], e["provider"], e["kind"]),
+              ("晴天", "周杰伦", "netease", "vip"))
+        check("pending 时长归一成秒", e["duration"], 269.0)
+        check("pending tried 为空（还没试过）", e["tried"], [])
+        check("未登录 → 不下载不入池", (st["tracks"], os.listdir(d[0])), ({}, []))
+        check_true("pending 已落盘 state", os.path.exists(S.STATE_PATH))
+        check("未登录 pending_count 1 / fail_count 0", (fb.pending_count, fb.fail_count), (1, 0))
+
+        # 5b) 取不到歌名 → 没法跨源搜索，告知并停在这一步（不记 pending）
+        st_nf = {"tracks": {}, "seen": [], "cross_pending": {}}
+        log_nf = _TLog()
+        fb_nf = S.CrossFallback(st_nf, st_nf["tracks"], d, log_nf, probe_fn=probe_none, pool_target=30)
+        check("handle_failure 没歌名 → None", fb_nf.handle_failure("noinfo", "netease", {}, "vip"), None)
+        check_true("handle_failure 没歌名 → 日志告知没法搜", any("取不到歌名" in x for x in log_nf.lines))
+        check("handle_failure 没歌名 → 不记 pending", st_nf["cross_pending"], {})
+
+        # 6) handle_failure：已登录 QQ → 告知并自动跨源兜底一次 → 成功入池（目标平台 key + cross_from 溯源）
+        d = _mk_dirs("ok")
+        st = {"tracks": {}, "seen": [], "cross_pending": {"123": {"sid": "123", "provider": "netease",
+              "name": "晴天", "artists": "周杰伦", "duration": 269, "kind": "vip", "ts": 1, "tried": []}}}
+        log = _TLog()
+        qq_src = _FakeSrc(
+            cands=[{"id": "qq:c1", "name": "晴天", "artists": "周杰伦", "duration": 269, "fee": 0}],
+            urlmap={"qq:c1": ({"name": "晴天", "artists": "周杰伦", "ext": "mp3", "br": 320000}, "http://x/1")})
+        probe_qq = lambda p, c=None: (qq_src, "ok") if p == "qq" else (None, "none")
+        fb = S.CrossFallback(st, st["tracks"], d, log, probe_fn=probe_qq, pool_target=30)
+        before_tags = len(tags_calls)
+        r = fb.handle_failure("123", "netease", {"name": "晴天", "artists": "周杰伦", "duration": 269000}, "vip")
+        check_true("已登录 → 告知检测到已登录 QQ 音乐 + 自动执行跨源兜底",
+                   any("检测到你已登录 QQ 音乐" in x and "自动执行跨源兜底" in x for x in log.lines))
+        check("handle_failure 成功 outcome added", r and r.get("outcome"), "added")
+        check("跨源成功入池（key 用目标平台 key）", list(st["tracks"].keys()), ["qq:c1"])
+        check("跨源入池记录 cross_from 溯源", st["tracks"]["qq:c1"].get("cross_from"),
+              {"provider": "netease", "sid": "123", "kind": "vip"})
+        check("跨源成功写进 seen", st["seen"], ["qq:c1"])
+        check("跨源成功清掉 pending", st["cross_pending"], {})
+        check_true("跨源成功文件落盘主目录", os.path.exists(os.path.join(d[0], "晴天 - 周杰伦.mp3")))
+        check_true("跨源成功同步副目录", os.path.exists(os.path.join(d[1], "晴天 - 周杰伦.mp3")))
+        check_true("跨源成功写了标签", len(tags_calls) > before_tags)
+        check_true("跨源成功日志写「成功」+ 平台 + 文件名",
+                   any("[跨源兜底] 成功" in x and "QQ 音乐" in x and "晴天 - 周杰伦.mp3" in x for x in log.lines))
+        check("跨源成功 ok_count 1", fb.ok_count, 1)
+
+        # 7) 池里已有同名同歌手 → 算成功但不重复下载（outcome existing，不占新增）
+        d = _mk_dirs("dup")
+        with open(os.path.join(d[0], "晴天 - 周杰伦.mp3"), "wb") as f:
+            f.write(b"ID3" + b"\x00" * 32)
+        st = {"tracks": {"qq:old": {"file": "晴天 - 周杰伦.mp3", "title": "晴天", "artists": "周杰伦", "ts": 1}},
+              "seen": [], "cross_pending": {"123": {"sid": "123", "provider": "netease", "name": "晴天",
+              "artists": "周杰伦", "duration": 269, "kind": "vip", "ts": 1, "tried": []}}}
+        log = _TLog()
+        fb = S.CrossFallback(st, st["tracks"], d, log, probe_fn=probe_qq, pool_target=30)
+        before_tags = len(tags_calls)
+        r = fb.handle_failure("123", "netease", {"name": "晴天", "artists": "周杰伦", "duration": 269000}, "vip")
+        check("池里已有同名同歌手 → outcome existing", r and r.get("outcome"), "existing")
+        check("池里已有 → 不新增 track", list(st["tracks"].keys()), ["qq:old"])
+        check("池里已有 → 不重复下载", (len(tags_calls), sorted(os.listdir(d[0]))), (before_tags, ["晴天 - 周杰伦.mp3"]))
+        check("池里已有 → 清掉 pending", st["cross_pending"], {})
+        check_true("池里已有 → 日志写「已有同名同歌手的版本」", any("已有同名同歌手的版本" in x for x in log.lines))
+
+        # 8) 已登录但也没取到 → 告知失败 + 记 pending（tried 记下试过的平台）
+        d = _mk_dirs("fail")
+        st = {"tracks": {}, "seen": [], "cross_pending": {}}
+        log = _TLog()
+        empty_src = _FakeSrc(cands=[], urlmap={})
+        probe_fail = lambda p, c=None: (empty_src, "ok") if p == "qq" else (None, "none")
+        fb = S.CrossFallback(st, st["tracks"], d, log, probe_fn=probe_fail, pool_target=30)
+        r = fb.handle_failure("456", "netease", {"name": "没有这首歌", "artists": "某人", "duration": 200}, "nocopyright")
+        check("跨源失败返回 None", r, None)
+        check_true("跨源失败日志写「失败」+ 平台 + 原因",
+                   any("[跨源兜底] 失败" in x and "QQ 音乐" in x and "没搜到同名同歌手的版本" in x for x in log.lines))
+        check("跨源失败 → 记 pending 且 tried 记 QQ", st["cross_pending"]["456"]["tried"], ["qq"])
+        check("跨源失败 fail_count 1", fb.fail_count, 1)
+
+        # 9) retry_pending：已进池 / 空名的 pending 直接清掉不重试
+        d = _mk_dirs("retry_drop")
+        with open(os.path.join(d[0], "已补 - 歌手.mp3"), "wb") as f:
+            f.write(b"ID3" + b"\x00" * 32)
+        st = {"tracks": {}, "seen": [], "cross_pending": {
+            "111": {"sid": "111", "provider": "netease", "name": "已补", "artists": "歌手", "duration": 100,
+                    "kind": "vip", "ts": 1, "tried": []},
+            "222": {"sid": "222", "provider": "netease", "name": "", "artists": "", "duration": 0,
+                    "kind": "vip", "ts": 2, "tried": []},
+        }}
+        log = _TLog()
+        fb = S.CrossFallback(st, st["tracks"], d, log, probe_fn=probe_none, pool_target=30)
+        check("retry_pending 已进池/空名 → 清掉不重试", fb.retry_pending(current="netease"), 0)
+        check("retry_pending 清完 pending 为空", st["cross_pending"], {})
+        check_true("retry_pending 全清完不打「待重试」日志", not any("待重试" in x for x in log.lines))
+
+        # 10) retry_pending：还没登录其他平台 → 仍然停在这一步，pending 保留，明确告知
+        d = _mk_dirs("retry_none")
+        st = {"tracks": {}, "seen": [], "cross_pending": {"333": {"sid": "333", "provider": "netease",
+              "name": "晴天", "artists": "周杰伦", "duration": 269, "kind": "vip", "ts": 1, "tried": []}}}
+        log = _TLog()
+        fb = S.CrossFallback(st, st["tracks"], d, log,
+                             probe_fn=lambda p, c=None: (None, "ok" if p == "netease" else "none"), pool_target=30)
+        check("retry_pending 未登录其他平台 → 0", fb.retry_pending(current="netease"), 0)
+        check("retry_pending 未登录 → pending 保留", list(st["cross_pending"].keys()), ["333"])
+        check_true("retry_pending 未登录 → 告知仍没有登录其他平台 + 平台名",
+                   any("仍然没有登录其他平台" in x and "QQ 音乐：未登录" in x for x in log.lines))
+
+        # 10b) 只登录了「原音源自己」→ 不算登录了其他平台（不会去试原音源自己）
+        d = _mk_dirs("retry_self")
+        st = {"tracks": {}, "seen": [], "cross_pending": {"aaa": {"sid": "aaa", "provider": "qq",
+              "name": "晴天", "artists": "周杰伦", "duration": 269, "kind": "vip", "ts": 1, "tried": []}}}
+        log = _TLog()
+        qq_self = _FakeSrc(cands=[{"id": "qq:z", "name": "晴天", "artists": "周杰伦", "duration": 269}],
+                           urlmap={"qq:z": ({"name": "晴天", "artists": "周杰伦", "ext": "mp3"}, "http://x/z")})
+        fb = S.CrossFallback(st, st["tracks"], d, log,
+                             probe_fn=lambda p, c=None: (qq_self, "ok") if p == "qq" else (None, "none"), pool_target=30)
+        check("retry_pending 只登录原音源自己 → 不算其他平台", fb.retry_pending(current="qq"), 0)
+        check_true("retry_pending 只登录原音源 → 告知没有登录其他平台（网易云/酷狗）",
+                   any("仍然没有登录其他平台" in x and "网易云音乐：未登录" in x for x in log.lines))
+        check("retry_pending 只登录原音源 → 不去搜原音源自己", qq_self.search_calls, [])
+
+        # 11) retry_pending：登录了 QQ 后再次同步 → 自动兜底一次，成功入池 + 告知
+        d = _mk_dirs("retry_ok")
+        st = {"tracks": {}, "seen": [], "cross_pending": {"444": {"sid": "444", "provider": "netease",
+              "name": "晴天", "artists": "周杰伦", "duration": 269, "kind": "vip", "ts": 1, "tried": []}}}
+        log = _TLog()
+        qq_src2 = _FakeSrc(
+            cands=[{"id": "qq:k1", "name": "晴天", "artists": "周杰伦", "duration": 269, "fee": 0}],
+            urlmap={"qq:k1": ({"name": "晴天", "artists": "周杰伦", "ext": "mp3", "br": 128000}, "http://x/2")})
+        fb = S.CrossFallback(st, st["tracks"], d, log,
+                             probe_fn=lambda p, c=None: (qq_src2, "ok") if p == "qq" else (None, "none"), pool_target=30)
+        n = fb.retry_pending(current="netease", max_add=5)
+        check("retry_pending 登录 QQ 后再次同步 → 成功入池 1 首", n, 1)
+        check("retry_pending 成功清 pending", st["cross_pending"], {})
+        check("retry_pending 成功写入目标平台 key", list(st["tracks"].keys()), ["qq:k1"])
+        check("retry_pending 成功记 cross_from 原音源", st["tracks"]["qq:k1"]["cross_from"]["provider"], "netease")
+        check("retry_pending 成功写进 seen", st["seen"], ["qq:k1"])
+        check("retry_pending retry_ok 1", fb.retry_ok, 1)
+        check_true("retry_pending 成功日志告知（检测到已登录 + 成功）",
+                   any("检测到你已登录 QQ 音乐" in x for x in log.lines) and any("[跨源兜底] 成功" in x for x in log.lines))
+        check_true("retry_pending 先告知「上次有 N 首没取到的歌」",
+                   any("跨源兜底待重试：上次有 1 首没取到的歌" in x for x in log.lines))
+
+        # 12) retry_pending：登录了 QQ 但仍取不到 → 告知失败 + tried 记 QQ；下次同步 → 已试过提示登录新平台
+        d = _mk_dirs("retry_fail")
+        st = {"tracks": {}, "seen": [], "cross_pending": {"555": {"sid": "555", "provider": "netease",
+              "name": "冷门歌", "artists": "冷门歌手", "duration": 200, "kind": "vip", "ts": 1, "tried": []}}}
+        log = _TLog()
+        empty2 = _FakeSrc(cands=[], urlmap={})
+        probe_fail2 = lambda p, c=None: (empty2, "ok") if p == "qq" else (None, "none")
+        fb = S.CrossFallback(st, st["tracks"], d, log, probe_fn=probe_fail2, pool_target=30)
+        check("retry_pending 失败返回 0", fb.retry_pending(current="netease"), 0)
+        check("retry_pending 失败 tried 记 QQ", st["cross_pending"]["555"]["tried"], ["qq"])
+        check("retry_pending retry_fail 1", fb.retry_fail, 1)
+        check_true("retry_pending 失败日志告知", any("[跨源兜底] 失败" in x and "QQ 音乐" in x for x in log.lines))
+        log2 = _TLog()
+        fb2 = S.CrossFallback(st, st["tracks"], d, log2, probe_fn=probe_fail2, pool_target=30)
+        check("retry_pending 已试过的平台不再重试", fb2.retry_pending(current="netease"), 0)
+        check_true("retry_pending 已试过 → 提示登录新平台",
+                   any("之前都试过了" in x and "QQ 音乐" in x for x in log2.lines))
+
+        # 13) retry_pending：池子满了 → 这次不加，提示先删歌腾位置，pending 保留
+        d = _mk_dirs("retry_full")
+        st = {"tracks": {"1": {"file": "a.mp3", "ts": 1}}, "seen": [], "cross_pending": {
+            "666": {"sid": "666", "provider": "netease", "name": "晴天", "artists": "周杰伦",
+                    "duration": 269, "kind": "vip", "ts": 1, "tried": []}}}
+        log = _TLog()
+        fb = S.CrossFallback(st, st["tracks"], d, log,
+                             probe_fn=lambda p, c=None: (qq_src2, "ok") if p == "qq" else (None, "none"), pool_target=1)
+        check("retry_pending 池满 → 不加", fb.retry_pending(current="netease"), 0)
+        check("retry_pending 池满 → pending 保留", list(st["cross_pending"].keys()), ["666"])
+        check_true("retry_pending 池满 → 提示先删歌腾位置", any("歌曲池已满" in x and "腾位置" in x for x in log.lines))
+
+        # 14) retry_pending：本次新增额度用完（max_add=0）→ 这次不加，提示下次再试
+        d = _mk_dirs("retry_cap")
+        st = {"tracks": {}, "seen": [], "cross_pending": {"777": {"sid": "777", "provider": "netease",
+              "name": "晴天", "artists": "周杰伦", "duration": 269, "kind": "vip", "ts": 1, "tried": []}}}
+        log = _TLog()
+        fb = S.CrossFallback(st, st["tracks"], d, log,
+                             probe_fn=lambda p, c=None: (qq_src2, "ok") if p == "qq" else (None, "none"), pool_target=30)
+        check("retry_pending max_add=0 → 不加", fb.retry_pending(current="netease", max_add=0), 0)
+        check_true("retry_pending 额度用完 → 提示下次再试", any("本次新增额度已用完" in x for x in log.lines))
+
+        # 15) 只读模式（--dry-run）：不探测 / 不下载 / 不写盘，只报数量
+        d = _mk_dirs("retry_ro")
+        st = {"tracks": {}, "seen": [], "cross_pending": {"888": {"sid": "888", "provider": "netease",
+              "name": "晴天", "artists": "周杰伦", "duration": 269, "kind": "vip", "ts": 1, "tried": []}}}
+        log = _TLog()
+        probed = []
+        def probe_ro(p, c=None):
+            probed.append(p)
+            return (qq_src2, "ok") if p == "qq" else (None, "none")
+        S.READ_ONLY = True
+        fb = S.CrossFallback(st, st["tracks"], d, log, probe_fn=probe_ro, pool_target=30)
+        check("READ_ONLY retry_pending → 0", fb.retry_pending(current="netease"), 0)
+        check("READ_ONLY retry_pending 不探测不下载", (probed, os.listdir(d[0])), ([], []))
+        check_true("READ_ONLY retry_pending 只打预览日志", any("预览模式" in x for x in log.lines))
+        r_ro = fb.handle_failure("999", "netease", {"name": "晴天", "artists": "周杰伦", "duration": 269000}, "vip")
+        check("READ_ONLY handle_failure → None", r_ro, None)
+        check("READ_ONLY handle_failure 不记 pending", list(st["cross_pending"].keys()), ["888"])
+        check("READ_ONLY handle_failure 不探测不下载", (probed, os.listdir(d[0])), ([], []))
+        S.READ_ONLY = False
+
+        # 16) _summarize：成功 / 失败 / 待重试 + 没登录的平台提示
+        log = _TLog()
+        st = {"tracks": {}, "seen": [], "cross_pending": {"a": {"name": "x", "artists": "y"}}}
+        fb = S.CrossFallback(st, st["tracks"], d, log,
+                             probe_fn=lambda p, c=None: (None, "ok" if p == "netease" else "none"), pool_target=30)
+        fb.ok_count = 2
+        fb.retry_ok = 1
+        fb.fail_count = 1
+        fb._summarize()
+        check_true("_summarize 写成功/失败/待重试 + 重试成功数",
+                   any("跨源兜底：成功 3 首（含再次同步重试成功 1 首），失败 1 首；还有 1 首待重试" in x for x in log.lines))
+        check_true("_summarize 提示没登录的平台",
+                   any("还没登录" in x and "QQ 音乐：未登录" in x and "酷狗音乐：未登录" in x for x in log.lines))
+        log2 = _TLog()
+        st2 = {"tracks": {}, "seen": [], "cross_pending": {}}
+        fb2 = S.CrossFallback(st2, st2["tracks"], d, log2, probe_fn=lambda p, c=None: (None, "none"), pool_target=30)
+        fb2._summarize()
+        check("_summarize 没有跨源事项 → 不打日志", log2.lines, [])
+
+        # 17) download_track：嗅探真实格式定扩展名 / 冲突改名 / 过小与不可播清理临时文件
+        d = _mk_dirs("dl")
+
+        class _SrcH:
+            def download_headers(self):
+                return {}
+
+        pf, ps = set(), set()
+        ogg = b"OggS" + b"\x00" * 22 + b"\x01vorbis" + b"\x00" * (40 * 1024)
+        requests.get = lambda url, **kw: _FakeResp(ogg)
+        fn, ext = S.download_track(_SrcH(), "kg:abc12345", {"name": "假格式", "artists": "歌手", "ext": "m4a"},
+                                   "http://x", d[0], d[1:], pf, ps, _TLog())
+        check("download_track 嗅探真实格式 → 按 .ogg 保存", (fn, ext), ("假格式 - 歌手.ogg", "ogg"))
+        check_true("download_track 副目录同步", os.path.exists(os.path.join(d[1], "假格式 - 歌手.ogg")))
+        check_true("download_track 更新 pool_files/pool_stems", "假格式 - 歌手.ogg" in pf and "假格式 - 歌手" in ps)
+        requests.get = lambda url, **kw: _FakeResp(mp3_body)
+        fn2, ext2 = S.download_track(_SrcH(), "qq:abcd9999", {"name": "冲突歌", "artists": "歌手", "ext": "mp3"},
+                                     "http://x", d[0], d[1:], pf, ps, _TLog())
+        check("download_track 正常 mp3", (fn2, ext2), ("冲突歌 - 歌手.mp3", "mp3"))
+        fn3, ext3 = S.download_track(_SrcH(), "qq:abcd8888", {"name": "冲突歌", "artists": "歌手", "ext": "mp3"},
+                                     "http://x", d[0], d[1:], pf, ps, _TLog())
+        check("download_track 同名冲突加 (sid 后 4 位)", fn3, "冲突歌 - 歌手 (8888).mp3")
+        # 文件过小 → IOError，临时文件清掉
+        requests.get = lambda url, **kw: _FakeResp(b"ID3" + b"\x00" * 100)
+        err_small = None
+        try:
+            S.download_track(_SrcH(), "qq:small", {"name": "太小", "artists": "歌手", "ext": "mp3"},
+                             "http://x", d[0], d[1:], pf, ps, _TLog())
+        except Exception as e:
+            err_small = e
+        check_true("download_track 文件过小 → IOError", isinstance(err_small, IOError) and "过小" in str(err_small))
+        # Ogg Opus → _UnplayableAudio（游戏播不了），临时文件清掉
+        opus = b"OggS" + b"\x00" * 22 + b"OpusHead" + b"\x00" * (40 * 1024)
+        requests.get = lambda url, **kw: _FakeResp(opus)
+        err_opus = None
+        try:
+            S.download_track(_SrcH(), "qq:opus", {"name": "奥普斯", "artists": "歌手", "ext": "ogg"},
+                             "http://x", d[0], d[1:], pf, ps, _TLog())
+        except Exception as e:
+            err_opus = e
+        check_true("download_track Ogg Opus → _UnplayableAudio", isinstance(err_opus, S._UnplayableAudio))
+        check("download_track 失败后不留 .nr_dl_*.part",
+              [x for x in os.listdir(d[0]) if x.startswith(".nr_dl_")], [])
+        requests.get = old_get
+
+        # 18) load_state 默认补 cross_pending；wipe_pool 一并清空
+        S.STATE_PATH = os.path.join(tmp, "legacy_state.json")
+        with open(S.STATE_PATH, "w", encoding="utf-8") as f:
+            json.dump({"tracks": {}, "seen": []}, f)
+        check("load_state 老 state 补 cross_pending 默认 {}", S.load_state().get("cross_pending"), {})
+        with open(S.STATE_PATH, "w", encoding="utf-8") as f:
+            json.dump({"tracks": {}, "seen": [], "cross_pending": "bad"}, f)
+        check("load_state cross_pending 不是 dict → 重置 {}", S.load_state().get("cross_pending"), {})
+        wd = _mk_dirs("wipe")
+        with open(os.path.join(wd[0], "x.mp3"), "wb") as f:
+            f.write(b"ID3" + b"\x00" * 10)
+        st_w = {"tracks": {"1": {"file": "x.mp3"}}, "seen": ["1"], "cross_pending": {"2": {"sid": "2"}}}
+        S.wipe_pool(st_w, wd, None)
+        check("wipe_pool 清空 cross_pending", st_w["cross_pending"], {})
+    finally:
+        requests.get = old_get
+        S.write_tags = old_write_tags
+        S.STATE_PATH = old_state_path
+        S.READ_ONLY = old_read_only
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 19) sync_radio 源码：永久错误才走跨源兜底 + 各提前返回分支都接了 retry_pending + 旧文案已删
+    spath = os.path.join(HERE, "sync_radio.py")
+    with open(spath, "r", encoding="utf-8") as f:
+        ssrc = f.read()
+    check_true("sync_radio 定义了 CrossFallback / download_track / cross_pending",
+               all(x in ssrc for x in ("class CrossFallback", "def download_track(",
+                                       'CROSS_PENDING_KEY = "cross_pending"')))
+    check_true("主循环只在永久错误且非 dry-run 时调用 handle_failure",
+               "if e.permanent and not args.dry_run:" in ssrc
+               and "fb.handle_failure(sid, provider, info, k)" in ssrc)
+    check_true("结尾调用 fb._summarize() 汇总告知",
+               "fb._summarize()" in ssrc)
+    check_true("各提前返回分支都接了 retry_pending（>=6 处）", ssrc.count("fb.retry_pending(") >= 6)
+    check_true("旧的「VIP / 付费歌不做跨平台找源」文案已删除", "不做跨平台找源，直接跳过" not in ssrc)
+
+
 def _kind_of(fn):
     """调用 fn，返回它抛出的 SourceError.kind（没抛返回 None）。"""
     from nr.sources.base import err_kind
@@ -1390,6 +1863,7 @@ def main():
     test_panel_guide_and_bugfix_src()
     test_luau_oplog_src()
     test_lyrics_summary()
+    test_cross_fallback()
     print()
     if FAILS:
         print("%d 项失败：" % len(FAILS))

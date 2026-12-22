@@ -52,7 +52,7 @@ from nr.sources import (  # noqa: E402
 
 import sync_radio as S  # noqa: E402
 
-VERSION = "2.1.6"
+VERSION = "2.2"
 TOKEN = secrets.token_urlsafe(18)
 JOB_LOCK = threading.Lock()
 JOB = {"id": 0, "name": "", "lines": [], "running": False, "done": True, "code": None}
