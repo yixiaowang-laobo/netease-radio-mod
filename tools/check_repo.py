@@ -255,7 +255,13 @@ def check_tests():
                            cwd=ROOT, capture_output=True, env=env)
         if r.returncode != 0:
             out = (r.stdout or b"").decode("utf-8", "replace").strip().splitlines()
-            bad.append((t, "\n".join(out[-6:])))
+            err = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+            # 崩溃发生在 stdout 还没输出时（ImportError / ModuleNotFoundError 之类），
+            # 只看 stdout 末尾会是一片空白 —— stderr 末尾也一起贴出来
+            lines = out[-8:] if out else err[-10:]
+            if out and err:
+                lines = out[-4:] + ["--- stderr ---"] + err[-6:]
+            bad.append((t, "\n".join(lines)))
     if bad:
         detail = "\n".join("  %s:\n%s" % (n, "\n".join("     " + l for l in msg.splitlines()))
                            for n, msg in bad)
