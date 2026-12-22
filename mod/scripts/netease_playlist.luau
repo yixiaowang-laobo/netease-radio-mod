@@ -77,16 +77,38 @@ local function row_text(s)
     return text
 end
 
+-- 操作日志（2026-12-22，Task #28）：歌单页的每次操作（打开/关闭、切来源、翻页、点播、点播被拒）
+-- 都带 [HH:MM:SS] 记进 vise.log，面板「导出日志」会把 vise.log 一起导出。
+-- vise.log 单条 256 字节上限：超长按 UTF-8 边界截断。
+local function clip_bytes(s, maxb)
+    s = tostring(s or "")
+    if #s <= maxb then return s end
+    local i = maxb
+    while i > 0 do
+        local b = string.byte(s, i + 1)
+        if b == nil or b < 0x80 or b >= 0xC0 then break end
+        i = i - 1
+    end
+    return s:sub(1, i) .. "..."
+end
+
+local function log_op(msg)
+    local ok, t = pcall(vise.time.date, "%H:%M:%S")
+    local stamp = (ok and type(t) == "string") and t or "--:--:--"
+    pcall(vise.log, clip_bytes(string.format("[%s] [netease-playlist] %s", stamp, tostring(msg or "")), 220))
+end
+
 local page_ref = nil
 
 local function play_song(s)
     local fn = tostring(s.f or "")
     if fn == "" then
+        log_op("play refused: no filename (" .. row_text(s) .. ")")
         pcall(UI.notify, tr("这首歌没有文件名，无法点播", "No filename for this song"), { seconds = 2 })
         return
     end
     pcall(vise.storage.set, "play_request", fn)
-    pcall(vise.log, "[netease-playlist] play_request -> " .. fn)
+    log_op("play_request -> " .. fn .. " (" .. row_text(s) .. ")")
     pcall(vise.timer.after, 1500, function()
         pcall(vise.storage.set, "play_request", "")
     end)
@@ -344,7 +366,15 @@ local function page_key()
     return 0
 end
 
-pcall(vise.log, "[netease-playlist] loaded rev 2026-12-20-2130")
+log_op("loaded rev 2026-12-20-2130")
+
+local function tab_state(tab_idx)
+    local tab = tabs_data[tab_idx or 1]
+    if tab == nil then
+        return "tab=? page=?"
+    end
+    return string.format("tab=%s page=%d/%d (%d songs)", tostring(tab.name), tab.page, page_count(#tab.songs), #tab.songs)
+end
 
 vise.on_tick(function(dt)
     local now = 0.0
@@ -361,11 +391,13 @@ vise.on_tick(function(dt)
         if ok_s and start then
             UI.toggle_open(page)
             open = UI.is_open(page)
+            log_op("START -> " .. (open and "open " or "close ") .. (open and tab_state(page.tab or 1) or ""))
         end
         local ok_k, f7 = pcall(vise.input.just_pressed, "F7")
         if ok_k and f7 then
             UI.toggle_open(page)
             open = UI.is_open(page)
+            log_op("F7 -> " .. (open and "open " or "close ") .. (open and tab_state(page.tab or 1) or ""))
         end
     end
 
@@ -376,6 +408,7 @@ vise.on_tick(function(dt)
         if tab ~= nil and (tab_idx ~= last_tab or dir ~= 0) then
             if tab_idx ~= last_tab then
                 last_tab = tab_idx
+                log_op("tab -> " .. tab_state(tab_idx))
             end
             if dir ~= 0 then
                 local pages = page_count(#tab.songs)
@@ -386,6 +419,7 @@ vise.on_tick(function(dt)
                     np = 1
                 end
                 tab.page = np
+                log_op(string.format("page %s -> %d/%d (%s)", dir > 0 and "next" or "prev", tab.page, pages, tostring(tab.name)))
             end
             refresh_rows(tab_idx)
         end

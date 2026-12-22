@@ -130,6 +130,11 @@ local DIM_ALPHA = 0.34         -- 未唱部分的白色透明度
 local NEXT_ALPHA = 0.52
 local UPCOMING_ALPHA = 0.46
 local PLACEHOLDER_ALPHA = 0.62
+-- 卡拉OK粉条扫到句尾就停（换气 / 间奏时字幕不动）：
+--   预生成的歌词库每行可带第 4 个元素「句尾秒」（逐字歌词：网易云 YRC / 酷狗 KRC 才有；
+--   tools/lyrics_pregen.py 的 attach_timed_ends，没有就是走下一行时间戳的老行为）。
+--   句尾 = 这一句最后一个字唱完的时间：粉条按 (t-t0)/(句尾-t0) 扫，扫到句尾就停在 100%，
+--   换气那几秒不再继续滚（以前的 (t-t0)/(下一行-t0) 会一直滚到下一句开始）。
 
 -- 预生成的歌词库（分片 + 索引）：索引模块小（~100KB），每首歌的歌词行按需 require 所在分片
 -- （netease_lyrics_sNN.luau，每片 120 首）。旧版单个 2.3MB 的 netease_lyrics_library.luau 在
@@ -184,7 +189,57 @@ local state = {
     draw_fail = false,
     hud_err = false,
     lib_missing = false,
+    log_step_at = {},     -- 调整模式每档日志的节流（按住连发时 0.5s 最多记一条）：what -> 上次记的时刻
+    log_step_pending = {}, -- 节流期间最后一档（what -> 文本），松手后补记
 }
+
+-- 操作日志（2026-12-22，Task #28）：进游戏后玩家对歌词的全部操作（开关、调整模式、每档字号/位置/偏移、
+-- 换歌、暂停、切台）都带 [HH:MM:SS] 记进 vise.log；面板「导出日志」会把 vise.log 一起导出。
+-- vise.log 单条上限 256 字节：超长按 UTF-8 边界截断（不把汉字截成半个）。
+local function clip_bytes(s, maxb)
+    s = tostring(s or "")
+    if #s <= maxb then return s end
+    local i = maxb
+    while i > 0 do
+        local b = string.byte(s, i + 1)
+        if b == nil or b < 0x80 or b >= 0xC0 then break end
+        i = i - 1
+    end
+    return s:sub(1, i) .. "..."
+end
+
+local function log_op(tag, msg)
+    local ok, t = pcall(vise.time.date, "%H:%M:%S")
+    local stamp = (ok and type(t) == "string") and t or "--:--:--"
+    pcall(vise.log, clip_bytes(string.format("[%s] [netease-lyrics] %s %s", stamp, tag, tostring(msg or "")), 220))
+end
+
+-- 调整模式每档（字号 / 位置）与 RT/LT 速度微调每档的日志：按住时每 0.12s / 0.22s 走一档，
+-- 每档都记会刷屏；这里首档立刻记一条，按住期间最多每 0.5s 记一条，松手后补记最终值。
+-- what = "adjust"（key=up/down/left/right/lt/rt）或 "offset"（key=rt/lt）
+-- 节流按 what 分开记（调整模式和速度微调互不影响），松手时才补记 pending。
+local function log_cfg_step(what, key, now)
+    local txt = string.format("%s %s -> font=%.2f right=%.3f bottom=%.3f offset=%+.2f",
+        what, tostring(key), tonumber(cfg.font) or 0, tonumber(cfg.right) or 0,
+        tonumber(cfg.bottom) or 0, tonumber(cfg.offset) or 0)
+    if now - (state.log_step_at[what] or -10.0) >= 0.5 then
+        state.log_step_at[what] = now
+        state.log_step_pending[what] = nil
+        log_op("key", txt)
+    else
+        state.log_step_pending[what] = txt
+    end
+end
+
+local function flush_cfg_step(what)
+    -- 松手后补记节流窗口里最后一档（日志里「最后停在哪」是准的）
+    local txt = state.log_step_pending[what]
+    if txt == nil then
+        return
+    end
+    state.log_step_pending[what] = nil
+    log_op("key", txt .. " (final)")
+end
 
 local seen_logs = {}
 local function log_once(tag, msg)
@@ -192,8 +247,11 @@ local function log_once(tag, msg)
         return
     end
     seen_logs[tag] = true
-    pcall(vise.log, msg)
+    log_op("once", msg)
 end
+
+log_op("loaded", string.format("netease_lyrics loaded: show=%s font=%.2f right=%.3f bottom=%.3f",
+    tostring(cfg.show), tonumber(cfg.font) or 0, tonumber(cfg.right) or 0, tonumber(cfg.bottom) or 0))
 
 local function station_hash()
     local ok, h = pcall(vise.native.call, "AUDIO::_GET_PLAYER_RADIO_STATION_HASH", "->u32")
@@ -221,7 +279,7 @@ end
 local function ncall(target, sig, ...)
     local ok, res = pcall(vise.native.call, target, sig, ...)
     if not ok then
-        log_once("nerr:" .. target, "[netease-lyrics] native error " .. tostring(target) .. ": " .. tostring(res))
+        log_once("nerr:" .. target, "native error " .. tostring(target) .. ": " .. tostring(res))
         return nil
     end
     return res
@@ -239,7 +297,7 @@ local function dbg(key, msg)
     dbg_last = key
     dbg_count = dbg_count + 1
     if dbg_count <= 20 then
-        pcall(vise.log, "[netease-lyrics] probe: " .. msg)
+        log_op("probe", msg)
     end
 end
 
@@ -276,14 +334,15 @@ local function load_shard(sh)
         m = false
         if not shard_warned then
             shard_warned = true
-            pcall(vise.log, "[netease-lyrics] shard " .. tostring(sh) .. " load failed: " .. tostring(mod))
+            log_op("err", "shard " .. tostring(sh) .. " load failed: " .. tostring(mod))
         end
     end
     shard_cache[sh] = m
     return m
 end
 
--- 歌词行在库里压成一个字符串 "t,row,w;t,row,w;..."，查到时解析成数组（只解析当前这首）
+-- 歌词行在库里压成一个字符串 "t,row,w;t,row,w,e;..."，查到时解析成数组（只解析当前这首）
+-- 第 4 段 e = 句尾秒（逐字歌词才有，老库 / 没有时缺省 0 = 走下一行时间戳的老行为）
 local function parse_lines(str)
     local out = {}
     if type(str) ~= "string" then
@@ -292,7 +351,12 @@ local function parse_lines(str)
     for part in string.gmatch(str, "([^;]+)") do
         local t, r, w = string.match(part, "([^,]+),([^,]+),([^,]+)")
         if t ~= nil then
-            out[#out + 1] = { tonumber(t) or 0, tonumber(r) or 0, tonumber(w) or 0 }
+            local ev = 0
+            local e = string.match(part, "^[^,]+,[^,]+,[^,]+,([^,]+)$")
+            if e ~= nil then
+                ev = tonumber(e) or 0
+            end
+            out[#out + 1] = { tonumber(t) or 0, tonumber(r) or 0, tonumber(w) or 0, ev }
         end
     end
     return out
@@ -448,7 +512,8 @@ local function pick_next(now)
         state.next_png_path = nil
         state.next_at = -1.0
     end
-    pcall(vise.log, "[netease-lyrics] next -> " .. fn)
+    local srow = songs[idx]
+    log_op("next", string.format("%s -> %s - %s", fn, tostring(srow.t or ""), tostring(srow.a or "")))
 end
 
 -- ---------------------------------------------------------------------------
@@ -507,7 +572,7 @@ local function probe_song()
     if lib == nil then
         if not state.lib_missing then
             state.lib_missing = true
-            pcall(vise.log, "[netease-lyrics] library missing: run tools/lyrics_pregen.py (05-预生成歌词.bat)")
+            log_op("err", "library missing: run tools/lyrics_pregen.py (05-预生成歌词.bat)")
         end
         return
     end
@@ -579,7 +644,7 @@ local function probe_song()
         if pend > 0.0 then
             state.pending_away = 0.0
             state.t = state.t + pend
-            pcall(vise.log, string.format("[netease-lyrics] same song after %.1fs away: t += away -> %.1f", pend, state.t))
+            log_op("time", string.format("same song after %.1fs away: t += away -> %.1f", pend, state.t))
         end
         return
     end
@@ -603,10 +668,10 @@ local function probe_song()
     pick_next(state.now or 0.0)
     state.entry, state.entry_idx = lookup(key)
     if state.entry ~= nil then
-        pcall(vise.log, "[netease-lyrics] song: " .. key .. " -> entry " .. tostring(state.entry_idx)
+        log_op("song", key .. " -> entry " .. tostring(state.entry_idx)
             .. " (" .. tostring(#state.entry.lines) .. " lines)")
     else
-        pcall(vise.log, "[netease-lyrics] song: " .. key .. " -> not in library")
+        log_op("song", key .. " -> not in library")
     end
 end
 
@@ -654,7 +719,7 @@ vise.on_tick(function(dt)
             -- 但 radio_clock=1 期间歌照走）；认到换歌 → t 归零（pending 一起清掉）。
             state.pending_away = (state.pending_away or 0.0) + away
         end
-        pcall(vise.log, string.format("[netease-lyrics] back on Custom after %.1fs away: waiting for song check", away))
+        log_op("station", string.format("back on Custom after %.1fs away: waiting for song check", away))
         state.away_s = 0.0
     end
     if not on_custom_now and not state.paused then
@@ -677,7 +742,7 @@ vise.on_tick(function(dt)
         local paused = state.gt_at ~= nil and (now - state.gt_at) > PAUSE_STALL
         if paused ~= state.paused then
             state.paused = paused
-            pcall(vise.log, "[netease-lyrics] game " .. (paused and "paused (lyrics frozen)" or "resumed"))
+            log_op("game", paused and "paused (lyrics frozen)" or "resumed")
         end
     end
 
@@ -711,7 +776,7 @@ vise.on_tick(function(dt)
         else
             cfg.show = not cfg.show
         end
-        pcall(vise.log, "[netease-lyrics] toggle -> " .. (cfg.show and "on" or "off"))
+        log_op("toggle", cfg.show and "on" or "off")
     end
 
     -- 歌词调整模式（手柄按键不够用的办法：长按 BACK 0.8s 进入/退出，模式里复用方向键 + LT/RT + B）：
@@ -734,6 +799,8 @@ vise.on_tick(function(dt)
                     state.adjust_on = not state.adjust_on
                     state.adj_key = nil
                     state.adj_stick_s = 0.0
+                    flush_cfg_step("adjust")
+                    flush_cfg_step("offset")
                     if state.adjust_on and not cfg.show then
                         if type(cfg.set_show) == "function" then
                             pcall(cfg.set_show, true)
@@ -741,13 +808,16 @@ vise.on_tick(function(dt)
                             cfg.show = true
                         end
                     end
-                    pcall(vise.log, "[netease-lyrics] adjust mode -> " .. (state.adjust_on and "on" or "off"))
+                    log_op("adjust", (state.adjust_on and "on" or "off") .. " (hold BACK) " .. string.format(
+                        "show=%s font=%.2f right=%.3f bottom=%.3f offset=%+.2f",
+                        tostring(cfg.show), tonumber(cfg.font) or 0, tonumber(cfg.right) or 0,
+                        tonumber(cfg.bottom) or 0, tonumber(cfg.offset) or 0))
                     pcall(vise.gameui.notice, "tip", "", state.adjust_on
                         and "歌词调整：方向键移动 · LT 缩小 / RT 放大 · B 退出 · 晃左摇杆自动退出"
                         or "歌词调整结束", nil, state.adjust_on and 6 or 2)
                 else
                     state.back_fired = true
-                    pcall(vise.log, "[netease-lyrics] adjust mode ignored (radio not playing)")
+                    log_op("adjust", "ignored (hold BACK but radio not playing)")
                 end
             end
         else
@@ -767,14 +837,16 @@ vise.on_tick(function(dt)
             state.adjust_on = false
             state.adj_key = nil
             state.adj_stick_s = 0.0
-            pcall(vise.log, "[netease-lyrics] adjust mode -> off (B)")
+            flush_cfg_step("adjust")
+            log_op("adjust", "off (B)")
             pcall(vise.gameui.notice, "tip", "", "歌词调整结束", nil, 2)
         elseif not state.on_custom then
             -- 电台关了 / 切走：调整模式自动退出（调节歌词只在网易云电台有效）
             state.adjust_on = false
             state.adj_key = nil
             state.adj_stick_s = 0.0
-            pcall(vise.log, "[netease-lyrics] adjust mode -> off (radio not playing)")
+            flush_cfg_step("adjust")
+            log_op("adjust", "off (radio not playing)")
         else
             -- 晃左摇杆累计几秒 → 自动退出调整模式（继续正常开车）
             do
@@ -793,7 +865,8 @@ vise.on_tick(function(dt)
                 state.adjust_on = false
                 state.adj_key = nil
                 state.adj_stick_s = 0.0
-                pcall(vise.log, "[netease-lyrics] adjust mode -> off (left stick)")
+                flush_cfg_step("adjust")
+                log_op("adjust", "off (left stick)")
                 pcall(vise.gameui.notice, "tip", "", "歌词调整结束", nil, 2)
             else
             local ok_u, u = pcall(vise.input.pad_is_down, "DPAD_UP")
@@ -833,7 +906,10 @@ vise.on_tick(function(dt)
                     elseif key == "rt" then
                         pcall(cfg.step, "font", 1)        -- 放大
                     end
+                    log_cfg_step("adjust", key, now)
                 end
+            else
+                flush_cfg_step("adjust")
             end
                 state.adj_key = key
             end
@@ -862,7 +938,10 @@ vise.on_tick(function(dt)
                 if type(cfg.step) == "function" then
                     pcall(cfg.step, "offset", dir)
                 end
+                log_cfg_step("offset", dir > 0 and "rt" or "lt", now)
             end
+        else
+            flush_cfg_step("offset")
         end
         state.font_dir = dir
     end
@@ -894,7 +973,7 @@ vise.on_tick(function(dt)
                 local before = state.key
                 local ok, err = pcall(probe_song)
                 if not ok then
-                    log_once("probe", "[netease-lyrics] probe error: " .. tostring(err))
+                    log_once("probe", "probe error: " .. tostring(err))
                 elseif quick and state.key == before then
                     -- 快速探测命中但歌没变（残留标签）：先停 2 秒，避免每帧都跑完整探测
                     state.quick_off_at = now
@@ -944,7 +1023,7 @@ local function draw_img(path, x, y, w, h, r, g, b, a)
     if (not ok) or res == false then
         if not state.draw_fail then
             state.draw_fail = true
-            pcall(vise.log, "[netease-lyrics] draw_image failed: " .. tostring(path))
+            log_op("err", "draw_image failed: " .. tostring(path))
         end
         return false
     end
@@ -1005,7 +1084,7 @@ local function draw_lyrics()
     local nol = ent.nol == true
     local t = state.t + (tonumber(cfg.offset) or 0.0)   -- 歌词速度偏移：正=提前/加快，负=延后/减慢
 
-    -- 每条行数据是 { 时间秒, 行号, 宽度像素 }（数组下标 1/2/3，模块最小化）
+    -- 每条行数据是 { 时间秒, 行号, 宽度像素, 句尾秒 }（数组下标 1/2/3/4，模块最小化；第 4 个 0=没有）
     local idx = 0
     if not nol then
         for i = 1, #lines do
@@ -1138,16 +1217,21 @@ local function draw_lyrics()
             draw_img(path, x0, y_draw, stripW, stripH, 1, 1, 1, DIM_ALPHA)
 
             local t0 = tonumber(cur[1]) or 0.0
-            local t1 = nil
-            if idx >= 1 and idx + 1 <= #lines then
-                local ne = lines[idx + 1]
-                if type(ne) == "table" and type(ne[1]) == "number" then
-                    t1 = ne[1]
+            -- 句尾：优先用预生成带上的逐字句尾 cur[4]（> t0 才有效）；
+            -- 没有（0 / 老库）就回退到下一行时间戳（老行为）。
+            local tEnd = tonumber(cur[4]) or 0.0
+            if tEnd <= t0 then
+                tEnd = nil
+                if idx >= 1 and idx + 1 <= #lines then
+                    local ne = lines[idx + 1]
+                    if type(ne) == "table" and type(ne[1]) == "number" then
+                        tEnd = ne[1]
+                    end
                 end
             end
             local frac = 1.0
-            if t1 ~= nil and t1 > t0 then
-                frac = (t - t0) / (t1 - t0)
+            if tEnd ~= nil and tEnd > t0 then
+                frac = (t - t0) / (tEnd - t0)
                 if frac < 0 then
                     frac = 0.0
                 elseif frac > 1 then
@@ -1307,12 +1391,12 @@ pcall(function()
         local ok, err = pcall(draw_lyrics)
         if not ok and not state.hud_err then
             state.hud_err = true
-            pcall(vise.log, "[netease-lyrics] hud error: " .. tostring(err))
+            log_op("err", "hud error: " .. tostring(err))
         end
         local ok2, err2 = pcall(draw_hints)
         if not ok2 and not state.hud_err then
             state.hud_err = true
-            pcall(vise.log, "[netease-lyrics] hint error: " .. tostring(err2))
+            log_op("err", "hint error: " .. tostring(err2))
         end
     end)
 end)

@@ -1,4 +1,4 @@
-# GTA6云电台 Mod v2.1.5 —— 交给 AI 的部署指令
+# GTA6云电台 Mod v2.1.6 —— 交给 AI 的部署指令
 
 > **给朋友的用法**：把整个压缩包解压，把 **本文件** 连同压缩包一起发给你的 AI（WorkBuddy），
 > 然后说一句「按这个文件帮我把网易云电台装好」。AI 会自行完成安装、路径探测、账号衔接、同步歌曲和验证。
@@ -13,13 +13,14 @@
 1. 解压压缩包到任意目录（路径别太长，不要放 C:\\Program Files）
 2. 确认 GTA6 + VODKA 已装好（runner 目录里有 `vodka.exe`）
 3. 双击 **`GTA6云电台.exe`** → 弹出独立窗口（没有黑窗口；关窗收进右下角托盘，托盘右键「退出」才退出；缺 WebView2 时自动回退浏览器打开本地面板；没有 exe 时双击 `网易云电台.bat` 效果一样）
-   - 首次使用点「工具 → 一键安装 / 更新」：缺啥补啥 —— 缺 Python 依赖才装 → 只复制新增/变化的 Mod 文件 → radio.ini 改过才重新生成音量条配置（都已是最新就跳过，可反复点）；**不会同步歌单 / 不会补歌**。要按歌单下歌：面板「歌单来源」勾选歌单点「保存」（把所选歌单里的歌全部加入，超过当前上限会自动扩容），或命令行 `python tools\sync_radio.py`
+   - 首次启动面板若还没部署 Mod 或缺 Python 依赖，会弹窗引导先「一键安装」（点弹窗里的「一键安装」即可，稍后再说则到「工具 → 一键安装 / 更新」手动点）：缺啥补啥 —— 缺 Python 依赖才装 → 只复制新增/变化的 Mod 文件 → radio.ini 改过才重新生成音量条配置（都已是最新就跳过，可反复点）；**不会同步歌单 / 不会补歌**。要按歌单下歌：面板「歌单来源」勾选歌单点「保存」（把所选歌单里的歌全部加入，超过当前上限会自动扩容），或命令行 `python tools\sync_radio.py`
+   - 首次使用还会弹窗引导：登录成功后提醒去「歌曲池 → 歌单来源」导入歌单（可一键跳转；关掉或勾「不再提示」后不再弹）
    - **没装 Python 不用手动下载**：`tools\find_python.bat /auto` 会自动下载官方安装包并静默安装（优先国内镜像，约 26MB / 十几秒），只装给当前用户、不需要管理员权限
 4. 面板「账号与音源」里选音源（网易云音乐 / QQ 音乐 / 酷狗音乐）并登录：
    - 网易云音乐：本机 PC 客户端已登录就自动复用（不用扫码）；也可以点「扫码登录」
    - QQ 音乐 / 酷狗音乐：点「扫码登录」，用手机 QQ / 酷狗音乐 App 扫码
 5. 面板「工具 → 启动游戏（直接拉起 VODKA）」→ 上车 → 电台轮盘 → 「网易云电台」
-   - 歌词在同步歌单时会自动预生成（全部歌曲的歌词时间轴打包进 `<runner>\scripts\lib\netease_lyrics_library.luau` + 歌词长条图 `<runner>\scripts\lyrics\*.png`），**不需要任何后台服务**；之后在游戏里电台为「网易云电台」时按手柄 **Y** 开关歌词。换过歌后可在面板「歌词 → 按现有歌曲预生成」重新生成。
+   - 歌词在同步歌单时会自动预生成（全部歌曲的歌词时间轴打包成索引 `<runner>\scripts\lib\netease_lyrics_index.luau` + 分片 `netease_lyrics_sNN.luau` + 歌词长条图 `<runner>\scripts\lyrics\*.png`），**不需要任何后台服务**；之后在游戏里电台为「网易云电台」时按手柄 **Y** 开关歌词。换过歌后可在面板「歌词 → 按现有歌曲预生成」重新生成。
 
 ## 从 Git 仓库安装（和压缩包等价）
 
@@ -89,8 +90,8 @@ v2.0 起根目录入口是 **`GTA6云电台.exe`**（双击弹出独立窗口 + 
 | 账号与音源 | 选音源（网易云 / QQ 音乐 / 酷狗音乐）+ 扫码登录 / 退出登录 | v2.0 新增 |
 | 歌单来源 | 搜索 / 勾选歌单、看歌（歌曲池主行的「歌单来源」按钮直接弹窗设置，不跳页）；点「保存」= 全部加入歌曲池 + 超上限自动扩容 | 取代手改 `config.json` 的 playlists |
 | 歌曲池 → 更多操作 → 清空歌曲池 | 直接删除 `music` 里的全部音频文件（不可恢复）；更多操作里只有这一个功能 | v2.0 新增 |
-| 关于 → 日志与文件夹 | 弹窗里打开 music 文件夹；看 sync_radio.log / lyrics_pregen.log | v2.0 新增 |
-| 任务输出（左侧导航） | 一键安装 / 更新、歌词预生成等任务的运行输出，按颜色区分步骤 / 成功 / 提示 / 失败 / 异常（接口或脚本报错也记在这里） | v2.0 新增 |
+| 关于 → 日志与文件夹 | 弹窗里打开 music 文件夹；看 panel.log（面板操作记录 / 任务起止 / 接口异常）/ sync_radio.log / lyrics_pregen.log / vise.log（游戏内按键、音量、点播、歌词调整，带 `[HH:MM:SS]` 时间戳） | v2.0 新增 |
+| 任务输出（左侧导航） | 一键安装 / 更新、歌词预生成等任务的运行输出，按颜色区分步骤 / 成功 / 提示 / 失败 / 异常（接口或脚本报错也记在这里）；歌词预生成逐首列出每首歌结果（几行 / 无歌词 / 取失败 / 来自其他版本可能有差异），最后一行「歌曲池 N 首 → 歌词库 M 首（…）」；右上角「清除当前输出」「导出日志」（打包任务输出 + 操作记录 + panel.log / sync_radio.log / lyrics_pregen.log / vise.log 成 txt 到 `E:\GTA6导出`，没有 E 盘放桌面） | v2.0 新增 |
 
 
 ## 0. 一句话目标
@@ -153,7 +154,7 @@ v2.0 起根目录入口是 **`GTA6云电台.exe`**（双击弹出独立窗口 + 
 ## 3. 包里有什么
 
 ```
-网易云电台Mod_v2.1.5/
+网易云电台Mod_v2.1.6/
 ├─ AI安装指令.md          ← 本文件，先读它
 ├─ README_必读.txt         ← 人类速览版
 ├─ GTA6云电台.exe          ← ★入口：双击打开本地面板（没有黑窗口；关窗进托盘）
@@ -167,7 +168,7 @@ v2.0 起根目录入口是 **`GTA6云电台.exe`**（双击弹出独立窗口 + 
 │   ├─ install_mod.py      ← 安装器（自动探测路径，你直接运行它）
 │   ├─ sync_radio.py       ← 歌曲同步器（多音源：网易云 / QQ 音乐 / 酷狗音乐）
 │   ├─ start_game.py       ← 拉起 VODKA 启动器（不同步）
-│   ├─ lyrics_pregen.py    ← 歌词预生成（同步完自动调用；三家音源依次兜底）
+│   ├─ lyrics_pregen.py    ← 歌词预生成（同步完自动调用；按来源音源优先查找，其余兜底）
 │   ├─ gen_radio_pc_config.py ← PC 音量条配置生成（面板「工具」页调用）
 │   ├─ find_python.bat     ← 找 Python（找不到就自动下载装）
 │   ├─ config.example.json ← 脱敏配置模板（账户和路径都留空）
@@ -280,8 +281,8 @@ python tools\sync_radio.py --login kugou   # 扫码登录酷狗（命令行，�
 
 *键位不写死*：全部从生成模块读，用户在 `radio.ini` 改了 `key_vol_up` 等键，重跑 `09` 即可同步，不会出现「插件响应 A 键、脚本等 B 键」的错位。UI 按屏幕**高度**缩放（`sh/1080`）而非宽度，因为竖条高度是主视觉量，16:9 / 21:9 都能对上。排错：`<runner>\vise.log` 搜 `[radio-pc]`（启动时会打印实际生效的键位与两边音量）。
 
-**歌词**（`mod\scripts\netease_lyrics.luau` + 预生成脚本 `tools\lyrics_pregen.py`，**不需要任何后台常驻进程**）：当前电台是「网易云电台」且**打开电台轮盘（按住十字键左）**时按手柄 **Y** 或键盘 **INSERT** 打开/关闭歌词（**仅限网易云电台**；不打开轮盘时 Y 是游戏通用键，不会误触；别的电台按无效；轮盘左下角控制面板最后一行显示「显示歌词 Y」），开关状态跨会话记住（默认开）。显示在**屏幕右下角**（VISE overlay 自绘）：当前句大字，已唱过的部分按本句时长从左到右染成 GTA6 霓虹粉（卡拉OK 进度），未唱部分是暗白色；下面一行是下一句（小一号半透明）；左边一条粉→橙渐变强调条，背后一块半透明深色圆角底；间奏空行/前奏时暗色预告下一句 + 下方一条细进度条（随时间填满，不会看起来像卡住）。
-歌词预生成（一次性运行，命令行 `python tools\sync_radio.py` 同步完会自动调用，也可点「歌词 → 按现有歌曲预生成」）：扫描 `<runner>\plugins\gta6-custom-radio\music` 里每首歌的标签（歌名/歌手，和游戏轮盘显示的一致），查歌词（`tools\lyrics_cache.json` 缓存；网易云主查，QQ 音乐 / 酷狗音乐兜底；开头「作词/作曲…」制作信息已过滤），用 PIL 渲染透明长条 PNG（`<runner>\scripts\lyrics\<id>_<内容指纹>_pN.png`，白字黑描边，歌词没变就复用旧图），并把**全部歌曲**的歌词时间轴 + 每行宽度 + 分页 + 歌名索引打包成一个 Luau 模块 `<runner>\scripts\lib\netease_lyrics_library.luau`。
+**歌词**（`mod\scripts\netease_lyrics.luau` + 预生成脚本 `tools\lyrics_pregen.py`，**不需要任何后台常驻进程**）：当前电台是「网易云电台」且**打开电台轮盘（按住十字键左）**时按手柄 **Y** 或键盘 **INSERT** 打开/关闭歌词（**仅限网易云电台**；不打开轮盘时 Y 是游戏通用键，不会误触；别的电台按无效；轮盘左下角控制面板最后一行显示「显示歌词 Y」），开关状态跨会话记住（默认开）。显示在**屏幕右下角**（VISE overlay 自绘）：当前句大字，已唱过的部分按「句尾时间」从左到右染成 GTA6 霓虹粉（卡拉OK 进度；有逐字歌词的行扫到句尾就停住，换气 / 句间停顿时不继续滚，没有句尾的行退回按下一行时间），未唱部分是暗白色；下面一行是下一句（小一号半透明）；左边一条粉→橙渐变强调条，背后一块半透明深色圆角底；间奏空行/前奏时暗色预告下一句 + 下方一条细进度条（随时间填满，不会看起来像卡住）。
+歌词预生成（一次性运行，命令行 `python tools\sync_radio.py` 同步完会自动调用，也可点「歌词 → 按现有歌曲预生成」）：扫描 `<runner>\plugins\gta6-custom-radio\music` 里每首歌的标签（歌名/歌手，和游戏轮盘显示的一致），查歌词（`tools\lyrics_cache.json` 缓存，键 `音源|歌手|歌名` + 音频时长校验；**来源音源优先**，其余两家兜底；候选要同名 + 歌手对得上 + 时长 ±max(8s, 4%)，翻唱 / 对不上的不取；开头「作词/作曲…」制作信息、OP/SP 版权行、标题行已过滤），同源 / 跨源逐字歌词（网易云 YRC / 酷狗 KRC）给每行补「句尾秒」（跨源带门控，版本对不上宁可不要），用 PIL 渲染透明长条 PNG（`<runner>\scripts\lyrics\<id>_<内容指纹>_pN.png`，白字黑描边，歌词没变就复用旧图），并把**全部歌曲**的歌词时间轴（含句尾）+ 每行宽度 + 分页 + 歌名索引写成索引 `<runner>\scripts\lib\netease_lyrics_index.luau` + 分片 `netease_lyrics_sNN.luau`（每片 120 首；行字符串 `"t,row,w,e;..."`，没有句尾时只有前三段）。
 游戏里脚本每 0.15 秒用 `VISE::_GET_TEXT_LABEL` 读 Custom Radio 写进游戏文字表的歌曲/歌手标签（它每换一首歌把标签设成 `joaat("9900000+n"+"S"/"A")`，n 每首 +1；脚本按 id 扫描后从上次的 id 往后找，**不调用 `AUDIO::_FIND_ENTITY_RADIO_SONG_TEXT`**——那个会被插件当成音箱界面还在查询，让它的控制面板收不起来），按「歌手 - 歌名」查库、用 `vise.time.clock()` 墙钟增量计时画进度（轮盘打开时游戏减速也不影响；暂停菜单/加载时游戏时钟停走 0.5s 即冻结歌词，恢复后继续）；标签找不到时先扫 0..31（刚打开电台标签编号还小）再线性扫；**快进/快退已整体禁用**（LT/RT 与键盘 O/U 都不再拖动歌曲，左下角控制面板和歌曲进度条两端也不再显示 LT/RT）——**不需要任何后台服务**。切到「网易云电台」（含切走再切回）时**随机换一首新歌从头播**、歌词也从头开始（`radio.ini` 的 `radio_clock=1` + asi 补丁 11/13；离开不足 3 秒再切回来插件不换歌，歌曲原地继续）；切到别的电台 / 关收音机时歌词冻结。轮盘打开时 **RT = 加快歌词、LT = 减慢歌词**（左侧控制面板有「加快歌词 RT」「减慢歌词 LT」两行；LT/RT 已不再快进快退；**这个微调只对当前这一首歌有效**：换歌或重新进游戏都会清零，回到歌词原本的速度）；歌词的位置/大小原本在游戏 **「设置 → 显示」标签页最末尾的 Lyrics 分区**里调（英文 7 行：Show lyrics / Lyrics font ± / Lyrics up·down·left·right）——**当前已屏蔽**（`SETTINGS_UI_ENABLED=false`：注册分区会让设置→显示页出现带锁异常行 701/9701、51/101 之类，先用默认位置/字号，没有 F8 面板；键盘只有 **INSERT** 这一个开关歌词的键）；**分区名与行标签必须是英文 ASCII**——VISE 会把标题算成 32 位 joaat 哈希再去游戏文字表查条目（`vise_core.dll` 日志 `game ui pause row: added id=0x%08X label=0x%08X`），中文串查不到条目会让整行退化成只有锁图标 + `/` + `‹ ›` 的空壳行，分区标题也不显示（v1.4 首发踩过，已修）；单行歌词过长时会自动缩小到不超过屏宽 32%（默认位置也上移到 0.86 屏高，避开右下角游戏 HUD）。轮盘里 B=下一首、X=上一首（网易云电台由插件自己处理，原版电台由 `radio_pad_all.luau` 处理）。歌词里的**制作名单行全部过滤不显示**（作词/作曲/编曲/制作/混音/母带/录音/乐器/封面/策划/统筹/出品 等；`lyrics_pregen.py` 的 `is_credit_line()`）。没预生成 / 歌不在库里就不显示歌词（不影响电台播放）。排错：`<runner>\vise.log`（搜 `[netease-lyrics]`，会打印识别到的歌名和是否命中歌词库）；**手柄歌词调整模式**（2026-12-19，12-20 更新）：**按住十字键左打开电台轮盘（网易云电台）时**长按 BACK（View 键）0.8 秒进入/退出（电台没开/切走自动退出；进入后松开左键不影响），模式中 DPAD 上下左右移动歌词、LT 缩小 / RT 放大字号、B 退出；**晃动左摇杆累计 3 秒（幅度≥0.45，回到≤0.20 清零）自动退出**（屏蔽游戏控制 + `vise.gameui.notice` 提示，调整走 `cfg.step` 自动持久化；进入时歌词关着会自动打开；模式中 LT/RT 不调偏移）。另外 radio.ini 改 `pad_shuffle=START`、`pad_toggle=BACK`：控制面板把 shuffle 行显示成「打开歌单 Menu」、toggle 行显示成「长按调整歌词 View」（插件 shuffle/toggle 键响应均已禁用：补丁 6 / 补丁 16）；Y/INSERT 开关歌词不受影响。
 
 **游戏内歌单页**（`mod\scripts\netease_playlist.luau`，VISE 自动加载；ui_kit 页面）：**按住十字键左（左方向键）打开电台轮盘且当前是网易云电台时**，手柄 **START（≡ Menu 键）** 或键盘 **F7** 打开当前歌曲池（歌名 - 歌手，顶部按来源分 tab 全部 / 网易云 / QQ / 酷狗 / 本地）；没开轮盘时不响应（START 仍是游戏暂停菜单）；轮盘打开或歌单开着时持续 `DISABLE_CONTROL_ACTION` 屏蔽暂停菜单；**每页 10 首**（1436 首全放一个列表会超 VISE 的 Luau 执行预算、on_tick 被停 → 歌单再也打不开）：LB/RB 切来源、右摇杆左/右（键盘 PageUp/PageDown）翻页，选中某首按 A = 播放这首歌；⚠ 不能用十字键左右翻页：GTA6 车载 DpadLeft 是引擎层直接读手柄输入打开电台轮盘的，`DISABLE_CONTROL_ACTION` 拦不住（2026-12-20 实机：按十字键左会把电台切走，右键不会）→ 翻页改到右摇杆（RX 轴，推一下翻一页）；页脚提示整体上移 80 单位（`UI.page{ hints_lift = 80 }`，ui_kit_page 的可选参数），不再和游戏右下角按键提示重叠；歌名直接显示中文（`ui_kit_draw.luau` 在游戏字体缺字形时回退到 `scripts\lib\netease_cjk_atlas.png` + `netease_cjk_font.luau`，由 `sync_radio.write_cjk_atlas()` 按歌池字符生成；没图集时退回库里的拼音字段 `d`）。**点播**——歌单页把文件名写进 VISE storage 的 `play_request`（`<runner>\scripts\.data\netease_playlist.json`），插件补丁 15（`localize_custom_radio.py`）在 worker 主循环每 400ms 读它 → 在 `files_`/`order` 里找到该文件 → 设 `order_pos` + `station_gen_++` → 切过去播；1.5 秒后歌单页把 `play_request` 清空（下次点同一首还能触发）。⚠ 补丁 15 钩子 A 的 shellcode 栈布局：`rsp+0x00..0x3f` 是 shadow/第 5-7 参数区，路径缓冲必须在 `rsp+0x40`（曾放 `rsp` 起始被 `[rsp+0x20]=CreateFileW 第5参` 覆盖 → CreateFileW 一直失败）。钩子 B 另有「下一首队列」：正常切下一首（`order_pos == cur_pos+1`，不含上一首/重播/换台）时读 `scripts\.data\netease_lyrics.json` 的 `next_request`（文件名）优先播它；歌单脚本每换一首随机挑下一首写 `next_request`，并在 Now Playing 卡片下方画「下一首：…」提示条 PNG（`scripts\lib\netease_next_png.luau` + `scripts\lyrics\next_*.png`，`lyrics_pregen` 生成）；radio.ini `now_playing=2`（每首新歌都弹卡片，和提示一致）。数据来自生成模块 `<runner>\scripts\lib\netease_playlist.luau`（`tools\sync_radio.py` 的 `write_playlist_lib()` 在每次 `save_state()` 后重写；`install_mod.GENERATED_REL` 已含它，重装不覆盖）。电台在播或歌单开着时每帧 `PAD::DISABLE_CONTROL_ACTION` 屏蔽 `INPUT_FRONTEND_PAUSE`（组 0/1/2 × 两个 hash）。`require` 缓存：同步/删歌后重启游戏才刷新。
@@ -317,8 +318,7 @@ python tools\sync_radio.py --show-pool         # 只看当前上限
 
 注意别拿 `--rotate` 当扩容用 —— 换血是退 N 补 N，总数不变。
 
-⚠ 歌词库是单个 Luau 文件（`<runner>\scripts\lib\netease_lyrics_library.luau`），VISE 默认单文件上限 256KB（约 120~160 首）；
-`mod/vise.ini` 的 `[luau] max_source_bytes = 2097152`（2MB）已调高，500 首够用。
+⚠ 歌词库是「索引 + 分片」（`<runner>\scripts\lib\netease_lyrics_index.luau` + `netease_lyrics_sNN.luau`，每片 120 首约 100KB），`mod/vise.ini` 的 `[luau] max_source_bytes = 2097152`（2MB）够 500 首用；单文件上限 256KB 时只够 120~160 首。
 
 **改歌单来源**：`tools\config.json` 的 `game_radio.playlists`（默认 `["fav", "daily"]`）：
 
@@ -332,7 +332,7 @@ python tools\sync_radio.py --show-pool         # 只看当前上限
 > **歌单太小填不满池子**：脚本会打印三档补救办法（扩大来源 / 加收藏歌单 ID / 把 `pool_tracks` 改小）。
 > 默认已经带 `daily` 兜底，新账号「我喜欢的音乐」是空的时候也能凑出歌。
 
-- 加歌 / 扩容：面板「歌单来源」勾选歌单点「保存」（全部加入 + 超上限自动扩容），或命令行 `python tools\sync_radio.py --all --yes`；同步完会自动预生成歌词。**只有保存歌单来源会同步歌曲**（启动游戏、一键安装 / 更新都不会动歌曲）。池子满时普通同步不会再下歌（只提示已满）。歌词库单文件上限由 `mod/vise.ini` 的 `[luau] max_source_bytes` 决定（已调到 2MB，够 500 首；默认 256KB 只能放 120~160 首）。
+- 加歌 / 扩容：面板「歌单来源」勾选歌单点「保存」（全部加入 + 超上限自动扩容），或命令行 `python tools\sync_radio.py --all --yes`；同步完会自动预生成歌词。**只有保存歌单来源会同步歌曲**（启动游戏、一键安装 / 更新都不会动歌曲）。池子满时普通同步不会再下歌（只提示已满）。歌词库（索引 + 分片）单文件上限由 `mod/vise.ini` 的 `[luau] max_source_bytes` 决定（已调到 2MB，够 500 首；默认 256KB 只能放 120~160 首）。
 - 改歌单来源：编辑 `tools\config.json` 的 `game_radio.playlists`（`fav` / `daily` / `all_mine` / 歌单数字 id）。
 - 改数量/音质：`python tools\sync_radio.py --pool N`（改上限并同步）、`game_radio.quality`（音质，`config.json`）；面板里没有手动改上限的入口（保存歌单来源时自动扩容）。
 - 缩池确认：歌曲数超过上限时，同步前会先弹窗确认（默认不缩）；后台/非交互运行只记日志、不动歌。

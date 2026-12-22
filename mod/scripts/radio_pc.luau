@@ -164,6 +164,9 @@ local hint_text = nil
 local hint_until = 0.0
 local on_custom = false        -- 当前是否停在网易云电台
 local logged = {}
+local vol_log_at = -10.0       -- 音量键操作日志的节流（按住连发时最多每 0.6s 记一条）
+local vol_log_last = -1        -- 上次记下的音量档位（没变就不重复记）
+local vol_pending = nil        -- 节流期间最后停到的档位，松开时补记
 
 local function clamp01(x)
     if x < 0.0 then return 0.0 end
@@ -171,10 +174,31 @@ local function clamp01(x)
     return x
 end
 
+-- 操作日志（2026-12-22，Task #28）：进游戏后玩家对电台的每个操作都要留痕，方便复盘。
+-- vise.log 每行由 VISE 自己加 [INFO]，不带时刻 → 这里自己带 [HH:MM:SS]；
+-- 单条最多 256 字节（VISE 的硬限制），超长按 UTF-8 边界截断，避免汉字被截成半个变成乱码。
+local function clip_bytes(s, maxb)
+    s = tostring(s or "")
+    if #s <= maxb then return s end
+    local i = maxb
+    while i > 0 do
+        local b = string.byte(s, i + 1)
+        if b == nil or b < 0x80 or b >= 0xC0 then break end
+        i = i - 1
+    end
+    return s:sub(1, i) .. "..."
+end
+
+local function log_op(tag, msg)
+    local ok, t = pcall(vise.time.date, "%H:%M:%S")
+    local stamp = (ok and type(t) == "string") and t or "--:--:--"
+    pcall(vise.log, clip_bytes(string.format("[%s] [radio-pc] %s %s", stamp, tag, tostring(msg or "")), 220))
+end
+
 local function log_once(tag, msg)
     if logged[tag] then return end
     logged[tag] = true
-    pcall(vise.log, "[radio-pc] " .. msg)
+    log_op("once", msg)
 end
 
 local function is_down(key)
@@ -211,7 +235,15 @@ local function refresh_station(now)
     next_station_poll = now + STATION_POLL
     local ok, hash = pcall(vise.native.call, "AUDIO::_GET_PLAYER_RADIO_STATION_HASH", "->u32")
     if ok and type(hash) == "number" then
+        local was = on_custom
         on_custom = (hash == CUSTOM_STATION_HASH)
+        if on_custom ~= was then
+            -- 切台（进/出网易云电台）也记一条：复盘时能对上「哪一刻在哪个台」
+            vol_log_last = -1
+            vol_pending = nil
+            log_op("station", string.format("-> %s (hash=0x%08X)",
+                on_custom and "NetEase Radio (Custom)" or "other station", hash))
+        end
     end
 end
 
@@ -253,20 +285,47 @@ vise.on_tick(function()
         bar_until = now + math.max(CFG.bar_seconds, 0.5)
         log_once("vol", string.format(
             "音量条已接管键盘显示（每档 %d%%；音量本身仍由插件修改，本脚本不改动作）", CFG.step))
+        -- 每次音量操作都记：按住连发时节流 0.6s 记一条；松开时补记最终的档位（见下面的 vol_pending）
+        local pct = math.floor(current_volume() * 100.0 + 0.5)
+        if pct ~= vol_log_last and (now - vol_log_at >= 0.6) then
+            vol_log_at = now
+            vol_log_last = pct
+            vol_pending = nil
+            log_op("key", string.format("%s%s -> %d%% (%s)%s", up and "VOL_UP " or "VOL_DOWN ",
+                up and CFG.keys.vol_up or CFG.keys.vol_down, pct,
+                on_custom and "custom" or "game", on_custom and "" or " [not on NetEase Radio]"))
+        elseif pct ~= vol_log_last then
+            -- 节流窗口内：只记下最后停到的档位，等松开再补记（不要把 vol_log_last 提前改掉）
+            vol_pending = pct
+        end
+    elseif not (up or dn) then
+        -- 松开后才把最后一次没来得及记的档位补上（保证日志里最后停在多少是准的）。
+        -- ⚠ 必须带 not (up or dn)：按住连发时两次 KEY_REPEAT 之间也会走到这里，
+        --   不判就会每 0.12s 刷一条，0.6s 节流形同虚设。
+        if vol_pending ~= nil and vol_pending ~= vol_log_last then
+            vol_log_last = vol_pending
+            log_op("key", string.format("VOL -> %d%% (%s)", vol_log_last, on_custom and "custom" or "game"))
+        end
+        vol_pending = nil
     end
 
     -- 切歌 / 换音源 / 暂停：只给提示，不执行动作（插件已绑同样的键）
     -- 提示里带上键名，让键鼠玩家知道刚才按的是什么键、下次不用再猜
     if just_pressed(CFG.keys.next_track) then
         show_hint(hint_for(CFG.keys.next_track, "NEXT TRACK"))
+        log_op("key", string.format("NEXT_TRACK (%s) on=%s", CFG.keys.next_track, on_custom and "custom" or "game"))
     elseif just_pressed(CFG.keys.prev_track) then
         show_hint(hint_for(CFG.keys.prev_track, "PREV TRACK"))
+        log_op("key", string.format("PREV_TRACK (%s) on=%s", CFG.keys.prev_track, on_custom and "custom" or "game"))
     elseif just_pressed(CFG.keys.next_source) then
         show_hint(hint_for(CFG.keys.next_source, "NEXT SOURCE"))
+        log_op("key", string.format("NEXT_SOURCE (%s) on=%s", CFG.keys.next_source, on_custom and "custom" or "game"))
     elseif just_pressed(CFG.keys.prev_source) then
         show_hint(hint_for(CFG.keys.prev_source, "PREV SOURCE"))
+        log_op("key", string.format("PREV_SOURCE (%s) on=%s", CFG.keys.prev_source, on_custom and "custom" or "game"))
     elseif just_pressed(CFG.keys.pause) then
         show_hint(hint_for(CFG.keys.pause, "PAUSE / RESUME"))
+        log_op("key", string.format("PAUSE_RESUME (%s) on=%s", CFG.keys.pause, on_custom and "custom" or "game"))
     end
 end)
 
@@ -351,10 +410,8 @@ vise.ui.on_hud(function()
     end
 end)
 
-pcall(vise.log, string.format(
-    "[radio-pc] ready: %s / %s = 音量条（Custom %d%% / Game %d%%，每档 %d%%）；%s %s = 切歌；%s %s = 换音源；%s = 暂停（动作全部由插件执行）",
-    CFG.keys.vol_up, CFG.keys.vol_down,
-    math.floor(vol_custom * 100.0 + 0.5), math.floor(vol_game * 100.0 + 0.5), CFG.step,
-    CFG.keys.prev_track, CFG.keys.next_track,
-    CFG.keys.prev_source, CFG.keys.next_source,
-    CFG.keys.pause))
+log_op("ready", string.format(
+    "keys: %s/%s=vol %s/%s=prev/next %s/%s=source %s=pause | start Custom %d%% Game %d%% step %d%% (显示由本脚本画，动作全部由插件执行)",
+    CFG.keys.vol_up, CFG.keys.vol_down, CFG.keys.prev_track, CFG.keys.next_track,
+    CFG.keys.next_source, CFG.keys.prev_source, CFG.keys.pause,
+    math.floor(vol_custom * 100.0 + 0.5), math.floor(vol_game * 100.0 + 0.5), CFG.step))

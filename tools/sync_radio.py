@@ -8,10 +8,11 @@
 三家都走 tools/nr/sources/ 的统一接口（Source）；VIP/付费歌跳过并提示，不做跨平台找源。
 
 游戏内电台 = VISE + GTA6 Custom Radio 插件（<runner>\\plugins\\gta6-custom-radio\\music）。
-本脚本负责把账号歌单里随机挑的歌下载成 mp3/flac/m4a，写成「歌名 - 歌手.ext」并补齐 ID3/标签，
+本脚本负责把账号歌单里随机挑的歌下载成 mp3/flac/m4a/ogg，写成「歌名 - 歌手.ext」并补齐标签，
 游戏开着时它会几秒内自动发现新歌（不打断正在播的歌）。
-（⚠ 游戏解码不了 ogg，QQ 音源的取流链已去掉 ogg，见 nr/sources/qq.py；池里遗留的 .ogg
-  会在同步时自动重下成 mp3/m4a，见 repair_bad_format_tracks。）
+（⚠ 2026-12-21：插件按**文件扩展名**挑解码器，扩展名必须和真实内容一致。Ogg Vorbis 存成
+  .ogg 能播；Ogg Opus 插件不认、会被 skipped unreadable。下载后按文件头魔数嗅探真实格式、
+  按实际扩展名落盘；历史错格式（如酷狗的「假 .m4a」）由 repair_bad_format_tracks 自动修正。）
 
 状态 key：网易云保持纯数字（老 state 零迁移）；QQ 为 `qq:<songmid>`；酷狗为 `kg:<hash 小写>`。
 这样同一个 state 文件里三家互不冲突，seen 也天然按源隔离。
@@ -56,7 +57,7 @@ from nr.song_name import split_song_name  # noqa: E402,F401
 from nr.sources import (  # noqa: E402
     KIND_AUTH, KIND_LABEL, KIND_NETWORK, KIND_NOCOPYRIGHT, KIND_NOTFOUND,
     KIND_OTHER, KIND_RATELIMIT, KIND_RISK, KIND_VIP, PERMANENT_KINDS,
-    PROVIDER_META, SourceError, err_kind, is_valid_provider, normalize_provider,
+    PROVIDER_META, SourceError, err_kind, get_source, is_valid_provider, normalize_provider,
     open_source, provider_name,
 )
 
@@ -65,9 +66,12 @@ STATE_SCHEMA = "nr.radio_state.v2"
 
 # 2026-12-19：removed-music 设定整体取消 —— 删歌 / 清空歌曲池 / 缩池 / 换血都是直接删本地文件。
 
-# 游戏内 Custom Radio 解码不了 ogg（插件 radio.log：skipped unreadable file ...ogg），
-# 池子里遗留的 .ogg 在同步时自动重下成 mp3 / m4a / flac。
-BAD_EXTS = (".ogg",)
+# 2026-12-21 修正：游戏内 Custom Radio 按「扩展名」选解码器，扩展名必须和真实内容一致。
+#   · Ogg 容器 + Vorbis 编码 → 存成 .ogg 游戏能播（玩家实证：87 个假 .m4a 改名 .ogg 就出声了）；
+#   · Ogg 容器 + Opus 编码 → 插件不认（radio.log: skipped unreadable file ...ogg）；
+#   · 其他格式（mp3/flac/m4a/wav/aac/wma）按实际内容起名即可。
+# 下载后统一用 sniff_audio_bytes() 按文件头魔数定真实格式，不再信音源给的 ext。
+AUDIO_EXT_ALIASES = {"mp4": "m4a"}     # ftyp 容器：.mp4 / .m4a 视为同一类
 
 # 状态文件的位置策略（踩过的坑，见 docs/工作流.md「歌曲池状态」一节）：
 #   老做法把 sync_state.json 写在 tools\ 里（跟着**包**走）。
@@ -86,6 +90,84 @@ STATE_PATH = LEGACY_STATE_PATH          # 运行期由 set_state_dir() 改写
 
 AUDIO_EXTS = (".mp3", ".flac", ".m4a", ".ogg", ".wav", ".mp4", ".aac", ".wma")
 _BAD = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+
+# 采样读取字节数：Ogg 的编解码器标识（\x01vorbis / OpusHead）在第 2 个 Ogg 页里，
+# 第一页头 27B + 段表 + 注释页可能隔开几 KB，读 4KB 足够覆盖，读不到时再按 64KB 兜底。
+_HEAD_BYTES = 4096
+
+
+def sniff_audio_bytes(head):
+    """按文件头魔数判断音频结构的真实格式（不依赖扩展名）。
+
+    返回：mp3 / flac / wav / m4a / ogg-vorbis / ogg-opus / wma / aac / unknown。
+    对 Ogg 区分 ogg-vorbis 与 ogg-opus：游戏插件只认 Vorbis（插件字符串里有
+    "vorbis"/"OpusTags" 嗅探，扩展名归一化对 ogg+vorbis→.ogg），Opus 会被
+    skipped unreadable 跳过。判定顺序按优先级：
+      · fLaC → flac
+      · RIFF + WAVE → wav
+      · OggS → 在头部找 \x01vorbis（或 "vorbis"）→ ogg-vorbis；找 "OpusHead" → ogg-opus；
+        都没有时按 ogg-vorbis（Ogg 容器默认是 Vorbis，插件也会按 .ogg 接受）
+      · 偏移 4 处 ftyp → m4a
+      · 0x30 26 B2 75 8E 66 CF 11（ASF GUID）→ wma
+      · ADTS AAC（0xFFF1/0xFFF9）→ aac
+      · ID3 标签 / 0xFFEx MPEG 帧头 → mp3
+    不认识返回 "unknown"。
+    """
+    h = bytes(head or b"")
+    if not h:
+        return "unknown"
+    if h[:4] == b"fLaC":
+        return "flac"
+    if h[:4] == b"RIFF" and len(h) >= 12 and h[8:12] == b"WAVE":
+        return "wav"
+    if h[:4] == b"OggS":
+        blob = h[:65536]
+        if b"\x01vorbis" in blob or (b"vorbis" in blob and b"OpusHead" not in blob):
+            return "ogg-vorbis"
+        if b"OpusHead" in blob:
+            return "ogg-opus"
+        return "ogg-vorbis"
+    if len(h) >= 12 and h[4:8] == b"ftyp":
+        return "m4a"
+    if len(h) >= 16 and h[:8] == b"\x30\x26\xb2\x75\x8e\x66\xcf\x11":
+        return "wma"
+    if len(h) >= 2 and h[0] == 0xFF and (h[1] & 0xF6) == 0xF0:
+        return "aac"
+    if h[:3] == b"ID3" or (len(h) >= 2 and h[0] == 0xFF and (h[1] & 0xE0) == 0xE0):
+        return "mp3"
+    return "unknown"
+
+
+def sniff_audio_file(path):
+    """读文件头和 Ogg 第 2 页，返回 sniff_audio_bytes 的判定结果（读文件失败 → "unknown"）。"""
+    try:
+        with open(path, "rb") as f:
+            h = f.read(_HEAD_BYTES)
+            kind = sniff_audio_bytes(h)
+            # Ogg 的 codec 标识可能在更后面的页里（第 1 页注释块很长时）：64KB 内再试一次
+            if h[:4] == b"OggS" and kind == "ogg-vorbis" and b"vorbis" not in h:
+                f.seek(0)
+                kind = sniff_audio_bytes(f.read(65536))
+            return kind
+    except Exception:
+        return "unknown"
+
+
+def _ext_from_sniff(kind):
+    """sniff 结果 → 规范扩展名（不含点）：ogg-vorbis/ogg-opus 都归到 ogg。"""
+    k = str(kind or "unknown").lower()
+    if k.startswith("ogg"):
+        return "ogg"
+    if k in AUDIO_EXT_ALIASES:
+        return AUDIO_EXT_ALIASES[k]
+    return k
+
+
+def _ext_playable(kind):
+    """游戏插件能不能播这个 sniff 结果：ogg-opus 明确不行，unknown 不保证能播。"""
+    return str(kind or "").lower() in ("mp3", "flac", "wav", "m4a", "ogg-vorbis",
+                                       "ogg", "wma", "aac")
+
 
 # --no-lyrics 的全局开关。_run_lyrics_pregen 里统一判断（它有 6 个调用点，
 # 在调用点各写 if 一定漏）。main() 解析参数后置位。
@@ -147,7 +229,7 @@ def _skip_label(src, sid):
 
 
 def _run_lyrics_pregen(dirs, log):
-    """歌池变动后重新预生成歌词（PNG 长条 + scripts\\lib\\netease_lyrics_library.luau）。
+    """歌池变动后重新预生成歌词（PNG 长条 + scripts\\lib\\netease_lyrics_index.luau + 分片 netease_lyrics_sNN.luau）。
     游戏脚本直接 require 歌词库，不再需要后台服务；失败只记日志，不影响电台播放。
 
     ⚠ 加了 NO_LYRICS 开关（--no-lyrics）：这里统一拦截，而不是在每个调用点
@@ -165,7 +247,10 @@ def _run_lyrics_pregen(dirs, log):
         r = _runner_from_music_dir(d)
         if r and r not in roots and os.path.isdir(r):
             roots.append(r)
-    cmd = [sys.executable, script, "--quiet"]
+    # 不再加 --quiet：面板「任务输出」要能看到每一首的处理结果（有歌词 / 来自其他版本 /
+    # 未找到 / 获取失败），外加「未找到歌词」「歌词来自其他版本」两张清单。
+    # 逐行用 log.info 透传（sync_radio.log 也留一份），最后一行仍是「预生成完成：…」汇总。
+    cmd = [sys.executable, script]
     for r in roots:
         cmd += ["--runner", r]
     try:
@@ -175,8 +260,11 @@ def _run_lyrics_pregen(dirs, log):
         env["PYTHONIOENCODING"] = "utf-8"
         r = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=7200, env=env)
-        tail = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
-        log.info("歌词预生成：%s", tail[-1] if tail else ("退出码 %s" % r.returncode))
+        out_lines = [ln.rstrip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+        for ln in out_lines:
+            log.info("  %s", ln.strip())
+        if not out_lines:
+            log.info("歌词预生成：退出码 %s", r.returncode)
         if r.returncode != 0 and (r.stderr or "").strip():
             log.info("歌词预生成 stderr: %s", r.stderr.strip()[-300:])
     except Exception as e:
@@ -366,53 +454,140 @@ def _provider_of_key(key):
     return "netease"
 
 
-def repair_bad_format_tracks(state, dirs, log, quality="exhigh", dry_run=False):
-    """把池子里游戏播不了的格式（.ogg）重下成可播格式（mp3 / m4a / flac）并替换。
+def _sniff_label(kind):
+    """sniff 结果 → 给人看的格式名（日志用）。"""
+    k = str(kind or "unknown").lower()
+    return {"mp3": "MP3", "flac": "FLAC", "wav": "WAV", "m4a": "M4A/MP4", "aac": "AAC",
+            "wma": "WMA", "ogg-vorbis": "Ogg Vorbis", "ogg-opus": "Ogg Opus",
+            "ogg": "Ogg"}.get(k, k)
 
-    为什么需要：游戏内 GTA6 Custom Radio 解码不了 ogg（radio.log 里全是
-    "skipped unreadable file ...ogg"）；早期 QQ 音源 exhigh 首选 O801 ogg，下进池后
-    游戏里直接跳过。现在 qq.py 已去掉 ogg，这里负责把已经下成 .ogg 的存量修好。
-    返回修复成功的首数；修不好的保留原文件并提示。
+
+class _UnplayableAudio(IOError):
+    """下载到的文件按文件头嗅探是游戏插件播不了的格式（如 Ogg Opus）。"""
+
+    def __init__(self, kind):
+        super().__init__("文件内容是 %s（游戏播不了）" % _sniff_label(kind))
+        self.kind = kind
+
+
+def _ext_of(fn):
+    """文件名扩展名（小写、不带点）。"""
+    return os.path.splitext(str(fn or ""))[1].lower().lstrip(".")
+
+
+def _format_issue(fn, kind):
+    """对照「文件名扩展名」和「文件头嗅探结果」，判断这首歌要不要修。
+
+    返回：None（没问题）/ "rename:<ext>"（内容能播、只是扩展名写错，改名即可）/
+    "redownload"（内容是游戏播不了的格式，如 Ogg Opus，得重下）。
+    unknown（读不出来 / 认不出）一律不动：可能是玩家自己放的特殊文件，别乱改名。
+    """
+    ext = _ext_of(fn)
+    k = str(kind or "unknown").lower()
+    if not ext or k == "unknown":
+        return None
+    if not _ext_playable(k):
+        return "redownload"
+    real = _ext_from_sniff(k)
+    if ext == real:
+        return None
+    if real == "m4a" and ext in ("m4a", "mp4"):
+        return None
+    return "rename:" + real
+
+
+def repair_bad_format_tracks(state, dirs, log, quality="exhigh", dry_run=False):
+    """检查并修正歌曲池里「扩展名和真实内容不一致 / 内容游戏播不了」的歌。
+
+    为什么需要（2026-12-21）：游戏内 GTA6 Custom Radio **按扩展名挑解码器**。
+    酷狗登录态取流曾返回 Ogg 流、却被按 m4a 落盘成「假 .m4a」→ 插件按 MP4 解码失败 →
+    radio.log 刷 "skipped unreadable file ...m4a" → 轮到这些歌就没声。玩家实证：把
+    假 .m4a 改名 .ogg 并同步改 .radio_state.json 后全部能播。
+    现在的处理：
+      · 内容是能播的格式（Ogg Vorbis / mp3 / flac / m4a…）、只是扩展名写错
+        → 直接改名 + 改 state（和玩家手动修法一样，不联网）；
+      · 内容是 Ogg Opus（插件不认）→ 按音源重下一次，下到能播的格式就替换；
+        还是不能播就保留原文件并提示（不静默丢歌）；
+      · state key 是 `file:` 开头（玩家自己加的歌）不能重下，只做扩展名修正。
+    返回修好的首数；dry_run 只打日志不动文件。
     """
     tracks = state.get("tracks") or {}
     primary = dirs[0] if dirs else ""
     extra_dirs = dirs[1:] if len(dirs) > 1 else []
-    bad = []
+    bad = []                    # [(sid, it, old_fn, kind, action)]
     for sid, it in list(tracks.items()):
-        ext = ("." + str(it.get("ext") or "").lower().lstrip(".")) if it.get("ext") else ""
-        fn_ext = os.path.splitext(str(it.get("file") or ""))[1].lower()
-        if ext in BAD_EXTS or fn_ext in BAD_EXTS:
-            bad.append((sid, it))
+        old_fn = str((it or {}).get("file") or "")
+        # 只认纯文件名：被改过的路径（..\ 之类）绝不去 music 目录外找文件
+        if not old_fn or os.path.basename(old_fn) != old_fn:
+            continue
+        path = os.path.join(primary, old_fn)
+        if not os.path.isfile(path):
+            continue            # 文件不在了交给 prune_missing_tracks 处理
+        kind = sniff_audio_file(path)
+        act = _format_issue(old_fn, kind)
+        if act:
+            bad.append((sid, it, old_fn, kind, act))
     if not bad:
         return 0
-    log.info("发现 %d 首游戏播不了的格式（ogg），自动重下为 mp3 / m4a：", len(bad))
+    log.info("发现 %d 首歌的扩展名和内容对不上 / 内容游戏播不了，自动修正：", len(bad))
     fixed = 0
     src_cache = {}
-    for sid, it in bad:
-        old_fn = str(it.get("file") or "")
-        old_path = os.path.join(primary, old_fn) if old_fn else ""
-        part = ""
+    for sid, it, old_fn, kind, act in bad:
+        old_path = os.path.join(primary, old_fn)
+        if act.startswith("rename:"):
+            # 内容能播、只是扩展名写错：改名（.ogg 等）并同步 state + 副目录
+            new_ext = act.split(":", 1)[1]
+            new_fn = os.path.splitext(old_fn)[0] + "." + new_ext
+            if (os.path.exists(os.path.join(primary, new_fn))
+                    and os.path.normcase(new_fn) != os.path.normcase(old_fn)):
+                new_fn = "%s (%s).%s" % (os.path.splitext(old_fn)[0][:66], str(sid)[-4:], new_ext)
+            if dry_run:
+                log.info("  [dry-run] 改名：%s → %s（内容是 %s，扩展名写错了）",
+                         old_fn, new_fn, _sniff_label(kind))
+                fixed += 1
+                continue
+            try:
+                dest = os.path.join(primary, new_fn)
+                os.replace(old_path, dest)
+                for d in extra_dirs:
+                    try:
+                        old_extra = os.path.join(d, old_fn)
+                        if os.path.exists(old_extra):
+                            os.remove(old_extra)
+                    except Exception as e:
+                        log.info("  [警告] 副目录旧文件删不掉 %s：%r（请手动删掉）", old_fn, e)
+                    try:
+                        link_or_copy(dest, os.path.join(d, new_fn))
+                    except Exception as e:
+                        log.info("  [警告] 复制到 %s 失败: %r", d, e)
+                it.update({"file": new_fn, "ext": new_ext})
+                # 玩家自己加的歌 key 是 `file:<旧文件名>`：改名后把 key 也换掉，避免 key 里留着旧扩展名
+                if str(sid).startswith("file:") and ("file:" + new_fn) not in tracks:
+                    tracks.pop(sid, None)
+                    tracks["file:" + new_fn] = it
+                fixed += 1
+                log.info("  改名：%s → %s（内容是 %s，扩展名写错了）",
+                         old_fn, new_fn, _sniff_label(kind))
+            except Exception as e:
+                log.info("  改名失败 %s：%r（保留原文件）", old_fn, e)
+            continue
+
+        # act == "redownload"：内容是游戏播不了的格式（Ogg Opus）→ 按音源重下
+        if dry_run:
+            log.info("  [dry-run] 重下：%s（内容是 %s，游戏播不了）", old_fn, _sniff_label(kind))
+            fixed += 1
+            continue
+        if str(sid).startswith("file:"):
+            log.info("  跳过 %s：内容是 %s（游戏播不了），但这是你自己加的歌，没法自动重下；"
+                     "请换成 mp3 / flac / m4a / Ogg Vorbis（.ogg）", old_fn, _sniff_label(kind))
+            continue
+        part = old_path + ".part"
         try:
             prov = _provider_of_key(sid)
             src = src_cache.get(prov)
             if src is None:
                 src = src_cache[prov] = _make_source(prov)
             meta, url = src.song_url(sid, quality=quality, play_trial=False)
-            ext = (meta.get("ext") or "mp3").lower()
-            if ("." + ext) in BAD_EXTS:
-                log.info("  跳过 %s：音源只提供 ogg（游戏播不了）", old_fn)
-                continue
-            fname = track_filename(meta, ext)
-            # 新文件名（不同扩展名）如果被别的歌占了，加 sid 后缀避免覆盖
-            if (fname != old_fn and os.path.exists(os.path.join(primary, fname))
-                    and _stem_key(fname) != _stem_key(old_fn)):
-                fname = "%s (%s).%s" % (os.path.splitext(fname)[0][:66], str(sid)[-4:], ext)
-            if dry_run:
-                log.info("  [dry-run] %s → %s", old_fn, fname)
-                fixed += 1
-                continue
-            dest = os.path.join(primary, fname)
-            part = dest + ".part"
             import requests as _requests
             with _requests.get(url, stream=True, timeout=40, headers=src.download_headers()) as r:
                 r.raise_for_status()
@@ -422,31 +597,42 @@ def repair_bad_format_tracks(state, dirs, log, quality="exhigh", dry_run=False):
                             f.write(chunk)
             if os.path.getsize(part) < 32 * 1024:
                 raise IOError("文件过小")
-            write_tags(part, ext, meta)
+            new_kind = sniff_audio_file(part)
+            if not _ext_playable(new_kind):
+                raise _UnplayableAudio(new_kind)
+            new_ext = _ext_from_sniff(new_kind)
+            fname = track_filename(meta, new_ext)
+            # 新文件名如果被别的歌占了，加 sid 后缀避免覆盖
+            if fname != old_fn and os.path.exists(os.path.join(primary, fname)):
+                fname = "%s (%s).%s" % (os.path.splitext(fname)[0][:66], str(sid)[-4:], new_ext)
+            dest = os.path.join(primary, fname)
+            write_tags(part, new_ext, meta)
             os.replace(part, dest)
             part = ""
             if old_fn and old_fn != fname:
                 try:
                     os.remove(old_path)
-                except Exception:
-                    pass
+                except Exception as e:
+                    # 删不掉的话旧坏文件会留在 music 里：下一轮 adopt_existing_files 会把它当成
+                    # 玩家自己加的歌重新收进池子（adopted=True 永不退池），游戏里照样刷 unreadable
+                    log.info("  [警告] 旧文件删不掉 %s：%r（新文件已就位，请手动删掉旧文件）", old_fn, e)
                 for d in extra_dirs:
                     try:
                         old_extra = os.path.join(d, old_fn)
                         if os.path.exists(old_extra):
                             os.remove(old_extra)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log.info("  [警告] 副目录旧文件删不掉 %s：%r（请手动删掉）", old_fn, e)
             for d in extra_dirs:
                 try:
                     link_or_copy(dest, os.path.join(d, fname))
                 except Exception as e:
                     log.info("  [警告] 复制到 %s 失败: %r", d, e)
-            it.update({"file": fname, "ext": ext, "br": meta.get("br", 0),
+            it.update({"file": fname, "ext": new_ext, "br": meta.get("br", 0),
                        "title": meta.get("name", it.get("title", "")),
                        "artists": meta.get("artists", it.get("artists", ""))})
             fixed += 1
-            log.info("  修复：%s → %s（%s）", old_fn, fname, ext)
+            log.info("  重下：%s（%s）→ %s（%s）", old_fn, _sniff_label(kind), fname, _sniff_label(new_kind))
         except Exception as e:
             if part:
                 try:
@@ -458,6 +644,159 @@ def repair_bad_format_tracks(state, dirs, log, quality="exhigh", dry_run=False):
     if fixed and not dry_run:
         save_state(state)
     log.info("格式修复完成：%d / %d 首", fixed, len(bad))
+    return fixed
+
+
+def _name_key(s):
+    """歌名 / 歌手比较用的归一化键（去空白与常见标点、统一小写）。"""
+    return re.sub(r"[\s\-_/、,，.。!！?？'\"()（）\[\]【】&＆·]+", "", str(s or "")).lower()
+
+
+def _artist_members(s):
+    """歌手串 → 成员集合（「A / B」「A、B」得到同一个集合）。"""
+    return {_name_key(x) for x in re.split(r"[/、,，&＆]", str(s or "")) if str(x).strip()}
+
+
+def _is_misnamed(it):
+    """state 里这一条是不是「歌名被写成了歌手名」（酷狗双歌手 / 合唱歌曲的旧写法）。
+
+    判据：title 与 artists **整串**归一化后相等（分隔符/顺序差异不算：title=周杰伦、潘儿 /
+    artists=周杰伦 / 潘儿 → 键都是「周杰伦潘儿」；title=Vicetone、Cozi / artists=Cozi / Vicetone
+    → 成员集合相同）。旧版酷狗把整条歌手串写进歌名，所以是「整串相等」，不是「等于某一位歌手」。
+    ⚠ 不能写成「title 是 artists 的任一成员」：`title=零一九零贰 / artists=零一九零贰 / DJ名龙`
+    这种歌名-歌手混写是真实歌名（报告 5.2 单独列出的 1 首），不是错名，误判会把它改坏。
+    """
+    t = str((it or {}).get("title") or "").strip()
+    a = str((it or {}).get("artists") or "").strip()
+    if not t or not a:
+        return False
+    kt, ka = _name_key(t), _name_key(a)
+    if not kt or not ka:
+        return False
+    if kt == ka:
+        return True
+    tm, am = _artist_members(t), _artist_members(a)
+    return len(tm) > 1 and tm == am
+
+
+def repair_misnamed_tracks(state, dirs, log, src=None, quality="exhigh", dry_run=False):
+    """修正存量「歌名被写成歌手名」的歌（2026-12-21 报告里 27 首酷狗双歌手歌的存量迁移）。
+
+    根因（已在 nr/sources/kugou.py 的 _row_preview 修掉）：酷狗歌单行 filename 是
+    「歌手A、歌手B - 歌名」，旧 _row_preview 把歌手串当歌名 → 下载成「歌手A、歌手B - 歌手A、歌手B.mp3」、
+    state 里 title=歌手串、artists=歌手串 → 歌词库按「歌手串」查不到歌词（27 首没歌词）。
+    只修酷狗（kg:）里的存量，正确名的来源按顺序：
+      1. 歌单行（src._meta_cache —— playlist_info 拉到行就预填了，collect_candidates 一跑就有）；
+      2. src.song_meta(sid)（旧接口对新版 hash 可能 errcode 2 → 抛错 → 走第 3 步）；
+      3. src.search(「歌手串」) 兜底：按 hash 精确认回原曲（行里只有歌手串时，原曲的 SongName
+         往往就带着「歌手串」或歌手名，搜歌手串能把它捞出来，再按 hash 相等确认，不靠猜）。
+      4. 都拿不到就跳过（不猜、不瞎改），只记一行日志。
+    改名同时改标签、state title/artists/file，并同步副目录（和 repair_bad_format_tracks 同一套做法）。
+    返回修好的首数。
+    """
+    tracks = state.get("tracks") or {}
+    if not tracks:
+        return 0
+    primary = dirs[0] if dirs else ""
+    extra_dirs = dirs[1:] if len(dirs) > 1 else []
+    cands = []
+    for sid, it in list(tracks.items()):
+        if not str(sid).startswith("kg:"):
+            continue
+        if not _is_misnamed(it):
+            continue
+        fn = str((it or {}).get("file") or "")
+        if not fn or os.path.basename(fn) != fn:
+            continue
+        if not os.path.isfile(os.path.join(primary, fn)):
+            continue
+        cands.append((sid, it, fn))
+    if not cands:
+        return 0
+    log.info("发现 %d 首歌名被写成了歌手名（酷狗双歌手 / 合唱歌曲旧写法），尝试修正：", len(cands))
+    cache = getattr(src, "_meta_cache", None) if src is not None else None
+    if not isinstance(cache, dict):
+        cache = {}
+
+    def _lookup(sid, it):
+        """按优先级找正确歌名：歌单行 → song_meta → 搜歌手串按 hash 认回。都失败返回 (None, 原因)。"""
+        h = str(sid)[3:].lower()
+        m = cache.get(h)
+        if isinstance(m, dict) and m.get("name") and m.get("name") != "?":
+            return m, ""
+        if src is None:
+            return None, "没有音源句柄"
+        try:
+            return src.song_meta(sid), ""
+        except Exception as e:
+            why = str(e)
+        # 兜底：旧接口认不出 hash 时，用「歌手串」（= 旧的错误歌名）搜歌，按 hash 相等认回原曲。
+        # 只认 hash 完全一样的那一条（同一首歌），不拿搜索结果里的别的版本替换。
+        try:
+            kw = str(it.get("artists") or it.get("title") or "").strip()
+            for r in (src.search(kw, page=1, limit=20) or []):
+                if str(r.get("id") or "").lower() == str(sid).lower():
+                    nm = str(r.get("name") or "").strip()
+                    ar = str(r.get("artists") or "").strip()
+                    if nm and nm != "?":
+                        return {"name": nm, "artists": ar, "album": r.get("album") or ""}, ""
+        except Exception:
+            pass
+        return None, why
+
+    fixed = 0
+    for sid, it, old_fn in cands:
+        m, why = _lookup(sid, it)
+        if not m:
+            log.info("  [跳过] %s：查不到正确歌名（%s）", old_fn, why or "没有可用的歌曲信息")
+            continue
+        t2 = str(m.get("name") or "").strip()
+        a2 = str(m.get("artists") or "").strip()
+        if not t2 or t2 == "?" or _is_misnamed({"title": t2, "artists": a2}):
+            log.info("  [跳过] %s：查到的歌名还是歌手串（%s / %s），不猜", old_fn, t2, a2)
+            continue
+        if _name_key(t2) == _name_key(it.get("title") or "") and _name_key(a2) == _name_key(it.get("artists") or ""):
+            it.update({"title": t2, "artists": a2})
+            continue
+        ext = os.path.splitext(old_fn)[1].lstrip(".").lower() or str(it.get("ext") or "mp3")
+        new_fn = track_filename({"id": sid, "name": t2, "artists": a2}, ext)
+        if os.path.normcase(new_fn) != os.path.normcase(old_fn) and os.path.exists(os.path.join(primary, new_fn)):
+            new_fn = "%s (%s).%s" % (os.path.splitext(new_fn)[0][:66], str(sid)[-4:], ext)
+        if os.path.normcase(new_fn) == os.path.normcase(old_fn):
+            # 文件名本来就对（比如「歌手串 - 歌手串」碰巧和期望格式同形），只改 state 里的歌名/歌手
+            it.update({"title": t2, "artists": a2})
+            fixed += 1
+            log.info("  改标签：%s（歌名→%s，歌手→%s）", old_fn, t2, a2 or "?")
+            continue
+        if dry_run:
+            log.info("  [dry-run] 改名：%s → %s（歌手 %s）", old_fn, new_fn, a2 or "?")
+            fixed += 1
+            continue
+        old_path = os.path.join(primary, old_fn)
+        new_path = os.path.join(primary, new_fn)
+        try:
+            os.replace(old_path, new_path)
+        except Exception as e:
+            log.info("  改名失败 %s：%r（保留原文件）", old_fn, e)
+            continue
+        for d in extra_dirs:
+            try:
+                old_extra = os.path.join(d, old_fn)
+                if os.path.exists(old_extra):
+                    os.remove(old_extra)
+            except Exception as e:
+                log.info("  [警告] 副目录旧文件删不掉 %s：%r（请手动删掉）", old_fn, e)
+            try:
+                link_or_copy(new_path, os.path.join(d, new_fn))
+            except Exception as e:
+                log.info("  [警告] 复制到 %s 失败: %r", d, e)
+        write_tags(new_path, ext, {"name": t2, "artists": a2, "album": m.get("album") or ""})
+        it.update({"file": new_fn, "ext": ext, "title": t2, "artists": a2})
+        fixed += 1
+        log.info("  改名：%s → %s（歌手：%s）", old_fn, new_fn, a2 or "?")
+    if fixed and not dry_run:
+        save_state(state)
+    log.info("错名修复完成：%d / %d 首", fixed, len(cands))
     return fixed
 
 
@@ -1276,6 +1615,29 @@ def main():
             except Exception as e:
                 log.info("保存音源设置失败（不影响本次同步）: %r", e)
 
+    # 存量错名修复（2026-12-22）：旧版酷狗双歌手歌的歌名被写成歌手串（「歌手A、歌手B - 歌手A、歌手B.mp3」），
+    # 歌词按错误歌名搜不到。只做一次（--lyrics-only / 同步歌单 / 池满提前返回前都走这里），
+    # 只拿已保存登录态查（歌单行缓存 → song_meta → 搜歌手串按 hash 认回），拿不到就跳过，不猜。
+    _repair_done = [False]
+
+    def _repair_names():
+        if _repair_done[0] or READ_ONLY:
+            return
+        _repair_done[0] = True
+        try:
+            _q = prefs.get("quality") or gr.get("quality") or cfg.get("quality") or "exhigh"
+            # 错名的是酷狗歌（kg:）→ 固定用酷狗源查（有已保存的酷狗登录态就带上，没有也能匿名
+            # 查 getSongInfo / search）；当前音源是网易云/QQ 时也不影响
+            _kcookie = ""
+            try:
+                _kcookie = A.get_cookie("kugou") or ""
+            except Exception:
+                _kcookie = ""
+            _ksrc = get_source("kugou", _kcookie)
+            repair_misnamed_tracks(state, dirs, log, src=_ksrc, quality=_q, dry_run=False)
+        except Exception as e:
+            log.info("错名修复跳过（出错）：%r", e)
+
     if args.show_pool:
         # 给面板的「默认值」：沿用现有池子。
         # 上限、state 里登记数、盘上实际音频数三者取大 —— 保证「不改数量」不会缩池。
@@ -1293,6 +1655,8 @@ def main():
         adopted = adopt_existing_files(state, primary, log)
         if adopted:
             save_state(state)
+        # 先修存量错名（改回正确歌名/歌手），改完这一轮歌词预生成就能按正确歌名找到歌词
+        _repair_names()
         log.info("只重抓歌词：按 %s 里现有的 %d 个音频文件跑一遍",
                  primary, len([f for f in os.listdir(primary)
                               if f.lower().endswith(AUDIO_EXTS)]))
@@ -1512,7 +1876,8 @@ def main():
     if fixed:
         log.info("副目录补齐 %d 个文件", fixed)
 
-    # ---- 格式修复：池里遗留的 .ogg（游戏解码不了，插件会 skipped unreadable）重下成 mp3 / m4a。
+    # ---- 格式修复：池里扩展名和真实内容对不上（如酷狗 Ogg 流被存成假 .m4a → 插件
+    #      skipped unreadable）/ 内容是 Ogg Opus（插件不认）的歌，按真实格式改名或重下。
     #      放在「歌曲已满跳过同步」之前：池子满员时点同步也能把坏格式修好。
     if not args.summary and not args.list and not args.show_pool:
         try:
@@ -1520,6 +1885,8 @@ def main():
             repair_bad_format_tracks(state, dirs, log, quality=_q, dry_run=args.dry_run)
         except Exception as e:
             log.info("格式修复跳过（出错）：%r", e)
+        # 存量错名修复（旧版酷狗双歌手歌名=歌手串）：放在池满提前返回之前，池满点同步也能修好
+        _repair_names()
 
     # ---- 「缺啥补啥」：池子已经正好满员、又没要求换血 / 改上限 / 预览 —— 直接跳过，
     #      不联网、不拉歌单（一键安装里重复跑的时候就是秒过，只顺手补一下歌词）。
@@ -1824,7 +2191,9 @@ def main():
             continue
         auth_streak = 0
         time.sleep(0.12)  # 轻微节流，降低取流接口被限流的概率
-        ext = (meta.get("ext") or "mp3").lower()
+        # 2026-12-21：音源给的 ext 不可信（酷狗曾把 Ogg 流标成 m4a）。先按音源 ext 预判文件名
+        # 做「已存在」去重；真实格式等下载完 sniff_audio_file(part) 嗅探文件头再定。
+        ext = (meta.get("ext") or "mp3").lower().lstrip(".")
         fname = track_filename(meta, ext)
 
         # 兜底去重：磁盘上已有同一首歌（归一化「歌名 - 歌手」相同）就不再下一遍。
@@ -1836,14 +2205,14 @@ def main():
                 state["seen"].append(sid)
             continue
 
-        if fname in pool_files:
-            fname = "%s (%s).%s" % (os.path.splitext(fname)[0][:66], sid[-4:], ext)
-        dest = os.path.join(primary, fname)
         if args.dry_run:
             log.info("  [dry-run] %s — %s  (%s, %s)", meta.get("name"), meta.get("artists"), ext, meta.get("br"))
             added += 1
             continue
-        part = dest + ".part"
+        # 先下到临时文件（扩展名用音源 ext 只是占位），下完嗅探真实格式再定最终文件名
+        tmp_part = os.path.join(primary, ".nr_dl_%s.part" % hashlib.md5(
+            ("%s|%s|%s" % (sid, meta.get("name"), meta.get("artists"))).encode("utf-8")).hexdigest()[:10])
+        kind = "unknown"
         try:
             # ⚠ 下载用全新的 requests.get（**不带** src.http 的 Cookie）：酷狗 CDN 收到带 token/userid 的
             #   Cookie 会直接 502 Bad Gateway（实测带 Cookie 502、干净请求 200）；
@@ -1851,22 +2220,41 @@ def main():
             import requests as _requests
             with _requests.get(url, stream=True, timeout=40, headers=src.download_headers()) as r:
                 r.raise_for_status()
-                with open(part, "wb") as f:
+                with open(tmp_part, "wb") as f:
                     for chunk in r.iter_content(64 * 1024):
                         if chunk:
                             f.write(chunk)
-            if os.path.getsize(part) < 32 * 1024:
+            if os.path.getsize(tmp_part) < 32 * 1024:
                 raise IOError("文件过小")
-            write_tags(part, ext, meta)
-            os.replace(part, dest)
+            kind = sniff_audio_file(tmp_part)
+            if not _ext_playable(kind):
+                # 内容游戏播不了（Ogg Opus / 认不出）：不落成假扩展名害玩家「没声」，明确报原因
+                raise _UnplayableAudio(kind)
+            real_ext = _ext_from_sniff(kind)
+            if real_ext != ext:
+                log.info("  音源标为 .%s，实际内容是 %s，按 .%s 保存：%s — %s",
+                         ext, _sniff_label(kind), real_ext, meta.get("name"), meta.get("artists"))
+            real_fname = track_filename(meta, real_ext)
+            if real_fname in pool_files:
+                real_fname = "%s (%s).%s" % (os.path.splitext(real_fname)[0][:66], sid[-4:], real_ext)
+            dest = os.path.join(primary, real_fname)
+            write_tags(tmp_part, real_ext, meta)
+            os.replace(tmp_part, dest)
+            fname, ext = real_fname, real_ext
         except Exception as e:
             try:
-                if os.path.exists(part):
-                    os.remove(part)
+                if os.path.exists(tmp_part):
+                    os.remove(tmp_part)
             except Exception:
                 pass
-            failed += 1
-            log.info("  下载失败 %s — %s: %r", meta.get("name"), meta.get("artists"), e)
+            if isinstance(e, _UnplayableAudio):
+                # 下载成功但内容是游戏播不了的格式（如 Ogg Opus）：不是网络/限流错，
+                # 别记进 seen（下次还能重试到别的档位），在跳过原因里单独计数提示
+                skip_counts[KIND_OTHER] = skip_counts.get(KIND_OTHER, 0) + 1
+                log.info("  跳过 %s — %s：%s（换一首）", meta.get("name"), meta.get("artists"), e)
+            else:
+                failed += 1
+                log.info("  下载失败 %s — %s: %r", meta.get("name"), meta.get("artists"), e)
             continue
         # 同步到副目录
         for d in extra_dirs:

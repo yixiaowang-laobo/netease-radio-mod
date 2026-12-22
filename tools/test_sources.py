@@ -10,6 +10,9 @@
   · normalize_provider 各种写法归一
   · accounts：读写落在临时目录（用 NR_ACCOUNTS_DIR 覆盖），不碰真实 %APPDATA%
   · sync_radio 的池上限解析：--pool 0 不能被 or 吞掉（回归 v2.0 修复）
+  · 音频格式嗅探（sniff_audio_bytes / _format_issue / repair_bad_format_tracks）：
+    酷狗「假 .m4a」（内容是 Ogg Vorbis）要识别成扩展名错、改名 .ogg；Ogg Opus 判定不可播（v2.1.6）
+  · 酷狗音质档位映射 + need_ogg 已去掉 + ext 不盲猜 m4a（v2.1.6）
 
 跑法：python tools\\test_sources.py   （check_repo.py 的 check_tests 会自动跑它）
 """
@@ -102,7 +105,8 @@ def test_qq():
           ("0", "https://ptlogin2.qq.com/check_sig?x=1", "登录成功！"))
     check("parse_ptui 乱码", qq.parse_ptui("garbage"), ("", "", ""))
     check("parse_ptui None", qq.parse_ptui(None), ("", "", ""))
-    # 前缀链必须包含兜底；且不能有 ogg（游戏内 Custom Radio 解码不了 ogg）
+    # 前缀链必须包含 mp3 兜底；且不取 ogg（v2.1.6 注：Ogg Vorbis 存 .ogg 其实能播，
+    # 但 QQ 直接拿 flac / mp3 / m4a 更稳，不依赖 Ogg 解码）
     for q, chain in qq.PREFIX_CHAIN.items():
         exts = [e for _, e in chain]
         check_true("QQ 前缀链 %s 有 mp3 兜底" % q, "mp3" in exts)
@@ -319,6 +323,120 @@ def test_lyrics_parse():
         check_true("%s 有 download_headers()" % p, callable(getattr(s, "download_headers", None)))
 
 
+# ---------------------------------------------------------------- 8b. 歌词逐字句尾（卡拉OK 换气停）
+def test_lyrics_karaoke():
+    """逐字歌词（酷狗 KRC / 网易云 YRC）+ 句尾附入 + 跨源门控 + 缓存 v3（v2.1.6）。"""
+    import lyrics_pregen as L
+    from nr.sources import base, kugou, netease
+    from nr.sources.kugou import parse_krc, krc_decrypt, KRC_KEY
+    from nr.sources.netease import parse_yrc
+    import base64
+    import json as _json
+    import tempfile as _tf
+    import zlib as _zl
+
+    # ---- 酷狗 KRC：解密往返 + 解析（句尾 = 行首 + 最后一个字的 offset+dur） ----
+    plain = "[1000,500]<0,400,0>你<400,100,0>好\n[2500,900]<0,300,0>世<300,500,0>界\n"
+    comp = _zl.compress(plain.encode("utf-8"))
+    enc = base64.b64encode(b"\x00\x00\x00\x00" + bytes(b ^ KRC_KEY[i % 16] for i, b in enumerate(comp))).decode()
+    check("krc_decrypt 往返", krc_decrypt(enc), plain)
+    check("krc_decrypt 坏数据给空串", krc_decrypt("not-base64!!"), "")
+    krc = parse_krc(plain)
+    check("parse_krc 行数", len(krc), 2)
+    check("parse_krc 第一行 (行首,句尾,文本)", krc[0], (1.0, 1.5, "你好"))
+    check("parse_krc 第二行", krc[1], (2.5, 3.3, "世界"))
+    check("parse_krc HTML 实体还原", parse_krc("[1000,500]<0,400,0>A&apos;B<400,100,0>&amp;\n")[0][2], "A'B&")
+    check("parse_krc 空文本", parse_krc(""), [])
+
+    # ---- 网易云 YRC：字时间戳是绝对毫秒 ----
+    yrc = parse_yrc("[1000,500](1000,400,0)你(1400,100,0)好\n[2500,900](2500,300,0)世(2800,500,0)界\n")
+    check("parse_yrc 行数", len(yrc), 2)
+    check("parse_yrc 第一行 (行首,句尾,文本)", yrc[0], (1.0, 1.5, "你好"))
+    check("parse_yrc 第二行", yrc[1], (2.5, 3.3, "世界"))
+    check("parse_yrc 空文本", parse_yrc(""), [])
+    check("parse_yrc 没有字时间戳的行跳过", parse_yrc("[1000,500]纯文本\n"), [])
+
+    # ---- 三家 source 都有 lyric_timed（默认实现返回 []） ----
+    from nr.sources import get_source
+    for p in ("netease", "qq", "kugou"):
+        s = get_source(p, "")
+        check_true("%s 有 lyric_timed()" % p, callable(getattr(s, "lyric_timed", None)))
+    check("base.Source.lyric_timed 默认 []", base.Source().lyric_timed("x"), [])
+
+    # ---- attach_timed_ends：文本对齐 / 钳下一行 / 不覆盖已有句尾 / 偏移对齐 ----
+    rows = [[1.0, "你好世界"], [3.0, "第二句"], [8.0, "第三句"], [9.0, ""], [10.0, "第四句"]]
+    timed = [(1.0, 2.2, "你好世界"), (3.0, 4.5, "第二句"), (8.0, 8.7, "第三句"), (10.0, 12.5, "第四句")]
+    out = L.attach_timed_ends(rows, timed)
+    check("attach 第一行句尾", out[0], [1.0, "你好世界", 2.2])
+    check("attach 第三行句尾（下一行是空行）", out[2], [8.0, "第三句", 8.7])
+    check("attach 空行不补", out[3], [9.0, "", 0.0])
+    check("attach 最后一行句尾", out[4], [10.0, "第四句", 12.5])
+    check("attach 不改原 rows（返回新表）", rows[0], [1.0, "你好世界"])
+    clamped = L.attach_timed_ends([[1.0, "A"], [2.0, "B"]], [(1.0, 5.0, "A"), (2.0, 2.8, "B")])
+    check("attach 句尾钳到下一行时间", clamped[0], [1.0, "A", 2.0])
+    keep = L.attach_timed_ends([[1.0, "A", 1.5], [3.0, "B", 0.0]], [(1.0, 2.9, "A"), (3.0, 3.6, "B")])
+    check("attach 已有有效句尾不覆盖", keep[0][2], 1.5)
+    check("attach 没有句尾的行补上", keep[1][2], 3.6)
+    shifted = L.attach_timed_ends([[10.0, "x"], [12.0, "y"], [14.0, "z"], [16.0, "w"]],
+                                  [(9.5, 10.8, "x"), (11.5, 13.0, "y"), (13.5, 15.0, "z"), (15.5, 17.0, "w")])
+    check("attach 版本偏移（整体 -0.5s）也能对上", [round(r[2], 2) for r in shifted], [11.3, 13.5, 15.5, 17.5])
+    check("attach 文本对不上不填", L.attach_timed_ends([[1.0, "完全不同"]], [(1.0, 2.0, "别的")])[0][2], 0.0)
+    punct = L.attach_timed_ends([[5.0, "Hello, World!"]], [(5.0, 6.5, "hello world")])
+    check("attach 标点大小写差异也能对上", punct[0][2], 6.5)
+    check("attach timed 为空原样", L.attach_timed_ends([[1.0, "A"]], []), [[1.0, "A", 0.0]])
+
+    # ---- _timed_effective / 跨源门控 ----
+    check("有效句尾：贴到下一行的不算", L._timed_effective([[1.0, "A", 3.0], [3.0, "B", 0.0]]), 0)
+    check("有效句尾：早于下一行 -0.3s 的算", L._timed_effective([[1.0, "A", 2.5], [3.0, "B", 4.5]]), 2)
+    grant_rows = [[i * 2.0, "line%d" % i, (1.0 + i * 0.0) if i < 3 else 0.0] for i in range(10)]
+    check("跨源门控：缺句尾≥20% 才试", L._grants_cross_timed(grant_rows)[0], True)
+    check("跨源门控：句尾齐了就不试", L._grants_cross_timed([[i * 2.0, "l%d" % i, i * 2.0 + 1.0] for i in range(10)])[0], False)
+    check("跨源门控：行数太少不试", L._grants_cross_timed([[1.0, "A", 0.0], [3.0, "B", 0.0]])[0], False)
+    # 假跨源：只补得到 0 个有效句尾 -> 不采用（如《赤伶》版本偏 4s）
+    bad_timed = [(i * 2.0 + 4.0, i * 2.0 + 5.7, "line%d" % i) for i in range(10)]
+    check("跨源门控：版本对不上不采用", L._attach_cross_timed(grant_rows, bad_timed), None)
+    # 真跨源：每行都补上 1s 有效句尾 -> 采用
+    good_timed = [(i * 2.0, i * 2.0 + 1.0, "line%d" % i) for i in range(10)]
+    adopted = L._attach_cross_timed(grant_rows, good_timed)
+    check_true("跨源门控：命中够多就采用", adopted is not None and L._timed_effective(adopted) == 10)
+
+    # ---- _lines_pack：4 字段（e 无效省略成 3 字段） ----
+    lines = [{"t": 1.0, "r": 0, "w": 100.0, "e": 2.5},
+             {"t": 3.0, "r": 1, "w": 50.0, "e": 0.0},
+             {"t": 4.0, "r": 2, "w": 0.0, "e": 4.0}]
+    check("_lines_pack 带句尾 4 字段", L._lines_pack(lines), "1.00,0,100.0,2.50;3.00,1,50.0;4.00,2,0.0")
+
+    # ---- 缓存 v3：v2 / 裸数组丢弃，v3 保留 end，制作名单行过滤 ----
+    tmp = _tf.mkdtemp(prefix="nr_lyr_cache_")
+    cp = os.path.join(tmp, "lyrics_cache.json")
+    with open(cp, "w", encoding="utf-8") as f:
+        _json.dump({
+            "netease|a|b": {"v": 3, "src": "netease", "dur": 10, "ts": 1,
+                            "rows": [[1.0, "hi", 2.0], [3.0, "作词：xx", 0.0], [5.0, "yo", 1.0]]},
+            "netease|c|d": {"v": 2, "src": "netease", "dur": 10, "ts": 1, "rows": [[1.0, "old"]]},
+            "old|e|f": [[1.0, "raw"]],
+        }, f, ensure_ascii=False)
+    c = L.LyricsCache(cp)
+    check("缓存 v2 丢弃", "netease|c|d" in c.data, False)
+    check("缓存 旧裸数组丢弃", "old|e|f" in c.data, False)
+    check("缓存 v3 保留句尾 + 滤制作名单", c.data["netease|a|b"]["rows"], [[1.0, "hi", 2.0], [5.0, "yo", 0.0]])
+    check("缓存 v3 版本号", L.LYRIC_CACHE_VER, 3)
+
+    # ---- 按来源音源查找 / 候选分级 / 版权行 ----
+    check("cache_key 带音源", L.cache_key("周杰伦", "花海", "kugou"), "kugou|周杰伦|花海")
+    check("provider_order 来源优先", L._provider_order("kugou"), ["kugou", "netease", "qq"])
+    check("provider_order 未知走默认", L._provider_order(""), ["netease", "qq", "kugou"])
+    check("cand 同名但歌手不对→不取（花海翻唱）",
+          L._cand_tier({"name": "花海", "artists": "中孝介", "duration": 251}, "花海", "周杰伦", 234), 3)
+    check("cand 同名同歌手→0", L._cand_tier({"name": "花海", "artists": "周杰伦", "duration": 234}, "花海", "周杰伦", 234), 0)
+    check("cand 同名同歌手但时长差太多→1", L._cand_tier({"name": "花海", "artists": "周杰伦", "duration": 300}, "花海", "周杰伦", 234), 1)
+    check("版权行 OP：", L.is_credit_line("OP：某某音乐"), True)
+    check("版权行 SP：", L.is_credit_line("SP：某某代理"), True)
+    check("版权行 OP/SP：", L.is_credit_line("OP/SP：某某"), True)
+    check("标题行（歌名 - 歌手）", L._is_title_line("花海 - 周杰伦 (Jay Chou)", "花海", "周杰伦"), True)
+    check("正常歌词行不是标题行", L._is_title_line("你转身向北 侧脸还是很美", "花海", "周杰伦"), False)
+
+
 # ---------------------------------------------------------------- 9. 状态与磁盘对账（幽灵记录）
 def test_state_reconcile():
     """state 里文件已不在的记录要清掉、磁盘上多出来的要补登记（v2.0 修）。"""
@@ -444,6 +562,214 @@ def test_provider_of_key():
     check("_provider_of_key 网易云数字", S._provider_of_key("123456"), "netease")
 
 
+# ---------------------------------------------------------------- 15. 音频格式嗅探 / 修复（v2.1.6）
+def _ogg_bytes(codec=b"vorbis"):
+    """构造一个最小的、带 OggS 页头 + 编解码器标识的字节串（够 sniff 用）。"""
+    head = b"OggS" + b"\x00" * 22 + b"\x01" + b"\x00" * 8
+    if codec == b"vorbis":
+        return head + b"\x01vorbis" + b"\x00" * 16
+    return head + b"OpusHead" + b"\x00" * 16
+
+
+def test_audio_sniff():
+    import sync_radio as S
+    check("sniff mp3(ID3)", S.sniff_audio_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x00" + b"\x00" * 32), "mp3")
+    check("sniff mp3(帧头 FFFB)", S.sniff_audio_bytes(b"\xff\xfb\x90\x44" + b"\x00" * 32), "mp3")
+    check("sniff flac", S.sniff_audio_bytes(b"fLaC\x00\x00\x00\x22" + b"\x00" * 32), "flac")
+    check("sniff wav", S.sniff_audio_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt "), "wav")
+    check("sniff m4a(ftyp)", S.sniff_audio_bytes(b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00"), "m4a")
+    check("sniff ogg-vorbis", S.sniff_audio_bytes(_ogg_bytes(b"vorbis")), "ogg-vorbis")
+    check("sniff ogg-opus", S.sniff_audio_bytes(_ogg_bytes(b"opus")), "ogg-opus")
+    check("sniff wma(ASF GUID)", S.sniff_audio_bytes(b"\x30\x26\xb2\x75\x8e\x66\xcf\x11" + b"\x00" * 16), "wma")
+    check("sniff aac(ADTS)", S.sniff_audio_bytes(b"\xff\xf1\x50\x80" + b"\x00" * 32), "aac")
+    check("sniff 空 → unknown", S.sniff_audio_bytes(b""), "unknown")
+    check("sniff 随机 → unknown", S.sniff_audio_bytes(b"hello world" * 10), "unknown")
+    check("sniff None → unknown", S.sniff_audio_bytes(None), "unknown")
+    # 扩展名映射 / 可播判定
+    check("_ext_from_sniff ogg-vorbis", S._ext_from_sniff("ogg-vorbis"), "ogg")
+    check("_ext_from_sniff ogg-opus", S._ext_from_sniff("ogg-opus"), "ogg")
+    check("_ext_from_sniff m4a", S._ext_from_sniff("m4a"), "m4a")
+    check("_ext_playable ogg-vorbis", S._ext_playable("ogg-vorbis"), True)
+    check("_ext_playable ogg-opus", S._ext_playable("ogg-opus"), False)
+    check("_ext_playable unknown", S._ext_playable("unknown"), False)
+    check("_ext_playable mp3", S._ext_playable("mp3"), True)
+    # _format_issue：假 .m4a（内容是 Ogg Vorbis）→ 改名 .ogg；Ogg Opus → 重下；对的格式不动
+    check("_format_issue 假 m4a → 改名 ogg", S._format_issue("晴天 - 周杰伦.m4a", "ogg-vorbis"), "rename:ogg")
+    check("_format_issue 假 mp3 → 改名 ogg", S._format_issue("晴天 - 周杰伦.mp3", "ogg-vorbis"), "rename:ogg")
+    check("_format_issue 正确 ogg 不动", S._format_issue("晴天 - 周杰伦.ogg", "ogg-vorbis"), None)
+    check("_format_issue ogg 内容是 opus → 重下", S._format_issue("晴天 - 周杰伦.ogg", "ogg-opus"), "redownload")
+    check("_format_issue mp3 内容是 flac → 改名 flac", S._format_issue("a.mp3", "flac"), "rename:flac")
+    check("_format_issue mp4/m4a 互认", S._format_issue("a.mp4", "m4a"), None)
+    check("_format_issue unknown 不动", S._format_issue("a.mp3", "unknown"), None)
+    check("_format_issue 无扩展名不动", S._format_issue("abc", "mp3"), None)
+    # 临时文件：sniff_audio_file 读内容不看名字
+    tmp = tempfile.mkdtemp(prefix="nr_sniff_")
+    try:
+        fake = os.path.join(tmp, "假 - 歌.m4a")
+        with open(fake, "wb") as f:
+            f.write(_ogg_bytes(b"vorbis"))
+        check("sniff_audio_file 假 m4a 识别为 ogg-vorbis", S.sniff_audio_file(fake), "ogg-vorbis")
+        opus_f = os.path.join(tmp, "opus.ogg")
+        with open(opus_f, "wb") as f:
+            f.write(_ogg_bytes(b"opus"))
+        check("sniff_audio_file ogg-opus", S.sniff_audio_file(opus_f), "ogg-opus")
+        check("sniff_audio_file 不存在 → unknown", S.sniff_audio_file(os.path.join(tmp, "nope.m4a")), "unknown")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_repair_bad_format():
+    """repair_bad_format_tracks：假 .m4a（Ogg Vorbis 内容）→ 改名 .ogg + 改 state + 同步副目录（不联网）。
+
+    ⚠ 必须把 STATE_PATH 指到临时目录：repair_bad_format_tracks 成功后会 save_state()，
+      不隔离的话测试会把仓库里的 tools/sync_state.json（以及 runner 状态）覆盖成测试假数据。
+    """
+    import sync_radio as S
+    tmp = tempfile.mkdtemp(prefix="nr_repair_")
+    old_state_path = S.STATE_PATH
+    old_read_only = S.READ_ONLY
+    S.STATE_PATH = os.path.join(tmp, ".radio_state.json")
+    try:
+        runner = os.path.join(tmp, "runner")
+        m1 = os.path.join(runner, "plugins", "gta6-custom-radio", "music")
+        m2 = os.path.join(tmp, "runner2", "plugins", "gta6-custom-radio", "music")
+        os.makedirs(m1)
+        os.makedirs(m2)
+
+        class _Log:
+            def __init__(self):
+                self.lines = []
+            def info(self, *a, **k):
+                self.lines.append((a[0] % a[1:]) if len(a) > 1 else str(a[0]))
+
+        # 1) 假 .m4a（内容是 Ogg Vorbis）→ 改名 .ogg
+        fn = "晴天 - 周杰伦.m4a"
+        with open(os.path.join(m1, fn), "wb") as f:
+            f.write(_ogg_bytes(b"vorbis"))
+        with open(os.path.join(m2, fn), "wb") as f:
+            f.write(_ogg_bytes(b"vorbis"))
+        # 2) 正常 mp3 不动
+        with open(os.path.join(m1, "正常 - A.mp3"), "wb") as f:
+            f.write(b"ID3" + b"\x00" * 64)
+        state = {"tracks": {
+            "kg:abc123": {"file": fn, "ext": "m4a", "title": "晴天", "artists": "周杰伦", "ts": 1},
+            "123": {"file": "正常 - A.mp3", "ext": "mp3", "title": "正常", "ts": 2},
+        }, "seen": []}
+        # dry_run 只打日志不改文件
+        log = _Log()
+        n = S.repair_bad_format_tracks(state, [m1, m2], log, dry_run=True)
+        check("repair dry_run 计数 1", n, 1)
+        check_true("repair dry_run 不改文件名", os.path.exists(os.path.join(m1, fn)) and not os.path.exists(os.path.join(m1, "晴天 - 周杰伦.ogg")))
+        # 真跑
+        log = _Log()
+        n = S.repair_bad_format_tracks(state, [m1, m2], log)
+        check("repair 修复假 m4a 计数 1", n, 1)
+        check("repair state file 改 .ogg", state["tracks"]["kg:abc123"]["file"], "晴天 - 周杰伦.ogg")
+        check("repair state ext 改 ogg", state["tracks"]["kg:abc123"]["ext"], "ogg")
+        check_true("repair 主目录改名后假 m4a 已删", not os.path.exists(os.path.join(m1, fn)) and os.path.exists(os.path.join(m1, "晴天 - 周杰伦.ogg")))
+        check_true("repair 副目录同步改名", not os.path.exists(os.path.join(m2, fn)) and os.path.exists(os.path.join(m2, "晴天 - 周杰伦.ogg")))
+        check("repair 正常 mp3 不受影响", state["tracks"]["123"]["file"], "正常 - A.mp3")
+        # 再跑一遍：没有要修的了
+        check("repair 幂等（第二次 0 首）", S.repair_bad_format_tracks(state, [m1, m2], _Log()), 0)
+        # 3) 玩家自己加的歌（file: 前缀）内容是 Ogg Opus → 不联网重下，保留文件并提示
+        opus_fn = "自己加的 - 某人.ogg"
+        with open(os.path.join(m1, opus_fn), "wb") as f:
+            f.write(_ogg_bytes(b"opus"))
+        state2 = {"tracks": {"file:" + opus_fn: {"file": opus_fn, "ext": "ogg", "adopted": True, "ts": 3}}, "seen": []}
+        log2 = _Log()
+        n2 = S.repair_bad_format_tracks(state2, [m1], log2)
+        check("repair 玩家加的 opus 不重下（0 首）", n2, 0)
+        check_true("repair 玩家加的 opus 文件保留", os.path.exists(os.path.join(m1, opus_fn)))
+        check_true("repair 玩家加的 opus 日志有提示", any("Ogg Opus" in x for x in log2.lines))
+        # 4) 玩家自己加的歌（file: 前缀）扩展名写错 → 改名后 state key 也要跟着换
+        mine_fn = "自己加的假m4a - 某人.m4a"
+        with open(os.path.join(m1, mine_fn), "wb") as f:
+            f.write(_ogg_bytes(b"vorbis"))
+        state3 = {"tracks": {"file:" + mine_fn: {"file": mine_fn, "ext": "m4a", "adopted": True, "ts": 4}}, "seen": []}
+        n3 = S.repair_bad_format_tracks(state3, [m1], _Log())
+        check("repair 玩家加的假 m4a 改名计数 1", n3, 1)
+        check_true("repair 玩家加的歌 key 跟随新文件名", ("file:自己加的假m4a - 某人.ogg") in state3["tracks"] and ("file:" + mine_fn) not in state3["tracks"])
+        check("repair 玩家加的歌 file 字段改 .ogg", state3["tracks"]["file:自己加的假m4a - 某人.ogg"]["file"], "自己加的假m4a - 某人.ogg")
+    finally:
+        S.STATE_PATH = old_state_path
+        S.READ_ONLY = old_read_only
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_kugou_quality():
+    """酷狗音质档位映射、need_ogg 已去掉、ext 不盲猜 m4a（v2.1.6 回归）。"""
+    from nr.sources import kugou
+    check("酷狗 quality 映射 standard→128", kugou.map_quality("standard"), "128")
+    check("酷狗 quality 映射 higher→128", kugou.map_quality("higher"), "128")
+    check("酷狗 quality 映射 exhigh→320", kugou.map_quality("exhigh"), "320")
+    check("酷狗 quality 映射 lossless→flac", kugou.map_quality("lossless"), "flac")
+    check("酷狗 quality 映射 hq→320", kugou.map_quality("hq"), "320")
+    check("酷狗 quality 映射 sq→flac", kugou.map_quality("sq"), "flac")
+    check("酷狗 quality 映射未知→128", kugou.map_quality("nope"), "128")
+    check("酷狗 quality 映射 None→128", kugou.map_quality(None), "128")
+    check("酷狗 pick_ext extName=ogg", kugou.pick_ext("ogg", "http://x/a.mp3"), "ogg")
+    check("酷狗 pick_ext extName=mp3", kugou.pick_ext("mp3", "http://x/a"), "mp3")
+    check("酷狗 pick_ext extName=mp4→m4a", kugou.pick_ext("mp4", "http://x/a"), "m4a")
+    check("酷狗 pick_ext extName 空 + url .flac", kugou.pick_ext("", "http://x/a.flac?x=1"), "flac")
+    check("酷狗 pick_ext extName 空 + url .ogg", kugou.pick_ext("", "http://x/a.ogg"), "ogg")
+    check("酷狗 pick_ext 认不出不再盲猜 m4a", kugou.pick_ext("", "http://x/abc123?sign=1"), "")
+    check("酷狗 pick_ext 空参数", kugou.pick_ext(), "")
+    # _v5_any 降级：高档位取不到要退 128（不联网，替换 _v5_url 模拟响应）
+    ks = kugou.KugouSource("")
+    calls = []
+
+    def _fake_v5_high_fail(h, meta, quality="128", album_id=None, audio_id=None):
+        calls.append((quality, album_id, audio_id))
+        ks._v5_status = 0
+        if quality == "128":
+            return {"url": "http://x/a.mp3", "ext": "mp3", "br": 128000, "size": 0}
+        return ""
+
+    ks._v5_url = _fake_v5_high_fail
+    r = ks._v5_any("abc", {}, "320")
+    check("酷狗 _v5_any 高档取不到退 128", (r or {}).get("ext"), "mp3")
+    check("酷狗 _v5_any 调用顺序 320→128", [c[0] for c in calls], ["320", "128"])
+
+    calls.clear()
+
+    def _fake_v5_pay(h, meta, quality="128", album_id=None, audio_id=None):
+        calls.append(quality)
+        ks._v5_status = 3          # 付费单曲：换档位也没用
+        return ""
+
+    ks._v5_url = _fake_v5_pay
+    check("酷狗 _v5_any 付费单曲直接放弃", ks._v5_any("abc", {}, "320") or "", "")
+    check("酷狗 _v5_any 付费只请求 1 次不换档", len(calls), 1)
+
+    calls.clear()
+
+    def _fake_v5_ids(h, meta, quality="128", album_id=None, audio_id=None):
+        calls.append((quality, album_id, audio_id))
+        ks._v5_status = 0
+        if album_id == 0 and audio_id == 0:
+            return {"url": "http://x/b.flac", "ext": "flac", "br": 999000, "size": 0}
+        return ""
+
+    ks._v5_status = None          # 模拟 song_url 开头的复位（上一次测试留了 3）
+    ks._v5_url = _fake_v5_ids
+    r = ks._v5_any("abc", {"_album_id": 5, "_audio_id": 7}, "128")
+    check("酷狗 _v5_any 128 取不到用 0/0 兜底", (r or {}).get("ext"), "flac")
+    check("酷狗 _v5_any 兜底共 2 次请求", len(calls), 2)
+    check("酷狗 _v5_any 兜底第二次 album_id=0", calls[-1][1:], (0, 0))
+
+    # 源码级断言：song_url 已改为走 _v5_any（不能留旧的直接 _v5_url 调用链）
+    kpath = os.path.join(HERE, "nr", "sources", "kugou.py")
+    with open(kpath, "r", encoding="utf-8") as f:
+        src = f.read()
+    check_true("酷狗 song_url 走 _v5_any", src.count("_v5_any(") >= 3)
+    # 源码里不能再出现 need_ogg: 1（或任何 need_ogg 参数）
+    check_true("酷狗取流不再带 need_ogg 参数",
+               '"need_ogg"' not in src and "'need_ogg'" not in src)
+    check_true("酷狗 song_url 把映射后的档位传给 _v5_any", "_v5_any(h, meta, _q)" in src and "_v5_any(h2, meta2, _q)" in src)
+    check_true("酷狗 _v5_any 把档位传给 _v5_url", "self._v5_url(h, meta, quality=q)" in src)
+    check_true("酷狗 song_url 用 map_quality 映射档位", "map_quality(quality if quality is not None else self.default_quality)" in src)
+
+
 def test_skip_label():
     """跳过日志带歌名：有 meta 写「歌名 - 歌手 [id]」，取不到退回只写 id（v2.0 加）。"""
     import sync_radio as S
@@ -467,6 +793,568 @@ def test_skip_label():
     check("_skip_label 取不到退回 id", S._skip_label(_Bad(), "qq:abc"), "qq:abc")
 
 
+def test_panel_deps():
+    """面板实时入口缺依赖自动补装 + 人话提示 + 首启安装弹窗（v2.1.6 回归，2026-12-21）。"""
+    import panel
+    # 1) 缺依赖原文 → 人话提示（No module named 'xxx' 不再甩给玩家）
+    check("_dep_err_text ModuleNotFoundError", panel._dep_err_text(ModuleNotFoundError("No module named 'cryptography'")),
+          panel.DEP_ERR_TEXT)
+    check("_dep_err_text 普通 ImportError", panel._dep_err_text(ImportError("cannot import name 'x'")),
+          panel.DEP_ERR_TEXT)
+    check("_dep_err_text 字符串带 No module named",
+          panel._dep_err_text(RuntimeError("读取失败：No module named 'requests'")), panel.DEP_ERR_TEXT)
+    check("_dep_err_text 非依赖异常原样返回空", panel._dep_err_text(RuntimeError("未找到网易云客户端数据目录")), "")
+    check("DEP_ERR_TEXT 是人话", panel.DEP_ERR_TEXT, "缺少 Python 依赖，请点一键安装")
+    check_true("CORE_PKGS 含 requests / mutagen / cryptography / pillow",
+               set(panel.CORE_PKGS) == {"requests", "mutagen", "cryptography", "pillow"})
+
+    # 2) 实时入口：缺依赖时先补装（补装失败给人话，不再进到读 cookie / 歌单）
+    old_ensure = panel._ensure_core_deps
+    old_get = panel.A.get_account
+    old_ctx = panel._ctx
+    old_cookie = None
+    try:
+        panel._ensure_core_deps = lambda reason="": False
+        ok, msg = panel.login_client_cookie("netease")
+        check("复用客户端 缺依赖 → 补装失败给人话", (ok, msg), (False, panel.DEP_ERR_TEXT))
+        ok, msg = panel.login_start("netease")
+        check("扫码登录 缺依赖 → 补装失败给人话", (ok, msg), (False, panel.DEP_ERR_TEXT))
+        panel._ctx = lambda: ({}, {}, [], "", None, {}, "netease")
+        panel.A.get_account = lambda p: {"cookie": "x", "uid": 1}
+        out = panel.api_playlists(None)
+        check("读歌单 缺依赖 → 补装失败给人话", (out.get("error"), out.get("need_login")),
+              (panel.DEP_ERR_TEXT, False))
+        out = panel.api_playlist_songs("fav", None)
+        check("看歌单歌曲 缺依赖 → 补装失败给人话", out.get("error"), panel.DEP_ERR_TEXT)
+
+        # 3) 补装「成功」后若还抛 No module named（极端情况）→ 一样是人话，不是原文
+        panel._ensure_core_deps = lambda reason="": True
+        from nr import client_cookie as CC
+        old_cookie = CC.read_client_cookie_string
+
+        def _boom(*a, **k):
+            raise ModuleNotFoundError("No module named 'cryptography'")
+
+        CC.read_client_cookie_string = _boom
+        ok, msg = panel.login_client_cookie("netease")
+        check("复用客户端 仍缺依赖 → 人话提示", (ok, msg), (False, panel.DEP_ERR_TEXT))
+    finally:
+        panel._ensure_core_deps = old_ensure
+        panel.A.get_account = old_get
+        panel._ctx = old_ctx
+        if old_cookie is not None:
+            from nr import client_cookie as CC
+            CC.read_client_cookie_string = old_cookie
+
+    # 4) 面板源码：4 个实时入口都接了 _ensure_core_deps；首次启动安装弹窗 + 首启判断都在
+    ppath = os.path.join(HERE, "panel.py")
+    with open(ppath, "r", encoding="utf-8") as f:
+        src = f.read()
+    check_true("扫码登录入口接了 _ensure_core_deps",
+               "if not _ensure_core_deps(\"获取登录二维码\"):" in src)
+    check_true("复用客户端入口接了 _ensure_core_deps",
+               "if not _ensure_core_deps(\"复用本机网易云客户端\"):" in src)
+    check_true("读歌单入口接了 _ensure_core_deps", "if not _ensure_core_deps(\"读取歌单\"):" in src)
+    check_true("看歌单歌曲入口接了 _ensure_core_deps", "if not _ensure_core_deps(\"读取歌单歌曲\"):" in src)
+    check_true("首次启动安装弹窗 HTML 存在", 'id="install-modal"' in src and 'id="im-ok"' in src)
+    check_true("首启弹窗逻辑存在", "function maybeFirstRunPrompt()" in src and "maybeFirstRunPrompt();" in src)
+    check_true("首启弹窗已部署且依赖齐全不弹",
+               "if (ST.installed && ST.deps_ok) { FR_PROMPTED = true; return; }" in src)
+    check_true("首启弹窗主按钮触发 first-install", 'onclick="installPromptGo()"' in src and
+               'job("first-install")' in src)
+    check_true("首启弹窗遮罩 / Esc 可关闭",
+               'm.id === "install-modal"' in src and '$("#install-modal").classList.contains("on")' in src)
+
+
+# ---------------------------------------------------------------- 20. 酷狗双歌手错名（存量迁移）
+def test_repair_misnamed():
+    """酷狗双歌手错名（歌名=歌手串）：判定 + 存量迁移（v2.1.6，2026-12-22）。"""
+    import sync_radio as S
+    # 1) _is_misnamed 判定
+    check("错名 顿号 vs 斜杠（整串相等）",
+          S._is_misnamed({"title": "周杰伦、潘儿", "artists": "周杰伦 / 潘儿"}), True)
+    check("错名 双歌手顺序不同（成员集合相等）",
+          S._is_misnamed({"title": "Vicetone、Cozi Zuehlsdorff", "artists": "Cozi Zuehlsdorff / Vicetone"}), True)
+    check("错名 单歌手同名", S._is_misnamed({"title": "陈奕迅", "artists": "陈奕迅"}), True)
+    check("不算错名 歌名是一位歌手 + 另一位（零一九零贰 / DJ名龙）",
+          S._is_misnamed({"title": "零一九零贰", "artists": "零一九零贰 / DJ名龙"}), False)
+    check("不算错名 正常歌", S._is_misnamed({"title": "晴天", "artists": "周杰伦"}), False)
+    check("不算错名 空歌名", S._is_misnamed({"title": "", "artists": "A"}), False)
+    check("不算错名 空歌手", S._is_misnamed({"title": "A", "artists": ""}), False)
+    check("不算错名 纯音乐", S._is_misnamed({"title": "Senbonzakura (千本樱)(纯音乐)", "artists": "Lindsey Stirling"}), False)
+    check("不算错名 成员不完全一致", S._is_misnamed({"title": "A、B", "artists": "A / B / C"}), False)
+    check("不算错名 feat 混写", S._is_misnamed({"title": "A feat. B", "artists": "A"}), False)
+    check("_artist_members 分隔符归一", S._artist_members("A / B、C，D&D＆"), {"a", "b", "c", "d"})
+    check("_name_key 去标点空白", S._name_key(" 周杰伦、潘儿 "), "周杰伦潘儿")
+
+    tmp = tempfile.mkdtemp(prefix="nr_misname_")
+    old_state_path = S.STATE_PATH
+    old_write_tags = S.write_tags
+    old_read_only = S.READ_ONLY
+    tags_calls = []
+    S.STATE_PATH = os.path.join(tmp, ".radio_state.json")
+    S.READ_ONLY = False
+    S.write_tags = lambda path, ext, meta: tags_calls.append((os.path.basename(path), ext, dict(meta)))
+
+    class _Log:
+        def __init__(self):
+            self.lines = []
+        def info(self, *a, **k):
+            self.lines.append((a[0] % a[1:]) if len(a) > 1 else str(a[0]))
+
+    try:
+        primary = os.path.join(tmp, "runner", "plugins", "gta6-custom-radio", "music")
+        extra = os.path.join(tmp, "runner2", "plugins", "gta6-custom-radio", "music")
+        os.makedirs(primary)
+        os.makedirs(extra)
+        for fn in ("周杰伦、潘儿 - 周杰伦、潘儿.mp3", "A、B - A、B.mp3", "C、D - C、D.mp3",
+                   "E、F - E、F.mp3"):
+            open(os.path.join(primary, fn), "wb").write(b"ID3" + b"\x00" * 32)
+        open(os.path.join(extra, "周杰伦、潘儿 - 周杰伦、潘儿.mp3"), "wb").write(b"ID3" + b"\x00" * 32)
+
+        class _Src:
+            def __init__(self):
+                self._meta_cache = {
+                    "aaaa1111": {"name": "犯贱", "artists": "周杰伦 / 潘儿", "album": "专辑X"},
+                    "eeee5555": {"name": "正确歌名", "artists": "G / H", "album": ""},
+                    "ffff6666": {"name": "I、J", "artists": "I / J", "album": ""},
+                    "8888wxyz": {"name": "歌X", "artists": "O / P", "album": ""},
+                }
+                self.search_calls = []
+            def song_meta(self, sid):
+                raise RuntimeError("酷狗旧接口不认这个 hash")
+            def search(self, kw, page=1, limit=20):
+                self.search_calls.append(kw)
+                return [{"id": "kg:dddd9999", "name": "别的歌", "artists": "别人"},
+                        {"id": "kg:bbbb2222", "name": "合唱歌", "artists": "A / B"}]
+
+        src = _Src()
+        # 2) dry_run：只打日志不改文件 / 不写 state
+        st_dry = {"tracks": {"kg:aaaa1111": {
+            "file": "周杰伦、潘儿 - 周杰伦、潘儿.mp3", "ext": "mp3",
+            "title": "周杰伦、潘儿", "artists": "周杰伦 / 潘儿", "ts": 1}}}
+        n = S.repair_misnamed_tracks(st_dry, [primary, extra], _Log(), src=src, dry_run=True)
+        check("错名 dry_run 计数 1", n, 1)
+        check_true("错名 dry_run 不改文件名", os.path.exists(os.path.join(primary, "周杰伦、潘儿 - 周杰伦、潘儿.mp3"))
+                   and not os.path.exists(os.path.join(primary, "犯贱 - 周杰伦、潘儿.mp3")))
+        check("错名 dry_run 不改 state title", st_dry["tracks"]["kg:aaaa1111"]["title"], "周杰伦、潘儿")
+        check("错名 dry_run 不写 state 文件", os.path.exists(S.STATE_PATH), False)
+        check("错名 dry_run 不写标签", len(tags_calls), 0)
+
+        # 3) 正常跑：改名 / 搜歌手串按 hash 认回 / 跳过不猜 / 改标签 / 同名冲突加 (sid) 后缀
+        open(os.path.join(primary, "正确歌名 - G、H.mp3"), "wb").write(b"ID3" + b"\x00" * 32)
+        open(os.path.join(primary, "I、J - I、J.mp3"), "wb").write(b"ID3" + b"\x00" * 32)
+        open(os.path.join(primary, "O、P - O、P.mp3"), "wb").write(b"ID3" + b"\x00" * 32)
+        open(os.path.join(primary, "歌X - O、P.mp3"), "wb").write(b"ID3" + b"\x00" * 32)   # 冲突占位
+        state = {"tracks": {
+            "kg:aaaa1111": {"file": "周杰伦、潘儿 - 周杰伦、潘儿.mp3", "ext": "mp3",
+                            "title": "周杰伦、潘儿", "artists": "周杰伦 / 潘儿", "ts": 1},
+            "kg:bbbb2222": {"file": "A、B - A、B.mp3", "ext": "mp3",
+                            "title": "A、B", "artists": "A / B", "ts": 2},
+            "kg:cccc3333": {"file": "C、D - C、D.mp3", "ext": "mp3",
+                            "title": "C、D", "artists": "C / D", "ts": 3},
+            "kg:dddd4444": {"file": "E、F - E、F.mp3", "ext": "mp3",
+                            "title": "E、F", "artists": "E / F", "ts": 4},
+            "kg:eeee5555": {"file": "正确歌名 - G、H.mp3", "ext": "mp3",
+                            "title": "G、H", "artists": "G / H", "ts": 5},
+            "kg:ffff6666": {"file": "I、J - I、J.mp3", "ext": "mp3",
+                            "title": "I、J", "artists": "I / J", "ts": 6},
+            "kg:8888wxyz": {"file": "O、P - O、P.mp3", "ext": "mp3",
+                            "title": "O、P", "artists": "O / P", "ts": 7},
+            "kg:7777abcd": {"file": "M、N - M、N.mp3", "ext": "mp3",
+                            "title": "M、N", "artists": "M / N", "ts": 8},       # 盘上没有 → 不参与
+            "12345": {"file": "K、L - K、L.mp3", "ext": "mp3",
+                      "title": "K、L", "artists": "K / L", "ts": 9},            # 网易云 → 不参与
+        }, "seen": []}
+        log = _Log()
+        n = S.repair_misnamed_tracks(state, [primary, extra], log, src=src)
+        check("错名修复计数（改名 2 + 改标签 1 + 冲突改名 1）", n, 4)
+        check("错名 歌单行改名", state["tracks"]["kg:aaaa1111"]["file"], "犯贱 - 周杰伦、潘儿.mp3")
+        check("错名 歌单行 title", state["tracks"]["kg:aaaa1111"]["title"], "犯贱")
+        check("错名 歌单行 artists", state["tracks"]["kg:aaaa1111"]["artists"], "周杰伦 / 潘儿")
+        check_true("错名 主目录旧文件已改名", not os.path.exists(os.path.join(primary, "周杰伦、潘儿 - 周杰伦、潘儿.mp3"))
+                   and os.path.exists(os.path.join(primary, "犯贱 - 周杰伦、潘儿.mp3")))
+        check_true("错名 副目录同步改名", not os.path.exists(os.path.join(extra, "周杰伦、潘儿 - 周杰伦、潘儿.mp3"))
+                   and os.path.exists(os.path.join(extra, "犯贱 - 周杰伦、潘儿.mp3")))
+        check_true("错名 改名后写标签（新文件名 + 正确歌名）",
+                   any(c[0] == "犯贱 - 周杰伦、潘儿.mp3" and c[2].get("name") == "犯贱" and c[2].get("artists") == "周杰伦 / 潘儿"
+                       for c in tags_calls))
+        check("错名 搜歌手串按 hash 认回", state["tracks"]["kg:bbbb2222"]["title"], "合唱歌")
+        check("错名 搜歌手串认回后的文件名", state["tracks"]["kg:bbbb2222"]["file"], "合唱歌 - A、B.mp3")
+        check_true("错名 搜歌手串用的是歌手串关键词", "A / B" in src.search_calls)
+        check("错名 搜不到同 hash → 跳过不动", state["tracks"]["kg:cccc3333"]["title"], "C、D")
+        check_true("错名 搜不到同 hash 文件保留", os.path.exists(os.path.join(primary, "C、D - C、D.mp3")))
+        check("错名 搜索只认同 hash（dddd9999 不顶替）", state["tracks"]["kg:dddd4444"]["title"], "E、F")
+        check("错名 同文件名（旧名已对）只改标签", state["tracks"]["kg:eeee5555"]["title"], "正确歌名")
+        check_true("错名 同文件名不改文件",
+                   os.path.exists(os.path.join(primary, "正确歌名 - G、H.mp3")))
+        check("错名 查到的还是歌手串 → 跳过不猜", state["tracks"]["kg:ffff6666"]["title"], "I、J")
+        check("错名 新文件名撞车加 (sid) 后缀", state["tracks"]["kg:8888wxyz"]["file"], "歌X - O、P (wxyz).mp3")
+        check("错名 非酷狗不参与", state["tracks"]["12345"]["title"], "K、L")
+        check("错名 文件不在盘上的不参与", state["tracks"]["kg:7777abcd"]["title"], "M、N")
+        check_true("错名 修复后存盘 state", os.path.exists(S.STATE_PATH))
+        with open(S.STATE_PATH, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        check("错名 存盘 state 里 title 已更新", saved["tracks"]["kg:aaaa1111"]["title"], "犯贱")
+        check_true("错名 日志有完成行", any("错名修复完成" in x for x in log.lines))
+        # 4) 幂等：再跑一遍 0 首；全修完 0 首
+        check("错名 幂等（第二次 0 首）", S.repair_misnamed_tracks(state, [primary, extra], _Log(), src=src), 0)
+        # 5) src=None：不猜，跳过并记日志
+        open(os.path.join(primary, "Z、Z - Z、Z.mp3"), "wb").write(b"ID3" + b"\x00" * 32)
+        st_none = {"tracks": {"kg:zzzz0000": {"file": "Z、Z - Z、Z.mp3", "ext": "mp3",
+                                              "title": "Z、Z", "artists": "Z / Z", "ts": 1}}}
+        log2 = _Log()
+        check("错名 src=None 跳过 0 首", S.repair_misnamed_tracks(st_none, [primary], log2, src=None), 0)
+        check_true("错名 src=None 日志写明原因", any("没有音源句柄" in x for x in log2.lines))
+        # 6) 空 state 直接 0
+        check("错名 空 state 返回 0", S.repair_misnamed_tracks({"tracks": {}}, [primary], _Log(), src=src), 0)
+    finally:
+        S.write_tags = old_write_tags
+        S.STATE_PATH = old_state_path
+        S.READ_ONLY = old_read_only
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 7) sync_radio 源码：调用点位置 + 固定酷狗源 + 歌词预生成逐行透传（不再 --quiet）
+    spath = os.path.join(HERE, "sync_radio.py")
+    with open(spath, "r", encoding="utf-8") as f:
+        ssrc = f.read()
+    check_true("sync_radio 有 _repair_names 闭包", "def _repair_names():" in ssrc)
+    check_true("sync_radio 错名修复固定用酷狗源", 'get_source("kugou", _kcookie)' in ssrc)
+    i_ly = ssrc.index("if args.lyrics_only:")
+    seg_ly = ssrc[i_ly:ssrc.index("return 0", i_ly)]
+    check_true("--lyrics-only 先修错名再跑歌词预生成",
+               "_repair_names()" in seg_ly and seg_ly.index("_repair_names()") < seg_ly.index("_run_lyrics_pregen"))
+    i_rb = ssrc.index("repair_bad_format_tracks(state, dirs, log, quality=_q, dry_run=args.dry_run)")
+    i_rn = ssrc.index("_repair_names()", i_rb)
+    i_full = ssrc.index("没有要补的歌，跳过同步。")
+    check_true("错名修复在格式修复之后、池满提前返回之前", i_rb < i_rn < i_full)
+    body_lp = ssrc[ssrc.index("def _run_lyrics_pregen("):ssrc.index("# ---------------------------------------------------------------------- 目标目录")]
+    check_true("_run_lyrics_pregen 不再给歌词脚本传 --quiet", '"--quiet"' not in body_lp and "'--quiet'" not in body_lp)
+    check_true("_run_lyrics_pregen 逐行透传歌词输出", 'log.info("  %s", ln.strip())' in body_lp)
+
+
+# ---------------------------------------------------------------- 21. 面板日志 / 导出 / 引导（v2.1.6）
+def test_panel_logs():
+    """panel.log 统一落盘 + 任务输出清除 + 日志导出 + 客户端登录失败人话提示（v2.1.6，2026-12-22）。"""
+    import re
+    import panel
+    tmp = tempfile.mkdtemp(prefix="nr_plog_")
+    old_env = os.environ.get("NR_ACCOUNTS_DIR")
+    os.environ["NR_ACCOUNTS_DIR"] = tmp
+    old_job = dict(panel.JOB)
+    old_job_lines = list(panel.JOB["lines"])
+    old_oplog = list(panel.OPLOG)
+    old_deps = panel._ensure_core_deps
+    from nr import client_cookie as CC
+    old_read = CC.read_client_cookie_string
+    try:
+        # 1) panel.log 位置 + 行格式
+        check("panel.log 跟着 accounts 目录走（AppData/NetEaseRadio）", panel._panel_log_path(), os.path.join(tmp, "panel.log"))
+        panel._plog_write("测试", "第一行")
+        with open(os.path.join(tmp, "panel.log"), "r", encoding="utf-8") as f:
+            txt = f.read()
+        check_true("panel.log 行格式 YYYY-MM-DD HH:MM:SS [类别] 内容",
+                   re.search(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[测试\] 第一行$", txt.strip(), re.M) is not None)
+        panel._plog_write("测试", "跨行\r\n第二段")
+        with open(os.path.join(tmp, "panel.log"), "r", encoding="utf-8") as f:
+            txt2 = f.read()
+        check_true("_plog_write 把 CRLF 归一成 \n", "[测试] 跨行\n第二段" in txt2)
+
+        # 2) oplog 同时进内存 + 落盘 [操作]
+        line = panel.oplog("删除歌曲 晴天")
+        check_true("oplog 返回 HH:MM:SS [操作] 文本", re.match(r"^\d{2}:\d{2}:\d{2} \[操作\] 删除歌曲 晴天$", line) is not None)
+        check_true("oplog 末尾在 OPLOG", panel.OPLOG[-1].endswith("[操作] 删除歌曲 晴天"))
+        with open(os.path.join(tmp, "panel.log"), "r", encoding="utf-8") as f:
+            txt = f.read()
+        check_true("oplog 同时落盘 panel.log", "[操作] 删除歌曲 晴天" in txt)
+        snap = panel.oplog_snapshot()
+        snap.append("x")
+        check_true("oplog_snapshot 返回副本", "x" not in panel.OPLOG)
+
+        # 3) 前端异常落盘 [脚本]
+        check("api_clientlog 返回 True", panel.api_clientlog({"msg": "boom", "where": "#jobs"}), True)
+        panel.api_clientlog({"msg": "  "})
+        with open(os.path.join(tmp, "panel.log"), "r", encoding="utf-8") as f:
+            txt = f.read()
+        check_true("api_clientlog 写 [脚本] 带位置", "[脚本] boom（#jobs）" in txt)
+        check_true("api_clientlog 空 msg 不写", "[脚本] " in txt and "[脚本] \n" not in txt)
+
+        # 4) clear_job_lines：清内存任务输出 + OPLOG，并记 [任务]
+        panel.JOB["lines"] = ["旧任务行1", "旧任务行2"]
+        panel.JOB["done"] = True
+        panel.JOB["name"] = "歌词预生成"
+        panel.OPLOG[:] = ["12:00:00 [操作] x"]
+        check("clear_job_lines 返回 True", panel.clear_job_lines(), True)
+        check("clear_job_lines 清空 JOB lines", panel.JOB["lines"], [])
+        check("clear_job_lines 清空 OPLOG", panel.OPLOG, [])
+        with open(os.path.join(tmp, "panel.log"), "r", encoding="utf-8") as f:
+            txt = f.read()
+        check_true("clear_job_lines 记 [任务] 已清除任务输出", "[任务] 已清除任务输出（歌词预生成）" in txt)
+
+        # 5) 客户端 cookie 失败人话提示
+        m1 = panel._client_cookie_error_text(RuntimeError("未找到网易云客户端数据目录：C://Users//x//webapp91x64"), "C://Users//x")
+        check_true("_client_cookie_error_text 未找到目录 → 人话 + 检查路径", "没找到本机网易云音乐 PC 客户端的数据目录" in m1 and "C://Users//x" in m1)
+        m1b = panel._client_cookie_error_text(RuntimeError("未找到网易云客户端数据目录"))
+        check_true("_client_cookie_error_text 无路径时不带「检查过」", "检查过" not in m1b)
+        m2 = panel._client_cookie_error_text(RuntimeError("客户端 Cookie 里没有 MUSIC_U"))
+        check_true("_client_cookie_error_text 没登录 → 人话", "还没登录" in m2)
+        m3 = panel._client_cookie_error_text(RuntimeError("DPAPI 解密失败"))
+        check_true("_client_cookie_error_text DPAPI → 人话", "解不开" in m3)
+        check("_client_cookie_error_text 其他异常返回空", panel._client_cookie_error_text(RuntimeError("other")), "")
+        st = panel.client_cookie_status()
+        check_true("client_cookie_status 结构", set(["dir", "root", "exists", "found"]).issubset(set(st.keys()))
+                   and isinstance(st["exists"], bool) and isinstance(st["found"], bool))
+        panel._ensure_core_deps = lambda reason="": True
+
+        def _boom(*a, **k):
+            raise RuntimeError("未找到网易云客户端数据目录：C://Users//x//webapp91x64")
+
+        CC.read_client_cookie_string = _boom
+        ok, msg = panel.login_client_cookie("netease")
+        check("复用客户端失败 → ok False", ok, False)
+        check_true("复用客户端失败提示是人话", "没找到本机网易云音乐 PC 客户端的数据目录" in msg)
+        with open(os.path.join(tmp, "panel.log"), "r", encoding="utf-8") as f:
+            txt = f.read()
+        check_true("复用客户端失败写 [客户端] 日志", "[客户端] 复用本机网易云客户端失败" in txt)
+        ok2, msg2 = panel.login_client_cookie("qq")
+        check("复用客户端只支持网易云", (ok2, msg2), (False, "只有网易云音乐支持复用本机客户端登录"))
+
+        # 6) LOG_FILES / log_path / _export_window_lines
+        check("LOG_FILES 四类日志", panel.LOG_FILES, ("panel.log", "sync_radio.log", "lyrics_pregen.log", "vise.log"))
+        check("log_path sync_radio.log 在 tools/", panel.log_path("sync_radio.log"), os.path.join(HERE, "sync_radio.log"))
+        try:
+            panel.log_path("nope.log")
+            check("log_path 未知日志抛 ValueError", "no raise", "ValueError")
+        except ValueError:
+            check("log_path 未知日志抛 ValueError", "ValueError", "ValueError")
+        r1 = os.path.join(tmp, "r1")
+        r2 = os.path.join(tmp, "r2")
+        os.makedirs(r1)
+        os.makedirs(r2)
+        old_runners = panel._runners
+        panel._runners = lambda: [r1, r2]
+        check("log_path vise 无文件 → 首个 runner", panel.log_path("vise.log"), os.path.join(r1, "vise.log"))
+        with open(os.path.join(r2, "vise.log"), "w", encoding="utf-8") as f:
+            f.write("[INFO] x\n")
+        check("log_path vise 取有文件的 runner", panel.log_path("vise.log"), os.path.join(r2, "vise.log"))
+        panel._runners = lambda: []
+        check("log_path vise 没 runner → 空串", panel.log_path("vise.log"), "")
+        panel._runners = old_runners
+
+        win = os.path.join(tmp, "win")
+        os.makedirs(win)
+        wpl = os.path.join(win, "panel.log")
+        with open(wpl, "w", encoding="utf-8") as f:
+            f.write("\n".join([
+                "2026-01-01 00:00:00 [启动] 面板 v2 启动",
+                "2026-01-01 00:00:01 [操作] 旧操作",
+                "2026-01-01 00:00:02 [任务] 开始：歌词",
+                "2026-01-01 00:00:03 [任务]   行A",
+                "2026-01-01 00:00:04 [任务] 已清除任务输出（歌词）",
+                "2026-01-01 00:00:05 [操作] 新操作",
+            ]) + "\n")
+        seg = panel._export_window_lines(wpl)
+        check_true("导出窗口 panel.log 从最近 清除/开始 截起", "[操作] 新操作" in seg and "[任务] 开始：歌词" not in seg and "[启动]" not in seg)
+        wlp = os.path.join(win, "lyrics_pregen.log")
+        rows = ["2020-01-01 00:00:%02d [旧] 第%d行" % (i, i) for i in range(10)]
+        import time as _t
+        rows.append(_t.strftime("%Y-%m-%d %H:%M:%S") + " [新] 最近一行")
+        with open(wlp, "w", encoding="utf-8") as f:
+            f.write("\n".join(rows) + "\n")
+        seg2 = panel._export_window_lines(wlp)
+        check_true("导出窗口 lyrics_pregen.log 只留最近 2 小时", "[新] 最近一行" in seg2 and "2020-01-01 00:00:00" not in seg2)
+        wnp = os.path.join(win, "lyrics_pregen_nt.log")
+        with open(os.path.join(win, "lyrics_pregen_nots.log"), "w", encoding="utf-8") as f:
+            f.write("a\nb\nc\nd\n")
+        seg3 = panel._export_window_lines(os.path.join(win, "lyrics_pregen_nots.log"), max_lines=2)
+        check("导出窗口 无时间戳日志取最后 N 行", seg3, "c\nd")
+        wsync = os.path.join(win, "sync_radio.log")
+        with open(wsync, "w", encoding="utf-8") as f:
+            f.write("00:01 x\n00:02 y\n")
+        check("导出窗口 其他日志取全文", panel._export_window_lines(wsync), "00:01 x\n00:02 y")
+
+        # 7) api_log_export：写到 桌面（E:/ 不存在时）→ 报告内容齐全
+        old_panel_log_path = panel._panel_log_path
+        old_ctx = panel._ctx
+        old_runners2 = panel._runners
+        old_expanduser = os.path.expanduser
+        old_isdir = os.path.isdir
+        home = os.path.join(tmp, "home")
+        os.makedirs(os.path.join(home, "Desktop"))
+        panel._panel_log_path = lambda: os.path.join(tmp, "panel.log")
+        panel._ctx = lambda: ({}, {}, [], os.path.join(tmp, "music"), None, {}, "netease")
+        panel._runners = lambda: []
+        os.path.expanduser = lambda p0: home if p0 == "~" else old_expanduser(p0)
+
+        def _fake_isdir(p0, *a, **k):
+            # os.path.isdir 在 py3.8+ 可能带 dir_fd 等参数，必须 *a/**k 接住；
+            # E 盘存在时 api_log_export 会优先写 E:\GTA6导出 —— 这里强制它走桌面分支
+            if str(p0).replace("/", "\\").rstrip("\\") == "E:":
+                return False
+            return old_isdir(p0, *a, **k)
+        os.path.isdir = _fake_isdir
+        try:
+            panel.JOB["id"] = 77
+            panel.JOB["name"] = "歌词预生成"
+            panel.JOB["done"] = True
+            panel.JOB["running"] = False
+            panel.JOB["code"] = 0
+            panel.JOB["lines"] = ["后端任务行1", "后端任务行2"]
+            r = panel.api_log_export({"lines": ["UI行1", "UI行2"], "ops": ["12:00:00 [操作] 测试操作"]})
+            check("导出 ok", r.get("ok"), True)
+            check_true("导出保存到桌面", r.get("path") == os.path.join(home, "Desktop", r.get("name") or ""))
+            check_true("导出文件名 任务输出_时间戳.txt", (r.get("name") or "").startswith("任务输出_") and (r.get("name") or "").endswith(".txt"))
+            check("导出行数", r.get("lines"), 2)
+            raw = open(r["path"], "rb").read()
+            check_true("导出文件是 CRLF", b"\r\n" in raw)
+            rep = raw.decode("utf-8")
+            for sec in ("【任务输出】", "【操作记录】", "【panel.log】", "【sync_radio.log】", "【lyrics_pregen.log】", "【vise.log】"):
+                check_true("导出含 " + sec, sec in rep)
+            check_true("导出含前端任务行", "UI行1" in rep and "UI行2" in rep)
+            check_true("导出含操作记录", "12:00:00 [操作] 测试操作" in rep)
+            # panel.log 按最近边界（清除任务输出）截段 —— 边界之前的旧操作有意不导出
+            check_true("导出含 panel.log 边界行", "[任务] 已清除任务输出（歌词预生成）" in rep)
+            check_true("导出不含边界前的旧操作", "[操作] 删除歌曲 晴天" not in rep)
+            check_true("导出头部写最近一次任务", "最近一次任务：歌词预生成" in rep and "已完成（退出码 0）" in rep)
+            with open(os.path.join(tmp, "panel.log"), "r", encoding="utf-8") as f:
+                ptxt = f.read()
+            check_true("导出写 [导出] 日志", "[导出] 已导出任务输出：" in ptxt)
+            # 不传 lines/ops → 用后端任务输出与 OPLOG
+            r2 = panel.api_log_export({})
+            check("导出（无前端行）用后端任务行", r2.get("lines"), 2)
+            rep2 = open(r2["path"], "rb").read().decode("utf-8")
+            check_true("导出（无前端行）含后端任务行", "后端任务行1" in rep2)
+        finally:
+            panel._panel_log_path = old_panel_log_path
+            panel._ctx = old_ctx
+            panel._runners = old_runners2
+            os.path.expanduser = old_expanduser
+            os.path.isdir = old_isdir
+    finally:
+        panel._ensure_core_deps = old_deps
+        CC.read_client_cookie_string = old_read
+        panel.JOB.clear()
+        panel.JOB.update(old_job)
+        panel.JOB["lines"] = old_job_lines
+        panel.OPLOG[:] = old_oplog
+        if old_env is None:
+            os.environ.pop("NR_ACCOUNTS_DIR", None)
+        else:
+            os.environ["NR_ACCOUNTS_DIR"] = old_env
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_panel_guide_and_bugfix_src():
+    """面板源码：首启引导弹窗链（登录→导入歌单）+ 任务输出两按钮 + 400/409 不再误报 [异常]（v2.1.6）。"""
+    ppath = os.path.join(HERE, "panel.py")
+    with open(ppath, "r", encoding="utf-8") as f:
+        src = f.read()
+    # 不再误报：api() 对 400/409 只 throw，不 reportBug；reportBug 带时间戳且落盘
+    check_true("api() 标 err._reported 避免 unhandledrejection 重复记", "err._reported = true;" in src)
+    check_true("api() 仅非 400/409 才 reportBug",
+               "if (!(r.status === 400 || r.status === 409)) {" in src and 'reportBug("接口 " + path + " 出错：" + msg);' in src)
+    check_true("reportBug 带 HH:MM:SS 时间戳", 'const line = _hhmmss() + " [异常] " + text;' in src)
+    check_true("reportBug 落盘 /api/clientlog", 'fetch("/api/clientlog", {method: "POST"' in src)
+    check_true("appendJobLog 用 JOB_LOG_LINES 判空（不被全 dim 行误判）", "const empty = JOB_LOG_LINES.length === 0;" in src)
+    # 任务输出两个小按钮 + 接口
+    check_true("任务输出页有 清除输出 / 导出日志 按钮",
+               'id="job-clear-btn"' in src and 'onclick="clearJobOutput()"' in src
+               and 'id="job-export-btn"' in src and 'onclick="exportJobLog()"' in src)
+    check_true("clearJobOutput 调 /api/job/clear 并清本地缓存",
+               "async function clearJobOutput()" in src and 'api("/api/job/clear"' in src
+               and "JOB_LOG_LINES.length = 0; OPS_LINES.length = 0; LOCAL_LINES.length = 0;" in src)
+    check_true("exportJobLog 调 /api/log/export",
+               "async function exportJobLog()" in src and 'api("/api/log/export"' in src)
+    # 首次使用引导弹窗链
+    check_true("引导弹窗 HTML 存在", 'id="guide-modal"' in src and 'id="gd-ok"' in src and 'id="gd-later"' in src)
+    check_true("引导函数齐全",
+               all(k in src for k in ("function maybeGuide(kind)", "function _openGuide(kind)",
+                                      "function closeGuide()", "function guideGo()",
+                                      "function _guideMark(k)", "function _guideKey(k)")))
+    check_true("引导只弹一次（noask guide_login / guide_pool 持久化）",
+               "guide_login" in src and "guide_pool" in src and "UI_NOASK[key] = 1;" in src and "saveUi({noask: UI_NOASK})" in src)
+    check_true("refresh() 末尾调首启 + 登录引导", 'maybeFirstRunPrompt();\n  maybeGuide("login");' in src)
+    check_true("登录成功（客户端/扫码）后提醒导入歌单", src.count('maybeGuide("pool");') >= 3)
+    check_true("引导按钮：去登录/去歌曲池 跳对应页",
+               'go("settings", "accounts");' in src and 'go("pool");' in src)
+    check_true("引导遮罩 / Esc 可关", 'else if (m.id === "guide-modal") closeGuide();' in src
+               and '$("#guide-modal").classList.contains("on")' in src)
+    check_true("已有账号 / 池里已有歌 → 不再弹并记 noask", "if (_guideLoggedIn()) {" in src and "if (n > 0) { if (!GUIDE_SEEN.pool)" in src)
+    # 后端路由
+    check_true("POST /api/job/clear + /api/log/export + /api/clientlog",
+               'path == "/api/job/clear"' in src and 'path == "/api/log/export"' in src and 'path == "/api/clientlog"' in src)
+    check_true("GET /api/client-cookie + /api/detail", 'path == "/api/client-cookie"' in src and 'path == "/api/detail"' in src)
+    check_true("/api/job/start 业务拒绝带 code（bad_request / busy）", '"code": "bad_request"' in src and '"code": "" if ok else "busy"' in src)
+    check_true("日志弹窗 4 类日志（含 panel.log / vise.log）",
+               '<option value="panel.log">' in src and '<option value="vise.log">' in src)
+
+
+def test_luau_oplog_src():
+    """游戏内操作日志（v2.1.6）：4 个 luau 每条操作都带 [HH:MM:SS] 写 vise.log（不再只记首次）。"""
+    d = os.path.join(HERE, "..", "mod", "scripts")
+
+    def _rd(name):
+        raw = open(os.path.join(d, name), "rb").read()
+        return raw.decode("utf-8"), raw
+
+    pc, pc_raw = _rd("radio_pc.luau")
+    pad, pad_raw = _rd("radio_pad_all.luau")
+    pl, pl_raw = _rd("netease_playlist.luau")
+    ly, ly_raw = _rd("netease_lyrics.luau")
+    for nm, s in (("radio_pc", pc), ("radio_pad_all", pad), ("netease_playlist", pl), ("netease_lyrics", ly)):
+        check_true(nm + " 日志自带时刻（vise.time.date %H:%M:%S）", 'pcall(vise.time.date, "%H:%M:%S")' in s)
+        check_true(nm + " 按 UTF-8 边界截断（clip_bytes 防 256B 上限）",
+                   "local function clip_bytes(s, maxb)" in s and "0xC0" in s and "220" in s)
+        check_true(nm + " 统一 log_op 出口", "local function log_op(" in s)
+        check_true(nm + " 主日志只经 log_op 一处直接 pcall(vise.log, clip_bytes(",
+                   s.count("pcall(vise.log, clip_bytes(") == 1)
+    check_true("radio_pc 音量：节流 + 松开才补记最终档", "elseif not (up or dn) then" in pc and "vol_pending" in pc
+               and "vol_log_last = vol_pending" in pc)
+    check_true("radio_pc 每次按键都记（NEXT/PREV/SOURCE/PAUSE + 音量）",
+               'log_op("key", string.format("NEXT_TRACK' in pc and 'log_op("key", string.format("PREV_TRACK' in pc
+               and 'log_op("key", string.format("%s%s -> %d%%' in pc and 'log_op("key", string.format("VOL -> %d%%' in pc)
+    check_true("radio_pc 切台记 station + 启动记 ready", 'log_op("station"' in pc and 'log_op("ready"' in pc)
+    check_true("radio_pad 每次 X/B 与十字键音量都记",
+               'log_op("key", "SKIP_RADIO_FORWARD ok=' in pad
+               and 'log_op("key", string.format("VOLUME %s -> %.1f"' in pad
+               and 'log_op("key", string.format("VOLUME %s ignored' in pad)
+    check_true("playlist 开关 / 切 tab / 翻页 / 点播都记",
+               all(k in pl for k in ("tab_state", 'log_op("START -> "', 'log_op("F7 -> "',
+                                     'log_op("tab -> "', "page %s -> %d/%d", "play_request -> ",
+                                     "play refused: no filename")))
+    check_true("lyrics 开关 / 调整模式 / 每档节流 + 松手补记",
+               all(k in ly for k in ("log_cfg_step", "flush_cfg_step", 'log_op("toggle"',
+                                     'log_op("adjust"', 'log_op("next"', 'log_op("song"',
+                                     'log_op("station"', 'log_op("time"')))
+    check_true("lyrics 调整模式各退出分支都 flush 最终档", ly.count('flush_cfg_step("adjust")') >= 5)
+    check_true("luau 行尾都是 LF（.gitattributes * -text，不改换行）",
+               b"\r\n" not in pc_raw and b"\r\n" not in pad_raw and b"\r\n" not in pl_raw and b"\r\n" not in ly_raw)
+
+
+# ---------------------------------------------------------------- 22. 歌词预生成汇总口径（244 vs 215）
+def test_lyrics_summary():
+    """歌词预生成最后一行汇总的口径：歌曲池 N 首 → 歌词库 M 首（有歌词 / 暂无歌词占位）+ 没进库等（v2.1.6）。"""
+    import lyrics_pregen as L
+    s = L.format_summary({"pool": 244, "songs": 215, "with_lyrics": 212, "rendered": 4, "reused": 9,
+                          "missing": [{"title": "纯音乐"}], "alt": [{"title": "x"}], "skipped": [{"title": "y"}]}, 3.24)
+    check_true("汇总写清 歌曲池 → 歌词库", "歌曲池 244 首 → 歌词库 215 首" in s)
+    check_true("汇总写清 有歌词 + 暂无歌词占位", "212 首有歌词" in s and "3 首暂无歌词占位" in s)
+    check_true("汇总写清 获取失败没进库", "1 首获取失败没进歌词库" in s)
+    check_true("汇总写清 其他版本（可能有差异）", "1 首歌词来自其他版本（可能有差异）" in s)
+    check_true("汇总写清 未找到歌词", "1 首未找到歌词" in s)
+    check_true("汇总带用时", "用时 3.2 秒" in s)
+    s2 = L.format_summary({"pool": 10, "songs": 10, "with_lyrics": 10, "rendered": 0, "reused": 0})
+    check_true("池子全部进库时不写箭头", "→" not in s2 and "歌曲池 10 首，歌词库 10 首" in s2)
+    s3 = L.format_summary({"pool": 0, "songs": 6, "with_lyrics": 6})
+    check_true("pool 缺失时退回用 songs", "歌曲池 6 首，歌词库 6 首" in s3)
+    lpath = os.path.join(HERE, "lyrics_pregen.py")
+    with open(lpath, "r", encoding="utf-8") as f:
+        lsrc = f.read()
+    check_true("pregen 返回 pool（歌曲池总数）", '"pool": n_items,' in lsrc)
+    check_true("获取失败不再记进 missing（它是没进库 skipped）", '"why": "歌词接口获取失败（下次预生成会重试）"' not in lsrc)
+    check_true("main 用 format_summary 输出最后一行", "tail = format_summary(res, time.time() - t0)" in lsrc)
+
+
 def _kind_of(fn):
     """调用 fn，返回它抛出的 SourceError.kind（没抛返回 None）。"""
     from nr.sources.base import err_kind
@@ -486,12 +1374,22 @@ def main():
     test_accounts()
     test_pool_resolution()
     test_lyrics_parse()
+    test_lyrics_karaoke()
     test_state_reconcile()
     test_remove_tracks()
     test_wipe_pool()
     test_plan_all_expand()
     test_provider_of_key()
+    test_audio_sniff()
+    test_repair_bad_format()
+    test_kugou_quality()
     test_skip_label()
+    test_panel_deps()
+    test_repair_misnamed()
+    test_panel_logs()
+    test_panel_guide_and_bugfix_src()
+    test_luau_oplog_src()
+    test_lyrics_summary()
     print()
     if FAILS:
         print("%d 项失败：" % len(FAILS))

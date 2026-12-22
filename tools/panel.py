@@ -52,7 +52,7 @@ from nr.sources import (  # noqa: E402
 
 import sync_radio as S  # noqa: E402
 
-VERSION = "2.1.5"
+VERSION = "2.1.6"
 TOKEN = secrets.token_urlsafe(18)
 JOB_LOCK = threading.Lock()
 JOB = {"id": 0, "name": "", "lines": [], "running": False, "done": True, "code": None}
@@ -60,14 +60,45 @@ JOB = {"id": 0, "name": "", "lines": [], "running": False, "done": True, "code":
 # 任务输出页会把它们接在最近一次任务输出后面显示（带时间戳的 [操作] 行）。
 OPLOG_LOCK = threading.Lock()
 OPLOG = []
+_PANEL_LOG_LOCK = threading.Lock()
+
+
+def _panel_log_path():
+    """面板运行日志：%APPDATA%\\NetEaseRadio\\panel.log（隐私文件，不入库、不随包分发）。
+
+    为什么另外落盘：任务输出页的 OPLOG / 前端异常都只在内存里，面板一关就没了（报告里
+    「23:24 原始导入的逐条日志被 23:34 的歌词重抓任务覆盖、且面板不写磁盘」就是这么丢的）。
+    这里把操作记录 / 接口异常 / 任务起止 / 游戏日志 / 前端脚本异常统一追加到 panel.log，
+    重启后仍能复查；任务输出页「导出日志」会把它一起打包。
+    """
+    try:
+        base = os.path.dirname(A.accounts_path())
+    except Exception:
+        base = os.path.join(os.path.expanduser("~"), ".netease_radio")
+    return os.path.join(base, "panel.log")
+
+
+def _plog_write(kind, msg):
+    """往 panel.log 追加一行：`YYYY-MM-DD HH:MM:SS [类别] 内容`。永不抛异常。"""
+    try:
+        line = "%s [%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), kind, str(msg).replace("\r\n", "\n").replace("\r", "\n"))
+        with _PANEL_LOG_LOCK:
+            p = _panel_log_path()
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(line)
+    except Exception:
+        pass
 
 
 def oplog(msg):
-    line = time.strftime("%H:%M:%S ") + "[操作] " + str(msg)
+    text = str(msg)
+    line = time.strftime("%H:%M:%S ") + "[操作] " + text
     with OPLOG_LOCK:
         OPLOG.append(line)
         if len(OPLOG) > 300:
             del OPLOG[:100]
+    _plog_write("操作", text)
     return line
 
 
@@ -368,6 +399,7 @@ def api_state():
         "installed": installed,
         "has_runner": bool(runners),
         "deps_ok": _has_imports(),
+        "client_cookie": client_cookie_status(),
         "pool": _pool_info(cfg, gr, dirs, primary, runner, prefs),
         "ui": load_ui(),
         "job": _job_brief(),
@@ -447,6 +479,8 @@ def _save_settings(provider=None, quality=None, playlists=None, pool_tracks=None
     C.save_config(cfg)
     if changed:
         oplog("设置已保存：" + "；".join(changed))
+    else:
+        _plog_write("设置", "保存设置：内容没有变化")
     return changed
 
 
@@ -456,9 +490,11 @@ def _login_worker(seq, provider, mode=""):
         src = get_source(provider, "")
         qr = src.login_qr(mode) if (mode and provider == "qq") else src.login_qr()
     except Exception as e:
+        human = _dep_err_text(e)
+        msg = human if human else ("获取二维码失败：%s" % e)
         with LOGIN_LOCK:
             if LOGIN["seq"] == seq:
-                LOGIN.update({"status": "error", "message": "获取二维码失败：%s" % e,
+                LOGIN.update({"status": "error", "message": msg,
                               "running": False, "done": True})
         return
 
@@ -478,10 +514,14 @@ def _login_worker(seq, provider, mode=""):
                 LOGIN["message"] = "请用 %s 扫码" % PROVIDER_META.get(provider, {}).get("login", "手机 App")
 
     def on_status(st):
+        last = LOGIN.get("message")
         with LOGIN_LOCK:
             if LOGIN["seq"] == seq:
                 LOGIN["status"] = st.get("status") or "waiting"
                 LOGIN["message"] = st.get("message") or ""
+        msg = st.get("message") or ""
+        if msg and msg != last and st.get("status") not in ("waiting", "success"):
+            _plog_write("登录", "%s：%s" % (provider_name(provider), msg))
 
     def stop():
         with LOGIN_LOCK:
@@ -491,7 +531,9 @@ def _login_worker(seq, provider, mode=""):
         res = A.qr_login(src, provider, on_qr=on_qr, on_status=on_status, stop=stop,
                          poll_interval=2.0, timeout=300, mode=(mode if provider == "qq" else None))
     except Exception as e:
-        res = {"status": "error", "message": "登录异常：%r" % (e,), "account": None}
+        human = _dep_err_text(e)
+        res = {"status": "error", "message": human if human else ("登录异常：%r" % (e,)),
+               "account": None}
     with LOGIN_LOCK:
         if LOGIN["seq"] == seq:
             LOGIN["result"] = res
@@ -503,6 +545,9 @@ def _login_worker(seq, provider, mode=""):
     if res.get("status") == "success":
         acc = res.get("account") or {}
         oplog("登录成功：%s（%s）" % (acc.get("nickname") or "已登录", provider_name(provider)))
+    else:
+        _plog_write("登录", "%s 扫码登录未完成：%s（status=%s）"
+                    % (provider_name(provider), res.get("message") or "", res.get("status") or ""))
 
 
 def login_start(provider, mode=""):
@@ -510,6 +555,8 @@ def login_start(provider, mode=""):
     if not is_valid_provider(provider):
         return False, "不认识的音源：%r" % (provider,)
     p = normalize_provider(provider)
+    if not _ensure_core_deps("获取登录二维码"):
+        return False, DEP_ERR_TEXT
     mode = str(mode or "")
     if p != "qq":
         mode = ""
@@ -527,6 +574,7 @@ def login_start(provider, mode=""):
     t = threading.Thread(target=_login_worker, args=(seq, p, mode), daemon=True)
     t.start()
     LOGIN_THREAD = t
+    oplog("开始扫码登录：%s%s" % (provider_name(p), ("（%s）" % mode) if mode else ""))
     return True, ""
 
 
@@ -550,29 +598,85 @@ def login_cancel():
         LOGIN["done"] = True
         LOGIN["status"] = "stopped"
         LOGIN["message"] = "已取消"
+    _plog_write("登录", "已取消扫码登录")
     return True
+
+
+def _client_cookie_error_text(e, cli_dir=""):
+    """把 read_client_cookie_string 的异常翻译成玩家看得懂、知道下一步怎么做的提示。
+
+    - 「未找到网易云客户端数据目录」= 这台机器没装客户端 / 装了但没登录过（没有 webapp* 数据目录）
+      → 原样抛出来是一串 C:\\Users\\...\\webapp91x64 路径，玩家看不懂（2026-12-22 截图：
+      每次任务输出末尾都有这条 [异常]）。
+    - 「客户端 Cookie 里没有 MUSIC_U」= 装了没登录 / 登录已过期。
+    - DPAPI 解密失败 = 换了 Windows 账号或客户端版本变了，cookie 解不开，重登即可。
+    """
+    s = str(e or "")
+    d = cli_dir or ""
+    if "未找到网易云客户端数据目录" in s:
+        return ("没找到本机网易云音乐 PC 客户端的数据目录%s：请先安装并打开「网易云音乐」客户端、"
+                "登录账号后再点「复用本机客户端」；不想装客户端就直接扫码登录。"
+                % (("（检查过 %s）" % d) if d else ""))
+    if "没有 MUSIC_U" in s:
+        return "本机网易云音乐 PC 客户端还没登录（Cookie 里没有登录态）：先在客户端里登录，或直接扫码登录。"
+    if "DPAPI" in s:
+        return "本机网易云客户端的登录态解不开（可能换过 Windows 账号或客户端版本）：重启客户端重新登录一次，或直接扫码登录。"
+    return ""
+
+
+def client_cookie_status():
+    """本机网易云 PC 客户端数据目录的探测结果（给面板显示「能不能点复用本机客户端」）。"""
+    la = os.environ.get("LOCALAPPDATA") or os.path.expandvars(r"%LOCALAPPDATA%")
+    root = os.path.join(la, "Netease", "CloudMusic")
+    d = ""
+    found = False
+    try:
+        from nr import client_cookie as CC
+        d = CC.default_client_dir()
+        found = bool(CC._is_client_data_dir(d))
+    except Exception:
+        pass
+    return {"dir": d, "root": root, "exists": os.path.isdir(root), "found": found}
 
 
 def login_client_cookie(provider="netease"):
     """复用本机网易云音乐 PC 客户端登录态（扫码被风控 8821 时的兜底）。
 
     返回 (True, {"account": acc}) 或 (False, 错误文案)。
+    失败也写 panel.log（[客户端] 类别），别让玩家截图里只有一句看不懂的路径。
     """
     p = normalize_provider(provider or "netease")
     if p != "netease":
         return False, "只有网易云音乐支持复用本机客户端登录"
+    if not _ensure_core_deps("复用本机网易云客户端"):
+        return False, DEP_ERR_TEXT
+    cli = client_cookie_status()
     try:
         from nr.client_cookie import read_client_cookie_string
         ck = read_client_cookie_string()
     except Exception as e:
-        return False, "读取本机网易云客户端登录态失败：%s" % (e,)
+        human = _dep_err_text(e)
+        if human:
+            _plog_write("客户端", "复用本机网易云客户端失败（缺依赖）：%s" % (e,))
+            return False, human
+        msg = _client_cookie_error_text(e, cli.get("dir") or "") or ("读取本机网易云客户端登录态失败：%s" % (e,))
+        _plog_write("客户端", "复用本机网易云客户端失败：%s（数据目录=%s，已找到=%s，%s 存在=%s）"
+                    % (e, cli.get("dir") or "?", "是" if cli.get("found") else "否",
+                       cli.get("root") or "?", "是" if cli.get("exists") else "否"))
+        return False, msg
     if not ck:
+        _plog_write("客户端", "复用本机网易云客户端失败：读到的 Cookie 为空")
         return False, "没找到本机网易云音乐 PC 客户端的登录态：请先打开客户端并登录，再试一次"
     try:
         acc = get_source("netease", ck).fetch_account()
     except Exception as e:
-        return False, "校验客户端登录态失败：%r" % (e,)
+        human = _dep_err_text(e)
+        if human:
+            return False, human
+        _plog_write("客户端", "校验本机网易云客户端登录态失败：%r" % (e,))
+        return False, "校验本机网易云客户端登录态失败（网络或客户端登录态失效）：%r" % (e,)
     if not acc:
+        _plog_write("客户端", "本机网易云客户端登录态已失效（fetch_account 为空）")
         return False, "本机网易云客户端的登录态已失效：请在客户端里重新登录后再试"
     A.set_account("netease", acc, ck)
     oplog("已复用本机网易云客户端登录态：%s（%s）" %
@@ -599,8 +703,13 @@ def _append_job_line(jid, line):
 
 def _job_worker(jid, steps):
     final = 0
+    t0 = time.time()
+    with JOB_LOCK:
+        jname = JOB["name"] if JOB["id"] == jid else ""
+    _plog_write("任务", "开始：%s%s" % (jname or "?", ("（%s）" % _fmt_argv(steps[0][1])) if steps else ""))
     for title, argv, allow_fail in steps:
         _append_job_line(jid, "▶ " + title)
+        _plog_write("任务", "  ▶ %s | %s" % (title, _fmt_argv(argv)))
         try:
             p = subprocess.Popen(argv, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                  stdin=subprocess.DEVNULL, env=_env_utf8(), text=True,
@@ -612,6 +721,7 @@ def _job_worker(jid, steps):
         for line in p.stdout:
             _append_job_line(jid, line.rstrip("\r\n"))
         rc = p.wait()
+        _plog_write("任务", "  ← %s 退出码 %d" % (title, rc))
         if rc != 0:
             if allow_fail:
                 _append_job_line(jid, "[提示] 这一步没成功（退出码 %d），继续下一步" % rc)
@@ -626,6 +736,7 @@ def _job_worker(jid, steps):
             JOB["running"] = False
             JOB["done"] = True
             JOB["code"] = final
+    _plog_write("任务", "结束：%s 退出码 %d，用时 %.1f 秒" % (jname or "?", final, time.time() - t0))
 
 
 def job_snapshot(since=0):
@@ -639,7 +750,9 @@ def job_snapshot(since=0):
 def start_job(name, steps):
     with JOB_LOCK:
         if JOB["running"]:
-            return False, "已有任务在运行：%s" % JOB["name"], 0
+            msg = "已有任务在运行：%s" % JOB["name"]
+            _plog_write("任务", "拒绝启动「%s」：%s" % (name, msg))
+            return False, msg, 0
         JOB.update({"id": JOB["id"] + 1, "name": name, "lines": [], "running": True,
                     "done": False, "code": None})
         jid = JOB["id"]
@@ -647,8 +760,30 @@ def start_job(name, steps):
     return True, "", jid
 
 
+def clear_job_lines():
+    """清空任务输出：清掉最近一次任务在内存里的输出 / 操作记录，并往 panel.log 记一笔。"""
+    with JOB_LOCK:
+        was = JOB["name"] if (JOB["done"] and JOB["name"]) else ""
+        JOB["lines"] = []
+    with OPLOG_LOCK:
+        OPLOG[:] = []
+    _plog_write("任务", "已清除任务输出" + (("（%s）" % was) if was else ""))
+    return True
+
+
 def _py(*args):
     return [sys.executable] + list(args)
+
+
+def _fmt_argv(argv):
+    """命令参数 → 一行可读文本（写 panel.log 用：只留脚本名和参数，不带 python 解释器全路径）。"""
+    try:
+        parts = [str(x) for x in (argv or [])]
+        if len(parts) >= 2 and os.path.basename(parts[0]).lower().startswith("python"):
+            parts = parts[1:]
+        return " ".join(parts)
+    except Exception:
+        return "?"
 
 
 def _deps_missing():
@@ -657,17 +792,30 @@ def _deps_missing():
     return r.returncode != 0
 
 
+def _pip_cmd(mirror, pkgs):
+    return _py("-m", "pip", "install", "--disable-pip-version-check", "-q") + list(pkgs) + ["-i", mirror]
+
+
 def _pip_steps():
-    """pip 安装步骤：腾讯云镜像失败再换清华源。"""
+    """pip 安装步骤：腾讯云镜像失败再换清华源。
+
+    2026-12-21 修：每条镜像先单独装 setuptools 再装其余包。pywebview 依赖
+    proxy_tools（只有 sdist），pip 构建它要 import setuptools.build_meta：
+    正常 Python（python.org 安装）里 pip 的 build isolation 会自动补 setuptools，
+    但像本机这种精简/嵌入版 Python（带 ._pth、会忽略 PYTHONPATH）隔离环境注入
+    不进去，缺 setuptools 就 BackendUnavailable、整条安装失败。必须先单装
+    setuptools（两条命令不能合并：合并时 pip 先解析依赖、后装包，构建
+    proxy_tools 时主环境还没有 setuptools）。对正常 Python 只是多一条无害命令。
+    """
     out = []
     for m in PIP_MIRRORS:
-        out.append(("安装 Python 依赖（%s）" % ("腾讯云" if "tencent" in m else "清华"),
-                    _py("-m", "pip", "install", "--disable-pip-version-check", "-q") + PIP_PKGS + ["-i", m],
-                    True))
+        tag = "腾讯云" if "tencent" in m else "清华"
+        out.append(("安装 setuptools（%s）" % tag, _pip_cmd(m, ["setuptools"]), True))
+        out.append(("安装 Python 依赖（%s）" % tag, _pip_cmd(m, PIP_PKGS), True))
     return out
 
 
-_DEPS_CACHE = {"t": 0.0, "ok": None}
+_DEPS_CACHE = {"t": 0.0, "ok": None, "core": {"t": 0.0, "ok": None}}
 
 
 def _has_imports(force=False):
@@ -682,9 +830,94 @@ def _has_imports(force=False):
     return _DEPS_CACHE["ok"]
 
 
+# 缺 Python 依赖时给玩家看的人话（不把 No module named 'xxx' 原文甩到 toast）
+# 即时入口补装这几样：requests、mutagen、cryptography、PIL —— 正好是 _has_imports / deps_ok
+# 判齐全的那 4 个包，补完 deps_ok 立刻变 true，不会出现「登录能用了但横幅还说缺依赖」。
+# 不整包 PIP_PKGS（含 qrcode / pywebview / pystray / pypinyin，后者还要走 sdist 构建、慢又容易失败）——
+# 够用就行，剩下的留给「一键安装 / 更新」。mutagen 纯 Python、cryptography 带 Rust 轮子，正常 Python 秒装。
+CORE_PKGS = ["requests", "mutagen", "cryptography", "pillow"]
+DEP_ERR_TEXT = "缺少 Python 依赖，请点一键安装"
+_DEPS_FIX_LOCK = threading.Lock()
+
+
+def _deps_need_fix():
+    """即时入口用：核心包（requests / mutagen / cryptography / PIL）是否缺。带 8 秒缓存。"""
+    now = time.time()
+    ck = _DEPS_CACHE["core"]
+    if ck["ok"] is not None and now - ck["t"] < 8:
+        return not ck["ok"]
+    r = subprocess.run(_py("-c", "import requests, mutagen, cryptography, PIL"), cwd=HERE,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ck["t"] = now
+    ck["ok"] = (r.returncode == 0)
+    return not ck["ok"]
+
+
+def _ensure_core_deps(reason=""):
+    """即时入口缺依赖时同步补装（腾讯云 → 清华）；成功返回 True，失败 False。
+
+    2026-12-21 玩家截图：toast「读取本机网易云客户端登录态失败：No module named
+    'cryptography'」——缺依赖时登录 / 读歌单这些点击入口没走自动补装。这里加锁
+    串行、拿锁后先复查（并发点击只装一次）；时间上限 150s，失败给
+    「缺少 Python 依赖，请点一键安装」人话提示，不把 No module named 原文甩给玩家。
+    """
+    if not _deps_need_fix():
+        return True
+    with _DEPS_FIX_LOCK:
+        if not _deps_need_fix():
+            return True
+        if reason:
+            oplog("缺少 Python 依赖，正在自动补装（%s）…" % reason)
+        ok = False
+        for m in PIP_MIRRORS:
+            # 先补 setuptools 再装核心包（精简/嵌入版 Python 缺 setuptools 时
+            # 带 sdist 依赖的包会 BackendUnavailable 整条失败，同 _ensure_gui / _pip_steps）
+            for pkgs in (["setuptools"], CORE_PKGS):
+                try:
+                    r = subprocess.run(_pip_cmd(m, pkgs), cwd=HERE, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=150)
+                except Exception:
+                    r = None
+                if r is None or r.returncode != 0:
+                    break
+            else:
+                _DEPS_CACHE["t"] = 0.0          # 让 _has_imports / api_state 的 deps_ok 立刻重查
+                _DEPS_CACHE["ok"] = None
+                _DEPS_CACHE["core"]["t"] = 0.0
+                _DEPS_CACHE["core"]["ok"] = None
+                if not _deps_need_fix():
+                    ok = True
+                    break
+        _DEPS_CACHE["t"] = 0.0
+        _DEPS_CACHE["ok"] = None
+        _DEPS_CACHE["core"]["t"] = 0.0
+        _DEPS_CACHE["core"]["ok"] = None
+        if not ok:
+            ok = not _deps_need_fix()
+        if reason:
+            oplog("Python 依赖已补齐" if ok else
+                  "Python 依赖自动补装失败 —— 请到「工具 → 一键安装 / 更新」重试（检查网络）")
+        return ok
+
+
+def _dep_err_text(e):
+    """异常是不是「缺 Python 依赖」（ImportError / No module named 'xxx'）。
+
+    是 → 返回人话 DEP_ERR_TEXT；不是 → 返回 ""。
+    2026-12-21：玩家截图 toast「读取本机网易云客户端登录态失败：No module named
+    'cryptography'」——原文是给开发看的，玩家看不懂也不知道怎么办。
+    """
+    if isinstance(e, ImportError):
+        return DEP_ERR_TEXT
+    s = str(e or "")
+    if "No module named" in s or "ModuleNotFoundError" in s:
+        return DEP_ERR_TEXT
+    return ""
+
+
 # 这些动作要跑 sync_radio / lyrics_pregen / gen_radio_pc_config，缺依赖会直接报错 ——
 # 缺了就先自动补装（一次 pip），玩家不用先想起去点「修复依赖」。
-NEED_DEPS = {"sync", "sync-all", "wipe", "lyrics", "lyrics-refetch", "lyrics-refetch-all"}
+NEED_DEPS = {"sync", "sync-all", "wipe", "lyrics", "lyrics-refetch", "lyrics-refetch-all", "lyrics-progress"}
 
 
 def build_job(action, params):
@@ -710,6 +943,7 @@ def _build_job(action, params):
         return "清空歌曲池", [("删除 music 里的全部音频文件（不可恢复）",
                               _py("sync_radio.py", "--wipe", "--yes"), False)]
     if action == "lyrics":
+        # 走 sync_radio --lyrics-only（先 adopt 现有文件再跑歌词预生成）：每首结果逐行进任务输出
         return "预生成歌词（按现有文件）", [("按 music 现有文件重跑歌词预生成",
                                       _py("sync_radio.py", "--lyrics-only"), False)]
     if action == "lyrics-refetch":
@@ -722,12 +956,17 @@ def _build_job(action, params):
     if action == "lyrics-refetch-all":
         return "清空歌词缓存并全部重抓", [("清空缓存 + 重新抓取全部歌词",
                                        _py("lyrics_pregen.py", "--refetch", "*"), False)]
+    if action == "lyrics-progress":
+        # 和 lyrics 一样走 sync_radio --lyrics-only（先 adopt 现有文件）；sync_radio 已不传 --quiet，
+        # lyrics_pregen 会逐首打印 `[ i/n] 音源 | 歌手 - 歌名 : N 行`，逐行进任务输出。
+        return "预生成歌词（逐首显示结果）", [("按 music 现有文件逐首重跑歌词预生成",
+                                               _py("sync_radio.py", "--lyrics-only"), False)]
     if action == "launch":
         return "启动游戏（VODKA）", [("拉起 VODKA 启动器",
                                     _py("start_game.py"), False)]
     if action == "first-install":
         steps = []
-        if not _has_imports():
+        if not _has_imports(force=True):
             steps += _pip_steps()
         steps.append(("部署 / 更新 Mod 到 VODKA 启动器（只复制新增或有变化的文件）",
                       _py("install_mod.py", "--yes"), False))
@@ -738,14 +977,36 @@ def _build_job(action, params):
 
 
 # ---------------------------------------------------------------------- 日志 / 文件夹
-LOG_FILES = ("sync_radio.log", "lyrics_pregen.log")
+LOG_FILES = ("panel.log", "sync_radio.log", "lyrics_pregen.log", "vise.log")
+LOG_NOTE = {
+    "panel.log": "面板操作记录（登录、删歌、改音质、保存歌单、任务起止、接口异常、游戏日志）",
+    "sync_radio.log": "同步 / 下载歌单记录",
+    "lyrics_pregen.log": "歌词生成记录",
+    "vise.log": "游戏内 Mod 运行日志（进游戏后点过的键、电台操作都在这里）",
+}
 
 
-def tail_log(name, lines=200):
+def log_path(name):
+    """日志名 → 绝对路径。panel.log 在 AppData；vise.log 在 VODKA runner 根目录；其余在 tools/。"""
     if name not in LOG_FILES:
         raise ValueError("不认识的日志文件")
-    p = os.path.join(HERE, name)
-    if not os.path.isfile(p):
+    if name == "panel.log":
+        return _panel_log_path()
+    if name == "vise.log":
+        roots = _runners()
+        for rd in roots:
+            p = os.path.join(rd, "vise.log")
+            if os.path.isfile(p):
+                return p
+        if roots:
+            return os.path.join(roots[0], "vise.log")
+        return ""
+    return os.path.join(HERE, name)
+
+
+def _read_log_tail(name, lines=200):
+    p = log_path(name)
+    if not p or not os.path.isfile(p):
         return ""
     try:
         with open(p, "r", encoding="utf-8", errors="replace") as f:
@@ -755,6 +1016,47 @@ def tail_log(name, lines=200):
         return "读取失败：%r" % (e,)
 
 
+def tail_log(name, lines=200):
+    if name not in LOG_FILES:
+        raise ValueError("不认识的日志文件")
+    return _read_log_tail(name, lines)
+
+
+def _export_window_lines(src, max_lines=3000):
+    """从日志文件里取最近一次会话/任务的行（必须有边界，导出包不能把整个日志都塞进去）。
+
+    panel.log 按「开始任务 / 面板启动 / 清除」分段；sync_radio.log 是按任务整体重写的（mode="w"）；
+    lyrics_pregen.log 是追加的，没有天然边界 → 按时间戳只留离「现在」最近 2 小时的，
+    没有带时间戳的行时退回最后 max_lines 行。
+    """
+    try:
+        with open(src, "r", encoding="utf-8", errors="replace") as f:
+            data = f.read().splitlines()
+    except Exception as e:
+        return "（读取失败：%r）" % (e,)
+    if not data:
+        return "（空）"
+    if src.endswith("panel.log"):
+        start = 0
+        for i, ln in enumerate(data):
+            if " [启动] " in ln or " [任务] 开始：" in ln or " [任务] 已清除任务输出" in ln:
+                start = i
+        out = data[start:]
+    elif src.endswith("lyrics_pregen.log"):
+        import datetime as _dt
+        cutoff = (_dt.datetime.now() - _dt.timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
+        ts = [i for i, ln in enumerate(data) if re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} ", ln)]
+        if ts:
+            keep = [i for i in ts if data[i][:19] >= cutoff]
+            start = keep[0] if keep else ts[-1]
+            out = data[max(0, start - 5):]
+        else:
+            out = data[-max_lines:]
+    else:
+        out = data
+    return "\n".join(out[-max_lines:])
+
+
 def open_folder(which):
     cfg, gr, dirs, primary, runner, prefs, provider = _ctx()
     if which == "music":
@@ -762,11 +1064,14 @@ def open_folder(which):
     else:
         target = ""
     if not target or not os.path.isdir(target):
+        _plog_write("操作", "打开 %s 文件夹失败：目录不存在 %s" % (which or "?", target or ""))
         return False, "目录不存在：%s" % (target or "(未找到 music 目录)")
     try:
         os.startfile(target)  # noqa: S606  (Windows 专用，打开资源管理器)
+        _plog_write("操作", "打开 %s 文件夹：%s" % (which or "?", target))
         return True, ""
     except Exception as e:
+        _plog_write("操作", "打开 %s 文件夹失败：%r" % (which or "?", e))
         return False, "打开失败：%r" % (e,)
 
 
@@ -828,6 +1133,9 @@ def api_playlists(view_provider=None):
         out["error"] = "还没登录 %s —— 请先到「账号与音源」页扫码登录" % provider_name(p)
         out["need_login"] = True
         return out
+    if not _ensure_core_deps("读取歌单"):
+        out["error"] = DEP_ERR_TEXT
+        return out
     try:
         src = get_source(p, acc.get("cookie", ""))
         info = src.fetch_account()
@@ -840,9 +1148,11 @@ def api_playlists(view_provider=None):
                             for x in pls]
         out["account"] = _public_account({**acc, **info})
     except SourceError as e:
-        out["error"] = "读取歌单失败：%s" % e
+        human = _dep_err_text(e)
+        out["error"] = human if human else ("读取歌单失败：%s" % e)
     except Exception as e:
-        out["error"] = "读取歌单异常：%r" % (e,)
+        human = _dep_err_text(e)
+        out["error"] = human if human else ("读取歌单异常：%r" % (e,))
     return out
 
 
@@ -868,6 +1178,9 @@ def api_playlist_songs(pid, view_provider=None):
     acc = A.get_account(p)
     if not acc:
         out["error"] = "还没登录 %s —— 请先到「账号与音源」页扫码登录" % provider_name(p)
+        return out
+    if not _ensure_core_deps("读取歌单歌曲"):
+        out["error"] = DEP_ERR_TEXT
         return out
     key = (p, str(acc.get("uid") or ""), pid)
     now = time.time()
@@ -896,9 +1209,11 @@ def api_playlist_songs(pid, view_provider=None):
         out["count"] = total
         _PL_SONGS_CACHE[key] = (now, {"songs": norm, "count": total, "truncated": out["truncated"]})
     except SourceError as e:
-        out["error"] = "读取歌单歌曲失败：%s" % e
+        human = _dep_err_text(e)
+        out["error"] = human if human else ("读取歌单歌曲失败：%s" % e)
     except Exception as e:
-        out["error"] = "读取歌单歌曲异常：%r" % (e,)
+        human = _dep_err_text(e)
+        out["error"] = human if human else ("读取歌单歌曲异常：%r" % (e,))
     return out
 
 
@@ -960,20 +1275,148 @@ def api_pool_songs():
 
 
 class _OpLog:
-    """面板直接调用 sync_radio 函数时用的轻量日志（写 panel_ops.log，不碰 sync_radio.log）。"""
+    """面板直接调用 sync_radio 函数时用的轻量日志（写 panel.log，不碰 sync_radio.log）。
 
-    def __init__(self, path):
-        self._path = path
+    以前写 tools/panel_ops.log —— 在 tools 目录里（安装目录可能只读 / 换包就丢），
+    现在统一进 %APPDATA%\\NetEaseRadio\\panel.log（[面板] 类别）。
+    """
+
+    def __init__(self, path=None):
+        self._path = _panel_log_path()
 
     def info(self, fmt, *args):
         try:
             msg = fmt % args if args else str(fmt)
-            with open(self._path, "a", encoding="utf-8") as f:
-                f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+            _plog_write("面板", msg)
         except Exception:
             pass
 
     warning = error = debug = info
+
+
+def api_clientlog(body):
+    """前端脚本异常 / 接口报错落盘（写 panel.log，[脚本] 类别）。永不抛异常。"""
+    body = body if isinstance(body, dict) else {}
+    msg = str(body.get("msg") or "").strip()[:1000]
+    where = str(body.get("where") or "").strip()[:200]
+    if msg:
+        _plog_write("脚本", msg + (("（%s）" % where) if where else ""))
+    return True
+
+
+def api_detail(kind=""):
+    """面板「查看位置与环境」弹窗用的详细数据（路径、版本、检测时间）。"""
+    cfg, gr, dirs, primary, runner, prefs, provider = _ctx()
+    out = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "version": VERSION,
+           "kind": str(kind or ""), "client_cookie": client_cookie_status()}
+    try:
+        out["dirs"] = {
+            "tools": HERE,
+            "appdata": os.path.dirname(A.accounts_path()),
+            "panel_log": _panel_log_path(),
+            "music": primary or "",
+            "runner": runner or "",
+            "runners": _runners(),
+            "logs": {n: (log_path(n) or "") for n in LOG_FILES},
+        }
+    except Exception as e:
+        out["error"] = repr(e)
+    return out
+
+
+def api_log_export(body):
+    """把「任务输出」+ 最近一次会话的相关日志打包成一份文本报告（面板「导出日志」按钮）。
+
+    导出内容：任务输出（前端传上来的全部行，含本地异常/操作记录）+ 后端任务输出 + 操作记录 +
+    panel.log（最近一次启动以来的分段）/ sync_radio.log / lyrics_pregen.log / vise.log（游戏日志）。
+    保存到 E:\\GTA6导出（存在时）→ 桌面 → AppData 三选一；返回 {"ok","path","name","bytes"}。
+    """
+    body = body if isinstance(body, dict) else {}
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    lines_ui = body.get("lines")
+    lines_ui = [str(x) for x in lines_ui[-6000:]] if isinstance(lines_ui, list) else []
+    ops_ui = body.get("ops")
+    ops_ui = [str(x) for x in ops_ui[-500:]] if isinstance(ops_ui, list) else []
+    try:
+        snap = job_snapshot(-1)
+    except Exception:
+        snap = {}
+    try:
+        if not lines_ui:
+            lines_ui = list(snap.get("lines") or [])[-6000:]
+        if not ops_ui:
+            ops_ui = oplog_snapshot()[-500:]
+    except Exception:
+        pass
+    try:
+        _, _, _, primary, _, _, prov = _ctx()
+        prov_name = provider_name(prov)
+    except Exception:
+        primary, prov, prov_name = "", "", ""
+    jn = snap.get("name") or ""
+    if jn:
+        if snap.get("running"):
+            jstat = "运行中"
+        elif snap.get("code") == 0:
+            jstat = "已完成（退出码 0）"
+        else:
+            jstat = "失败（退出码 %s）" % (snap.get("code"),)
+    else:
+        jstat = "（还没有运行过任务）"
+    parts = [
+        "GTA6云电台 · 任务输出导出",
+        "生成时间：%s" % time.strftime("%Y-%m-%d %H:%M:%S"),
+        "面板版本：%s" % VERSION,
+        "当前音源：%s%s" % (prov_name or "—", ("（%s）" % prov) if prov else ""),
+        "music 目录：%s" % (primary or "（未找到）"),
+        "最近一次任务：%s · %s" % (jn or "（无）", jstat),
+        "=" * 72,
+        "",
+        "【任务输出】",
+        "=" * 72,
+        "\n".join(lines_ui) if lines_ui else "（空）",
+        "",
+    ]
+    if ops_ui:
+        parts += ["【操作记录】", "=" * 72, "\n".join(ops_ui), ""]
+    for nm, tail in (("panel.log", 3000), ("sync_radio.log", 3000), ("lyrics_pregen.log", 3000), ("vise.log", 1500)):
+        try:
+            src = log_path(nm)
+            txt = _export_window_lines(src, tail) if src else "（没有这个日志文件）"
+            parts += ["【%s】%s" % (nm, ("（%s）" % src) if src else ""), "=" * 72, txt, ""]
+        except Exception as e:
+            parts += ["【%s】" % nm, "（读取失败：%r）" % (e,), ""]
+    report = "\n".join(parts) + "\n"
+    data = report.encode("utf-8", "replace")
+    fname = "任务输出_%s.txt" % stamp
+    # 选保存位置：E:\GTA6导出（存在时）→ 桌面 → AppData
+    cands = []
+    try:
+        if os.path.isdir("E:\\"):
+            cands.append(os.path.join("E:\\GTA6导出", fname))
+    except Exception:
+        pass
+    try:
+        cands.append(os.path.join(os.path.expanduser("~"), "Desktop", fname))
+    except Exception:
+        pass
+    try:
+        cands.append(os.path.join(os.path.dirname(_panel_log_path()), "exports", fname))
+    except Exception:
+        pass
+    last_err = ""
+    for p in cands:
+        try:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8", newline="\r\n") as f:
+                f.write(report)
+            _plog_write("导出", "已导出任务输出：%s（%d 字节）" % (p, len(data)))
+            return {"ok": True, "path": p, "name": os.path.basename(p), "bytes": len(data),
+                    "lines": len(lines_ui)}
+        except Exception as e:
+            last_err = "%r" % (e,)
+            continue
+    return {"ok": False, "error": "导出失败（保存位置都不可写：%s）" % (last_err or "?")}
 
 
 def api_pool_delete(body):
@@ -983,7 +1426,9 @@ def api_pool_delete(body):
         return {"ok": False, "error": "缺少歌曲标识"}
     with JOB_LOCK:
         if JOB.get("running"):
-            return {"ok": False, "error": "正在执行「%s」，等它跑完再删" % (JOB.get("name") or "后台任务")}
+            msg = "正在执行「%s」，等它跑完再删" % (JOB.get("name") or "后台任务")
+            _plog_write("操作", "拒绝删除 1 首 %s：%s" % (key, msg))
+            return {"ok": False, "error": msg}
     cfg, gr, dirs, primary, runner, prefs, provider = _ctx()
     if not primary:
         return {"ok": False, "error": "还没找到 music 目录"}
@@ -1001,11 +1446,13 @@ def api_pool_delete(body):
     tracks = st.get("tracks") or {}
     it = tracks.get(key)
     if not it:
+        _plog_write("操作", "删除失败：%s 不在歌曲池里（可能刚被同步删掉了）" % key)
         return {"ok": False, "error": "这首歌不在歌曲池里（可能刚被同步删掉了）"}
     title = str(it.get("title") or "").strip() or os.path.splitext(str(it.get("file") or ""))[0]
-    log = _OpLog(os.path.join(C.APP_DIR, "panel_ops.log"))
+    log = _OpLog()
     n = S.remove_tracks(st, [key], dirs, log)
     if not n:
+        _plog_write("操作", "删除失败（文件记录异常）：%s" % key)
         return {"ok": False, "error": "删除失败（文件记录异常）"}
     try:
         S.save_state(st)
@@ -1028,7 +1475,9 @@ def api_pool_delete_batch(body):
         return {"ok": False, "error": "一次最多删除 1000 首"}
     with JOB_LOCK:
         if JOB.get("running"):
-            return {"ok": False, "error": "正在执行「%s」，等它跑完再删" % (JOB.get("name") or "后台任务")}
+            msg = "正在执行「%s」，等它跑完再删" % (JOB.get("name") or "后台任务")
+            _plog_write("操作", "拒绝批量删除 %d 首：%s" % (len(keys), msg))
+            return {"ok": False, "error": msg}
     cfg, gr, dirs, primary, runner, prefs, provider = _ctx()
     if not primary:
         return {"ok": False, "error": "还没找到 music 目录"}
@@ -1045,6 +1494,7 @@ def api_pool_delete_batch(body):
     tracks = st.get("tracks") or {}
     valid = [k for k in keys if k in tracks]
     if not valid:
+        _plog_write("操作", "批量删除失败：选中的 %d 首都不在歌曲池里" % len(keys))
         return {"ok": False, "error": "选中的歌都不在歌曲池里（可能刚被同步删掉了）"}
     names = []
     for k in valid[:6]:
@@ -1052,7 +1502,7 @@ def api_pool_delete_batch(body):
         nm = str(it.get("title") or "").strip() or os.path.splitext(str(it.get("file") or ""))[0]
         ar = str(it.get("artists") or "").strip()
         names.append(nm + (" - " + ar if ar else ""))
-    log = _OpLog(os.path.join(C.APP_DIR, "panel_ops.log"))
+    log = _OpLog()
     n = S.remove_tracks(st, valid, dirs, log)
     if not n:
         return {"ok": False, "error": "删除失败（文件记录异常）"}
@@ -1147,6 +1597,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/lyrics-info":
                 self._json(_lyrics_info())
                 return
+            if path == "/api/client-cookie":
+                self._json(client_cookie_status())
+                return
+            if path == "/api/detail":
+                self._json(api_detail((qs.get("kind") or [""])[0]))
+                return
             if path == "/api/job":
                 try:
                     since = int((qs.get("since") or ["0"])[0])
@@ -1223,15 +1679,28 @@ class Handler(BaseHTTPRequestHandler):
                 oplog("已退出登录：%s" % provider_name(normalize_provider(p)))
                 self._json({"ok": True})
                 return
+            if path == "/api/job/clear":
+                self._json({"ok": clear_job_lines()})
+                return
+            if path == "/api/log/export":
+                r = api_log_export(body)
+                self._json(r, 200 if r.get("ok") else 500)
+                return
+            if path == "/api/clientlog":
+                api_clientlog(body)
+                self._json({"ok": True})
+                return
             if path == "/api/job/start":
                 action = str(body.get("action") or "")
                 try:
                     name, steps = build_job(action, body.get("params") or {})
                 except ValueError as e:
-                    self._json({"error": str(e)}, 400)
+                    _plog_write("任务", "启动被拒（参数不对）：%r → %s" % (action, e))
+                    self._json({"error": str(e), "code": "bad_request"}, 400)
                     return
                 ok, err, jid = start_job(name, steps)
-                self._json({"ok": ok, "error": err, "id": jid, "name": name}, 200 if ok else 409)
+                self._json({"ok": ok, "error": err, "id": jid, "name": name,
+                            "code": "" if ok else "busy"}, 200 if ok else 409)
                 return
             if path == "/api/open":
                 ok, err = open_folder(str(body.get("which") or ""))
@@ -1848,6 +2317,8 @@ pre#joblog .jl.dim{color:var(--muted)}
 .job-legend .lg.ok{color:var(--ok)}
 .job-legend .lg.warn{color:var(--warn)}
 .job-legend .lg.err{color:var(--danger)}
+.job-tools{display:flex;align-items:center;gap:6px;flex:none;margin-left:2px}
+@media (max-width:900px){.job-legend{display:none}}
 #env-info{font-size:12.5px;color:var(--muted);line-height:1.8;overflow-wrap:anywhere}
 /* ---------- 提示横幅 ---------- */
 .banner{display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:var(--amber);color:var(--on-amber);border-radius:22px;
@@ -1863,6 +2334,14 @@ pre#joblog .jl.dim{color:var(--muted)}
 .modal .qurl{word-break:break-all;font-size:11.5px;color:var(--muted);margin-top:8px}
 .modal .st{margin:10px 0 4px;font-size:15px;font-weight:600}
 .modal .cbox{width:min(380px,92vw);padding:24px 26px 22px;border-radius:28px}
+.modal .ibox{width:min(420px,92vw);padding:24px 26px 22px;border-radius:28px}
+.iico{width:48px;height:48px;margin:0 auto 10px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:var(--primary-tint);color:var(--primary)}
+.iico svg{width:24px;height:24px}
+.modal .idesc{font-size:12.5px;color:var(--muted);line-height:1.65;margin-top:4px;text-align:center}
+.im-steps{margin-top:12px;background:var(--card-2);border:1px solid var(--line);border-radius:16px;padding:10px 14px;text-align:left}
+.im-steps .im-dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--primary);margin:0 8px 0 2px;vertical-align:middle}
+.im-steps > div{font-size:12.5px;line-height:2;color:var(--text)}
+.modal .imnote{font-size:12px;color:var(--muted);line-height:1.6;margin-top:8px;text-align:center}
 .cico{width:48px;height:48px;margin:0 auto 10px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:var(--danger-soft);color:var(--danger)}
 .cico svg{width:23px;height:23px}
 .modal .cname{font-size:14px;font-weight:600;margin:2px 0 6px;word-break:break-all;color:var(--text)}
@@ -2182,7 +2661,7 @@ body.desktop.maxed .resize-grip{display:none}
         <div class="page-col">
           <div class="page-head">
             <h1>任务输出</h1>
-            <p>一键安装 / 更新、保存歌单、歌词预生成等任务输出，以及删歌、改音质、登录等操作记录；收进托盘再打开还在，退出面板后清空。</p>
+            <p>一键安装 / 更新、保存歌单、歌词预生成等任务输出，以及删歌、改音质、登录等操作记录；收进托盘再打开还在。上面「清除输出」只清本页显示，「导出日志」会把任务输出 + 操作记录 + 面板 / 同步 / 歌词 / 游戏日志（vise.log）一起保存成一份文本，方便复查。</p>
           </div>
           <div class="card" id="job-card">
             <div class="job-head">
@@ -2192,6 +2671,10 @@ body.desktop.maxed .resize-grip{display:none}
                 <div class="gs" id="job-sub">点「一键安装 / 更新」「启动游戏」或删歌等操作后，输出会显示在这里</div>
               </div>
               <div class="job-legend"><span class="lg step">步骤</span><span class="lg ok">成功</span><span class="lg warn">提示</span><span class="lg err">失败 / 异常</span></div>
+              <div class="job-tools">
+                <button class="btn xs" id="job-clear-btn" onclick="clearJobOutput()" title="清除当前显示的任务输出（不改日志文件）">清除输出</button>
+                <button class="btn xs tonal" id="job-export-btn" onclick="exportJobLog()" title="导出任务输出 + 操作记录 + 面板/同步/歌词/游戏日志">导出日志</button>
+              </div>
             </div>
             <pre id="joblog"><span class="jl dim">（还没有运行任务）</span></pre>
           </div>
@@ -2321,7 +2804,7 @@ body.desktop.maxed .resize-grip{display:none}
               <p class="muted small" id="lyr-cache-note" style="margin:-4px 2px 12px"></p>
               <div class="card">
                 <h2>歌词预生成</h2>
-                <p class="sub">按「歌名 + 歌手」匹配，网易云 → QQ 音乐 → 酷狗依次兜底（公开接口，不用登录）。</p>
+                <p class="sub">按「歌名 + 歌手」匹配，优先用歌曲来源音源、其余兜底；核对歌手和时长，过滤版权 / 标题行（公开接口，不用登录）。</p>
                 <div class="row">
                   <button class="btn primary" onclick="job('lyrics')" title="只在往 music 里自己加歌 / 歌词库缺失时点；同步结束会自动跑">按现有歌曲预生成</button>
                   <button class="btn tonal" onclick="job('lyrics-refetch-all')">清空缓存并全部重抓</button>
@@ -2418,7 +2901,7 @@ body.desktop.maxed .resize-grip{display:none}
       <div class="hrow"><b>哪些操作需要联网</b><span>扫码登录、读歌单 / 看歌、抓歌词要联网；其余本地。</span></div>
       <div class="hrow"><b>删掉的歌能找回吗</b><span>不能，都是直接删除本地音频文件（不可恢复）。</span></div>
       <div class="hrow"><b>登录态</b><span>只在本机保存，不存账号密码；点「退出登录」即删除该音源的登录态，换包 / 重装不丢。</span></div>
-      <div class="hrow"><b>需要联网装东西时</b><span>缺 Python 依赖自动补装（腾讯云 → 清华源）；缺 Python 由「一键安装」引导下载。</span></div>
+      <div class="hrow"><b>需要联网装东西时</b><span>缺 Python 依赖自动补装（腾讯云 → 清华源）：同步、登录、读歌单时都会先补装；装不上会提示点「一键安装」。缺 Python 由「一键安装」引导下载。</span></div>
     </div>
     <div class="row" style="justify-content:center;margin-top:14px">
       <button class="btn primary" onclick="closeHelp()">知道了</button>
@@ -2433,13 +2916,15 @@ body.desktop.maxed .resize-grip{display:none}
     </div>
     <div class="row" style="margin-top:10px">
       <select id="log-sel" onchange="loadLog()">
+        <option value="panel.log">panel.log（面板操作记录）</option>
         <option value="sync_radio.log">sync_radio.log（同步记录）</option>
         <option value="lyrics_pregen.log">lyrics_pregen.log（歌词生成）</option>
+        <option value="vise.log">vise.log（游戏内 Mod 日志）</option>
       </select>
       <button class="btn sm" onclick="loadLog()">刷新日志</button>
     </div>
     <pre id="logview">正在读取…</pre>
-    <p class="lnote">music = 游戏里电台播放的歌（自己拖进去也行，会自动登记）；sync_radio.log = 同步记录，lyrics_pregen.log = 歌词生成记录。</p>
+    <p class="lnote">music = 游戏里电台播放的歌（自己拖进去也行，会自动登记）；panel.log = 面板操作记录（登录、删歌、改音质、任务起止、接口异常），sync_radio.log = 同步记录，lyrics_pregen.log = 歌词生成，vise.log = 进游戏后电台按键 / 歌词 / 播放操作。完整导出用「任务输出」页的「导出日志」。</p>
     <div class="row" style="justify-content:center;margin-top:14px">
       <button class="btn primary" onclick="closeLogs()">知道了</button>
     </div>
@@ -2459,6 +2944,33 @@ body.desktop.maxed .resize-grip{display:none}
     <div class="row" style="justify-content:center;margin-top:14px">
       <button class="btn tonal" onclick="closePlModal()">取消</button>
       <button class="btn primary" onclick="savePlaylists('plm', true)">保存</button>
+    </div>
+  </div>
+</div>
+<div class="modal" id="install-modal">
+  <div class="box ibox">
+    <div class="iico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v10M8 10l4 4 4-4M5 19h14"/></svg></div>
+    <div class="st" id="im-title">首次使用先「一键安装」</div>
+    <div class="idesc" id="im-lead"></div>
+    <div class="im-steps" id="im-steps"></div>
+    <div class="imnote" id="im-note"></div>
+    <div class="row" style="justify-content:center;margin-top:16px">
+      <button class="btn tonal" id="im-later" onclick="closeInstallPrompt()">稍后再说</button>
+      <button class="btn primary" id="im-ok" onclick="installPromptGo()">一键安装</button>
+    </div>
+  </div>
+</div>
+<!-- 首次使用引导（登录提醒 / 导入歌单提醒）：只在第一次用的时候弹，后续打开不弹（记在 panel_ui.json 的 noask 里） -->
+<div class="modal" id="guide-modal">
+  <div class="box ibox">
+    <div class="iico" id="gd-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4.5 20c1.2-3.6 4-5.5 7.5-5.5s6.3 1.9 7.5 5.5"/></svg></div>
+    <div class="st" id="gd-title"></div>
+    <div class="idesc" id="gd-lead"></div>
+    <div class="im-steps" id="gd-steps"></div>
+    <div class="imnote" id="gd-note"></div>
+    <div class="row" style="justify-content:center;margin-top:16px">
+      <button class="btn tonal" id="gd-later" onclick="closeGuide(false)">以后再说</button>
+      <button class="btn primary" id="gd-ok" onclick="guideGo()">去登录</button>
     </div>
   </div>
 </div>
@@ -2535,7 +3047,7 @@ let OV = null, OV_PS = null, OV_LI = null;   // 概览用的缓存（OV = /api/o
 const SUB_META = {
   accounts: ["账号与音源", "选择音源并登录账号；三家任选其一，全局生效"],
   playlists: ["歌单来源", "从哪些歌单里挑歌；同步时按顺序去重合并"],
-  lyrics: ["歌词", "离线歌词预生成；三家音源依次兜底"],
+  lyrics: ["歌词", "离线歌词预生成；按来源音源优先查找，其余兜底"],
   tools: ["工具", "一键安装 / 更新、启动游戏"]
 };
 const SEARCH = [
@@ -2566,8 +3078,13 @@ async function api(path, opts) {
   if (!r.ok) {
     const msg = j.error || ("HTTP " + r.status);
     const err = new Error(msg);
-    err._reported = true;
-    reportBug("接口 " + path + " 出错：" + msg);
+    err._reported = true;   // 调用方自己会 toast / 提示，别让 unhandledrejection 再记一遍
+    // 业务拒绝（400/409：参数不对、已有任务在运行、歌曲不在池里、没登录…）是操作被拒，
+    // 不是脚本异常 —— 只 throw 让调用方 toast，不再往任务输出里塞一条永久的 [异常]
+    // （2026-12-22 截图：每次任务跑完末尾都挂着两条 /api/login/client、/api/job/start 的 [异常]）。
+    if (!(r.status === 400 || r.status === 409)) {
+      reportBug("接口 " + path + " 出错：" + msg);
+    }
     throw err;
   }
   return j;
@@ -2589,6 +3106,137 @@ async function refresh(force) {
   if (ST.job && ST.job.running && !JOB_POLL) attachJob();
   if (TAB === "overview") { renderOverview(); loadOverview(); }
   if (TAB === "settings" && SUB === "lyrics") loadLyricsInfo();
+  maybeFirstRunPrompt();
+  maybeGuide("login");   // 装好 / 一键安装完成后：第一次用提醒登录；登录后提醒去歌曲池导入歌单
+}
+/* ---- 首次启动提示：还没装好（没部署 Mod / 缺 Python 依赖）→ 弹窗引导先点「一键安装」 ---- */
+let FR_PROMPTED = false;    // 本次会话已经提示过（关掉后 / 轮询 refresh 不再弹）
+function maybeFirstRunPrompt() {
+  if (!ST || FR_PROMPTED) return;
+  if (ST.job && ST.job.running) return;               // 正在跑一键安装 → 别来打扰
+  if (ST.installed && ST.deps_ok) { FR_PROMPTED = true; return; }   // 已部署且依赖齐全 → 不用提示
+  FR_PROMPTED = true;
+  const m = $("#install-modal"); if (!m) return;
+  const nr = !ST.has_runner, ni = !ST.installed, nd = !ST.deps_ok;
+  // 弹窗文案按实际状态拼（VODKA 没找到 / 没部署 Mod / 缺依赖 三选一 + 缺啥）
+  const lead = nr ? "先装好 VODKA 启动器（目录里有 vodka.exe），再点下面的一键安装。找不到会自动扫描磁盘。"
+    : (ni ? "检测到 VODKA，但还没部署 Mod。点「一键安装」会依次：装 Python 依赖 → 部署 Mod → 生成音量条配置。"
+          : "运行组件还没装齐。点「一键安装」会自动补装缺失的 Python 依赖。");
+  // 只列「一键安装 / 更新」真会跑、且当前确实缺的步骤（别写完不干的活）
+  const steps = [];
+  if (ni) {
+    if (nd) steps.push('<div><span class="im-dot"></span>安装 Python 依赖（requests / mutagen / cryptography / pillow）</div>');
+    steps.push('<div><span class="im-dot"></span>部署 / 更新 Mod 到 VODKA 启动器</div>');
+    steps.push('<div><span class="im-dot"></span>生成 PC 音量条配置（radio.ini 没改过会跳过）</div>');
+  } else if (nd) {
+    steps.push('<div><span class="im-dot"></span>安装 Python 依赖（requests / mutagen / cryptography / pillow）</div>');
+    steps.push('<div><span class="im-dot"></span>部署 / 更新 Mod（已是最新会跳过）</div>');
+    steps.push('<div><span class="im-dot"></span>生成 PC 音量条配置（radio.ini 没改过会跳过）</div>');
+  }
+  $("#im-title").textContent = "首次使用先「一键安装」";
+  $("#im-lead").textContent = lead;
+  $("#im-steps").innerHTML = steps.join("");
+  const note = $("#im-note");
+  note.style.display = nr ? "" : "none";
+  note.textContent = nr ? "前提：GTA6 本体和 VODKA 启动器已装好（找不到时可把 AI安装指令.md 发给 AI 帮你装）。" : "";
+  const lb = $("#im-later"); if (lb) lb.textContent = (nr || ni) ? "稍后再说" : "知道了";
+  m.classList.add("on");
+}
+function closeInstallPrompt() { const m = $("#install-modal"); if (m) m.classList.remove("on"); }
+function installPromptGo() { closeInstallPrompt(); job("first-install"); }
+/* ---- 首次使用引导：登录提醒 → 导入歌单提醒 ----
+   只在第一次用的时候弹（装好 / 一键安装完成后提醒登录；登录成功后提醒去歌曲池导入歌单），
+   点「去…」跳对应页面；「以后再说」/ 遮罩 / Esc 也记为已提示 —— 都写进 panel_ui.json 的 noask，
+   后续打开面板不再弹（next 下次换端口 / 重装也不丢）。 */
+const GUIDE = {kind: ""};
+const GUIDE_SEEN = {};   // 本次会话已经处理过的（避免 6 秒轮询重复写盘）
+function _guideKey(k) { return k === "pool" ? "guide_pool" : "guide_login"; }
+function _guideMark(k) {
+  const key = _guideKey(k);
+  if (UI_NOASK[key] === 1) return;
+  UI_NOASK[key] = 1;
+  saveUi({noask: UI_NOASK});
+}
+function _guideLoggedIn() { return !!(ST && ST.accounts && Object.keys(ST.accounts).some(k => ST.accounts[k])); }
+function maybeGuide(kind) {
+  if (!ST) return;
+  if (ST.job && ST.job.running) return;                       // 任务在跑 → 等它完
+  if (GUIDE.kind) return;                                      // 已经开着一个引导弹窗
+  const im = $("#install-modal"); if (im && im.classList.contains("on")) return;
+  const qr = $("#qr-modal"); if (qr && qr.classList.contains("on")) return;
+  if (kind === "login") {
+    if (UI_NOASK["guide_login"] === 1) { maybeGuide("pool"); return; }
+    if (_guideLoggedIn()) {
+      if (!GUIDE_SEEN.login) { GUIDE_SEEN.login = 1; _guideMark("login"); }
+      maybeGuide("pool"); return;
+    }
+    if (GUIDE_SEEN.login) return;                              // 本次会话已经弹过 / 处理过
+    if (!(ST.installed && ST.deps_ok)) return;                 // 还没装好 → 先走「一键安装」弹窗
+    _openGuide("login");
+    return;
+  }
+  if (kind === "pool") {
+    if (UI_NOASK["guide_pool"] === 1) return;
+    const n = (ST.pool && ST.pool.count) || 0;
+    if (n > 0) { if (!GUIDE_SEEN.pool) { GUIDE_SEEN.pool = 1; _guideMark("pool"); } return; }   // 池里已经有歌 → 不用提醒
+    if (GUIDE_SEEN.pool) return;
+    if (!_guideLoggedIn()) return;                              // 还没登录 → 先等登录提醒
+    if (!(ST.installed && ST.deps_ok)) return;
+    _openGuide("pool");
+  }
+}
+function _openGuide(kind) {
+  const m = $("#guide-modal"); if (!m) return;
+  GUIDE.kind = kind;
+  if (kind === "login") {
+    $("#gd-ico").innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4.5 20c1.2-3.6 4-5.5 7.5-5.5s6.3 1.9 7.5 5.5"/></svg>';
+    $("#gd-title").textContent = "下一步：登录音乐账号";
+    $("#gd-lead").textContent = "还没登录任何音源。登录后才能读取你的歌单，把歌下载进歌曲池。";
+    $("#gd-steps").innerHTML =
+      '<div><span class="im-dot"></span>点下面「去登录」跳到「账号与音源」页面</div>' +
+      '<div><span class="im-dot"></span>三家任选其一：扫码登录（网易云装了 PC 客户端还能免扫码）</div>' +
+      '<div><span class="im-dot"></span>登录成功后会自动提醒下一步：导入歌单</div>';
+    $("#gd-note").textContent = "登录信息只保存在本机，不存账号密码；点「退出登录」就删掉。";
+    $("#gd-ok").textContent = "去登录";
+    $("#gd-later").textContent = "以后再说（不再提示）";
+  } else {
+    $("#gd-ico").innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><path d="M12 11v5M9.5 13.5h5"/></svg>';
+    $("#gd-title").textContent = "下一步：导入歌单";
+    $("#gd-lead").textContent = "登录好了，但歌曲池还是空的。导入歌单后，歌单里的歌会下载进歌曲池，游戏里才听得到。";
+    $("#gd-steps").innerHTML =
+      '<div><span class="im-dot"></span>点下面「去歌曲池」跳到歌曲池页面</div>' +
+      '<div><span class="im-dot"></span>点「歌单来源」，勾选歌单后点「保存」</div>' +
+      '<div><span class="im-dot"></span>保存后自动把所选歌单的歌加入歌曲池（超上限自动扩容）</div>';
+    $("#gd-note").textContent = "只提醒这一次；以后在「歌曲池 → 歌单来源」里随时能再加歌。";
+    $("#gd-ok").textContent = "去歌曲池";
+    $("#gd-later").textContent = "以后再说（不再提示）";
+  }
+  m.classList.add("on");
+}
+function _guideClose() {
+  const m = $("#guide-modal"); if (m) m.classList.remove("on");
+  const k = GUIDE.kind; GUIDE.kind = "";
+  return k;
+}
+function closeGuide() {
+  // 「以后再说」/ 遮罩 / Esc：不算完成，但记下 noask → 后续打开不再弹
+  const k = _guideClose();
+  if (!k) return;
+  GUIDE_SEEN[k === "pool" ? "pool" : "login"] = 1;
+  _guideMark(k);
+}
+function guideGo() {
+  const k = _guideClose();
+  if (!k) return;
+  GUIDE_SEEN[k === "pool" ? "pool" : "login"] = 1;
+  _guideMark(k);
+  if (k === "login") {
+    go("settings", "accounts");
+    toast("选一个音源登录（扫码 / 复用本机客户端）");
+  } else {
+    go("pool");
+    toast("点「歌单来源」勾选歌单，保存后自动加入歌曲池");
+  }
 }
 function renderHeader() {
   const p = ST.provider;
@@ -2607,6 +3255,9 @@ function renderBanner() {
       '<button class="btn primary sm" onclick="job(\'first-install\')">一键安装</button></div>';
   } else if (!ST.installed) {
     b.innerHTML = '<div class="banner"><b>检测到 VODKA，但还没部署 Mod</b><span class="muted small">点右侧「一键安装」= 装依赖 + 部署 Mod + 生成音量条配置。</span>' +
+      '<button class="btn primary sm" onclick="job(\'first-install\')">一键安装</button></div>';
+  } else if (!ST.deps_ok) {
+    b.innerHTML = '<div class="banner"><b>缺少 Python 依赖</b><span class="muted small">同步、登录、读歌单会自动补装；装不上就点右侧「一键安装」重试。</span>' +
       '<button class="btn primary sm" onclick="job(\'first-install\')">一键安装</button></div>';
   } else { b.innerHTML = ""; }
 }
@@ -2628,7 +3279,16 @@ function renderAccounts() {
     }
     h += '</div><div class="gtrail">';
     if (!cur) h += '<button class="btn tonal sm" onclick="setProvider(\'' + p.id + '\')">切换为当前音源</button>';
-    if (p.id === "netease") h += '<button class="btn tonal sm" onclick="clientLogin(\'netease\')" title="复用本机网易云音乐 PC 客户端的登录态（扫码被风控时用）">复用本机客户端</button>';
+    if (p.id === "netease") {
+      // 本机没装 / 没登录过网易云 PC 客户端（没有 webapp* 数据目录）→ 按钮灰掉并说明原因，
+      // 别让玩家点了再吃一条看不懂的「未找到客户端数据目录」错（2026-12-22 截图）
+      const cc = ST.client_cookie || {};
+      const ck = cc.found
+        ? '复用本机网易云音乐 PC 客户端的登录态（扫码被风控时用）'
+        : '没检测到本机网易云音乐 PC 客户端的数据目录（装好并登录客户端后，点「刷新」或重开面板即可用；也可以直接扫码登录）';
+      h += '<button class="btn tonal sm" onclick="clientLogin(\'netease\')" title="' + esc(ck) + '"' +
+           (cc.found === false ? ' style="opacity:.55"' : '') + '>复用本机客户端</button>';
+    }
     h += '<button class="btn sm" onclick="startLogin(\'' + p.id + '\')">' + (acc ? "重新扫码登录" : "扫码登录") + '</button>';
     if (acc) h += '<button class="btn danger sm" onclick="logout(\'' + p.id + '\')">退出登录</button>';
     h += '</div></div>';
@@ -2691,6 +3351,10 @@ function loginFromHeader() {
   if (!acc) startLogin(p);
 }
 function qqModeLabel(mode) { return mode === "qqmusic" ? "QQ音乐 App 扫码" : "QQ 扫码"; }
+function depWaitHint() {
+  // 依赖没装齐时后端会先同步补装（可能几秒~几十秒），先提示一下免得玩家以为卡住了
+  if (ST && ST.deps_ok === false) toast("缺少 Python 依赖，正在自动补装，请稍候…", 8000);
+}
 async function startLogin(p, mode) {
   // QQ 音乐支持两种扫码：手机 QQ（默认）和 QQ 音乐 App；没指定就先让玩家选
   if (p === "qq" && !mode) {
@@ -2706,6 +3370,7 @@ async function startLogin(p, mode) {
     $("#qr-url").textContent = ""; $("#qr-status").textContent = "选择扫码方式";
     return;
   }
+  depWaitHint();
   try { await api("/api/login/start", {method: "POST", body: {provider: p, mode: mode || ""}}); }
   catch (e) { toast(e.message); return; }
   LOGIN = null; LOGIN_MODE = mode || "";
@@ -2734,13 +3399,15 @@ function refreshLogin() {
   startLogin(p, p === "qq" ? (LOGIN_MODE || "qq") : "");
 }
 async function clientLogin(p, fromModal) {
+  depWaitHint();
   try {
     const r = await api("/api/login/client", {method: "POST", body: {provider: p || "netease"}});
     toast("登录成功：" + ((r.account || {}).nickname || ""));
     if (LOGIN) LOGIN.running = false;
     closeQr(); await refresh();
     if (TAB === "settings" && SUB === "playlists") loadPlaylists();
-  } catch (e) { toast(e.message); }
+    maybeGuide("pool");
+  } catch (e) { toast(e.message, 4000); }
 }
 function clientLoginFromModal() {
   const p = (LOGIN && LOGIN.provider) || (ST && ST.provider) || "netease";
@@ -2766,6 +3433,7 @@ async function pollLogin() {
       toast("登录成功：" + ((st.account || {}).nickname || ""));
       closeQr(); await refresh();
       if (TAB === "settings" && SUB === "playlists") loadPlaylists();
+      maybeGuide("pool");
     } else if (st.status !== "stopped") {
       $("#qr-status").textContent = "登录未完成：" + (st.message || st.status);
     } else {
@@ -2999,6 +3667,7 @@ async function loadPlaylists(force, pfx) {
   e.list.innerHTML = '<div class="muted small" style="padding:10px">正在读取歌单…</div>';
   e.status.textContent = "";
   const q = PL_VIEW ? ("?provider=" + encodeURIComponent(PL_VIEW)) : "";
+  depWaitHint();
   try { PL = await api("/api/playlists" + q); } catch (err) { e.list.innerHTML = ""; e.status.textContent = err.message; return; }
   if (PL && PL.provider) PL_VIEW = PL.provider;
   if (!PL_VIEW_BASE) PL_VIEW_BASE = PL.current || curProv;   // 首屏 ST 还没到时用接口返回的当前音源兜底
@@ -3491,6 +4160,7 @@ async function job(action, params, opts) {
   try {
     const r = await api("/api/job/start", {method: "POST", body: {action, params: params || {}}});
     JOB_ID = r.id; JOB_OFFSET = 0;
+    LOCAL_LINES.length = 0;   // 上次的本地异常不跟到新任务里来（旧版本会让末尾永远挂着一条 [异常]）
     updateJobUI({name: r.name, running: true});
     setJobLogs("（" + r.name + " 启动中…）\n");
     clearInterval(JOB_POLL); JOB_POLL = setInterval(pollJob, 600); pollJob();
@@ -3500,8 +4170,34 @@ async function job(action, params, opts) {
 }
 function setJobLogs(text) {
   JOB_LOG_LINES.length = 0;
+  OPS_LINES.length = 0;
   const el = $("#joblog");
   if (el) { el.innerHTML = '<span class="jl dim">' + esc(text) + '</span>'; el.scrollTop = el.scrollHeight; }
+}
+/* 清除当前输出：只清显示（+ 后端内存里的任务行 / 操作记录），不改任何日志文件。
+   运行中不允许清（清了也马上又刷出来）；清完 JOB_OFFSET 归零，轮询会从新位置接着读。 */
+async function clearJobOutput() {
+  if (ST && ST.job && ST.job.running) { toast("任务正在运行，等它跑完再清除"); return; }
+  try { await api("/api/job/clear", {method: "POST", body: {}}); } catch (e) { toast(e.message, 3500); return; }
+  JOB_LOG_LINES.length = 0; OPS_LINES.length = 0; LOCAL_LINES.length = 0;
+  JOB_OFFSET = 0;
+  const el = $("#joblog");
+  if (el) el.innerHTML = '<span class="jl dim">（已清除当前输出；日志文件里的记录还在，可以用「导出日志」复查）</span>';
+  toast("已清除当前输出");
+}
+/* 导出日志：把任务输出 + 操作记录 + panel.log / sync_radio.log / lyrics_pregen.log / vise.log
+   打包成一份文本，后端保存到 E:\\GTA6导出（存在时）→ 桌面 → AppData，并返回路径。 */
+async function exportJobLog() {
+  const btn = $("#job-export-btn");
+  if (btn) { btn.disabled = true; btn.textContent = "导出中…"; }
+  try {
+    const r = await api("/api/log/export", {method: "POST", body: {
+      lines: JOB_LOG_LINES.slice(-6000), ops: OPS_LINES.slice(-500),
+      page: TAB + (SUB ? "/" + SUB : ""),
+    }});
+    toast("已导出：" + r.path + "（" + r.lines + " 行）", 6000);
+  } catch (e) { toast("导出失败：" + e.message, 5000); }
+  finally { if (btn) { btn.disabled = false; btn.textContent = "导出日志"; } }
 }
 /* 任务输出分色：按行内容归类（步骤 / 操作 / 成功 / 提示 / 失败 / 异常 / 跳过 / 分隔线），时间戳弱化显示 */
 const JOB_LOG_LINES = [];   // 当前显示在页面上的行（前端缓存）
@@ -3541,11 +4237,17 @@ function renderJobLog(lines, placeholder) {
 }
 function appendJobLog(lines) {
   const el = $("#joblog"); if (!el || !lines || !lines.length) return;
-  const first = JOB_LOG_LINES.length === 0;
+  // 占位行（「（任务启动中…）」/「（已清除…）」）不在 JOB_LOG_LINES 里：缓存为空 = 页面上只有占位行，先清掉它。
+  // ⚠ 不能按「页面上有没有非 dim 行」判断：全是 [跳过]/分隔线这种 dim 行时会被误判为空、历史被整段清掉。
+  const empty = JOB_LOG_LINES.length === 0;
   JOB_LOG_LINES.push(...lines);
-  if (first) el.innerHTML = "";
-  el.insertAdjacentHTML("beforeend", (first ? "" : "\n") + lines.map(jobLineHtml).join("\n"));
+  if (empty) el.innerHTML = "";
+  el.insertAdjacentHTML("beforeend", (empty ? "" : "\n") + lines.map(jobLineHtml).join("\n"));
   el.scrollTop = el.scrollHeight;
+}
+function _hhmmss() {
+  const d = new Date(), p = (n) => String(n).padStart(2, "0");
+  return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
 }
 function reportBug(msg) {
   const text = String(msg == null ? "" : msg).trim();
@@ -3553,10 +4255,13 @@ function reportBug(msg) {
   const now = Date.now();
   if (text === BUG_SEEN.text && now - BUG_SEEN.t < 10000) return;   // 同样的报错 10 秒内不重复记
   BUG_SEEN.text = text; BUG_SEEN.t = now;
-  const line = "[异常] " + text;
+  const line = _hhmmss() + " [异常] " + text;   // 带时间戳：复查时能和 panel.log / 任务输出对上
   if (LOCAL_LINES.length >= 200) LOCAL_LINES.shift();
   LOCAL_LINES.push(line);
   appendJobLog([line]);
+  // 同时落盘（panel.log [脚本] 类别），面板关了 / 重启了也还在
+  try { fetch("/api/clientlog", {method: "POST", headers: {"X-NR-Token": TOKEN, "Content-Type": "application/json"},
+    body: JSON.stringify({msg: text, where: location.hash || ""})}).catch(() => {}); } catch (e) {}
 }
 window.addEventListener("error", (e) => {
   const m = (e && (e.message || (e.error && e.error.message))) || "未知错误";
@@ -3782,10 +4487,12 @@ setTimeout(desktopReady, 900);
 
 document.querySelectorAll(".modal").forEach(m => m.addEventListener("click", e => {
   if (e.target !== m) return;
-  if (m.id === "confirm-modal") cfClose(false);
+  if (m.id === "install-modal") closeInstallPrompt();
+  else if (m.id === "confirm-modal") cfClose(false);
   else if (m.id === "help-modal") closeHelp();
   else if (m.id === "logs-modal") closeLogs();
   else if (m.id === "pl-modal") closePlModal();
+  else if (m.id === "guide-modal") closeGuide();
   else closeQr();
 }));
 document.addEventListener("click", e => {
@@ -3798,10 +4505,13 @@ document.addEventListener("keydown", e => {
   if (e.key === "Escape") {
     closeProvDrop();
     qaCloseDrop();
-    if ($("#confirm-modal").classList.contains("on")) cfClose(false);
+    if ($("#install-modal").classList.contains("on")) closeInstallPrompt();
+    else if ($("#guide-modal").classList.contains("on")) closeGuide();
+    else if ($("#confirm-modal").classList.contains("on")) cfClose(false);
     else if ($("#help-modal").classList.contains("on")) closeHelp();
     else if ($("#logs-modal").classList.contains("on")) closeLogs();
     else if ($("#pl-modal").classList.contains("on")) closePlModal();
+    else if ($("#guide-modal").classList.contains("on")) closeGuide();
     else closeQr();
     hideSearch();
   }
@@ -3877,7 +4587,16 @@ GUI_PKGS = ["pywebview", "pystray"]
 
 
 def _ensure_gui():
-    """确保桌面窗口依赖（pywebview / pystray）可用；缺了自动 pip 装（腾讯云 → 清华）。"""
+    """确保桌面窗口依赖（pywebview / pystray）可用；缺了自动 pip 装（腾讯云 → 清华）。
+
+    2026-12-21 修：装 GUI 包之前先单独装 setuptools。pywebview 依赖的 proxy_tools
+    只有 sdist，pip 构建它要 import setuptools.build_meta；正常 Python 下 pip 的
+    build isolation 会自动补 setuptools，但本机这种精简/嵌入版 Python（带 ._pth、
+    会忽略 PYTHONPATH）隔离环境不生效，缺 setuptools 就 BackendUnavailable →
+    桌面窗口组件装不上 → 回退浏览器（用户看到的就是「怎么是个网页」）。
+    两条 pip 分开跑：合并时 pip 先解析依赖、后装包，构建 proxy_tools 时主环境
+    还没装 setuptools，照样失败。
+    """
     try:
         import webview  # noqa: F401
         import pystray  # noqa: F401
@@ -3887,7 +4606,8 @@ def _ensure_gui():
     print("首次启动：正在安装桌面窗口组件（pywebview / pystray，约几 MB）……")
     for m in PIP_MIRRORS:
         try:
-            r = subprocess.run(_py("-m", "pip", "install", "--disable-pip-version-check", "-q") + GUI_PKGS + ["-i", m])
+            subprocess.run(_pip_cmd(m, ["setuptools"]), cwd=HERE)
+            r = subprocess.run(_pip_cmd(m, GUI_PKGS), cwd=HERE)
         except Exception:
             continue
         if r.returncode == 0:
@@ -4194,6 +4914,7 @@ def main():
     httpd.daemon_threads = True
     url = "http://127.0.0.1:%d/" % httpd.server_address[1]
     _write_url_file(url)
+    _plog_write("启动", "面板 v%s 启动：%s（tools=%s）" % (VERSION, url, HERE))
     print("=" * 60)
     print(" GTA6云电台 Mod v%s - 本地面板" % VERSION)
     print(" 地址：" + url)
