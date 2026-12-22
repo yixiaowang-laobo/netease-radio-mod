@@ -1195,6 +1195,12 @@ def test_panel_logs():
                 return False
             return old_isdir(p0, *a, **k)
         os.path.isdir = _fake_isdir
+        # 导出成功后会自动打开所在目录（os.startfile）—— 测试里必须 mock 掉，
+        # 否则会真弹资源管理器，而且临时目录在测试结束时被删掉 → 报「位置不可用」（2026-12-22 截图）
+        old_startfile = getattr(os, "startfile", None)
+        _opened = []
+        if hasattr(os, "startfile"):
+            os.startfile = lambda p0, *a, **k: _opened.append(p0)
         try:
             panel.JOB["id"] = 77
             panel.JOB["name"] = "歌词预生成"
@@ -1205,6 +1211,9 @@ def test_panel_logs():
             r = panel.api_log_export({"lines": ["UI行1", "UI行2"], "ops": ["12:00:00 [操作] 测试操作"]})
             check("导出 ok", r.get("ok"), True)
             check_true("导出保存到桌面", r.get("path") == os.path.join(home, "Desktop", r.get("name") or ""))
+            check("导出后返回 opened", r.get("opened"), True)
+            check_true("导出后自动打开所在目录（mock startfile 收到桌面目录）",
+                       bool(_opened) and _opened[-1] == os.path.join(home, "Desktop"))
             check_true("导出文件名 任务输出_时间戳.txt", (r.get("name") or "").startswith("任务输出_") and (r.get("name") or "").endswith(".txt"))
             check("导出行数", r.get("lines"), 2)
             raw = open(r["path"], "rb").read()
@@ -1232,6 +1241,8 @@ def test_panel_logs():
             panel._runners = old_runners2
             os.path.expanduser = old_expanduser
             os.path.isdir = old_isdir
+            if old_startfile is not None:
+                os.startfile = old_startfile
     finally:
         panel._ensure_core_deps = old_deps
         CC.read_client_cookie_string = old_read
@@ -1243,6 +1254,221 @@ def test_panel_logs():
             os.environ.pop("NR_ACCOUNTS_DIR", None)
         else:
             os.environ["NR_ACCOUNTS_DIR"] = old_env
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_friendly_messages():
+    """玩家可见提示人话化（v2.3，2026-12-22）：humanerr 翻译 + 日志缺失空态 + 导出报告不吓人 + 前端/脚本无 %r。"""
+    import builtins
+    import errno
+    import urllib.error
+    from unittest import mock
+    from nr import humanerr as HE
+
+    # 1) humanerr：常见异常 → 玩家能懂的一句话（不含英文类名 / %r / 换行）
+    cases = [
+        ("文件不存在", FileNotFoundError(2, "No such file or directory"), "没找到文件"),
+        ("权限/占用", PermissionError(13, "Permission denied"), "被占用或没有权限"),
+        ("磁盘满", OSError(errno.ENOSPC, "No space left on device"), "磁盘空间满了"),
+        ("超时", TimeoutError("timed out"), "网络超时"),
+        ("断网", ConnectionError("connection refused"), "连不上网络"),
+        ("缺依赖", ModuleNotFoundError("No module named 'requests'"), "一键安装 / 更新"),
+        ("HTTP 404", urllib.error.HTTPError("https://x", 404, "Not Found", {}, None), "HTTP 404"),
+        ("HTTP 403", urllib.error.HTTPError("https://x", 403, "Forbidden", {}, None), "限制了访问"),
+    ]
+    for name, exc, want in cases:
+        got = HE.human_err(exc)
+        check_true("human_err %s → 人话" % name, want in got and "%r" not in got and "\n" not in got, got)
+    check("human_err 空串 → 默认兜底", HE.human_err(""), HE.DEFAULT_TEXT)
+    check("human_err None → 默认兜底", HE.human_err(None), HE.DEFAULT_TEXT)
+    got = HE.human_err(ValueError("第一行\n第二行 " + "x" * 200))
+    check_true("human_err 未知异常压成一行且截断", "\n" not in got and len(got) <= 121 and got.endswith("…"), got)
+    got = HE.human_err(ValueError("ValueError: boom"))
+    check_true("human_err 去掉英文异常前缀", not got.startswith("ValueError") and "boom" in got, got)
+    check_true("human_err 永远返回非空字符串",
+               all(isinstance(HE.human_err(x), str) and HE.human_err(x) for x in (None, "", "  ", 0, object())))
+    check("is_missing FileNotFoundError", HE.is_missing(FileNotFoundError(2, "x")), True)
+    check("is_missing OSError ENOENT", HE.is_missing(OSError(errno.ENOENT, "x")), True)
+    check("is_missing PermissionError", HE.is_missing(PermissionError(13, "x")), False)
+
+    # 2) panel：日志缺失 = 正常空态（不是「读取失败：FileNotFoundError」）
+    import panel
+    tmp = tempfile.mkdtemp(prefix="nr_friend_")
+    old_plog = panel._plog_write
+    old_ctx = panel._ctx
+    old_log_path = panel.log_path
+    old_panel_log_path = panel._panel_log_path
+    old_runners = panel._runners
+    old_expanduser = os.path.expanduser
+    old_isdir = os.path.isdir
+    old_job = dict(panel.JOB)
+    old_job_lines = list(panel.JOB["lines"])
+    old_startfile = getattr(os, "startfile", None)
+    panel._plog_write = lambda *a, **k: None
+    try:
+        got = panel._export_window_lines(os.path.join(tmp, "lyrics_pregen.log"))
+        check_true("导出：lyrics_pregen.log 不存在 → 「没记录/正常」，不是报错",
+                   "没有记录" in got and "正常" in got and "FileNotFoundError" not in got
+                   and "读取失败" not in got and "%r" not in got, got)
+        for nm, kw in (("panel.log", "面板"), ("sync_radio.log", "同步"), ("vise.log", "游戏")):
+            g = panel._export_window_lines(os.path.join(tmp, nm))
+            check_true("导出：%s 不存在 → 专属空态说明" % nm,
+                       kw in g and "读取失败" not in g and "FileNotFoundError" not in g, g)
+        g = panel._export_window_lines(os.path.join(tmp, "other.log"))
+        check_true("导出：未知日志不存在 → 还没生成（不报错）", "还没生成" in g and "读取失败" not in g, g)
+        empty = os.path.join(tmp, "empty.log")
+        with open(empty, "w", encoding="utf-8") as f:
+            pass
+        check("导出：空文件 → 空态说明", panel._export_window_lines(empty), "（日志文件是空的，这次还没有记录）")
+        with mock.patch.object(builtins, "open", side_effect=PermissionError(13, "Permission denied", "x")):
+            g = panel._export_window_lines(os.path.join(tmp, "x.log"))
+        check_true("导出：读不了日志 → 人话「读不了这个日志」",
+                   "读不了这个日志" in g and "Errno" not in g and "PermissionError" not in g and "%r" not in g, g)
+        # _read_log_tail：不存在 → 空串（前端走 LOG_EMPTY 空态）；读失败 → 人话
+        panel.log_path = lambda name: os.path.join(tmp, "nope_%s" % name)
+        check("_read_log_tail 不存在 → 空串", panel._read_log_tail("lyrics_pregen.log"), "")
+        real = os.path.join(tmp, "real.log")
+        with open(real, "w", encoding="utf-8") as f:
+            f.write("x\n")
+        panel.log_path = lambda name: real
+        with mock.patch.object(builtins, "open", side_effect=PermissionError(13, "Permission denied", "x")):
+            g = panel._read_log_tail("lyrics_pregen.log")
+        check_true("_read_log_tail 读失败 → 人话", "读不了这个日志" in g and "Errno" not in g and "%r" not in g, g)
+        panel.log_path = old_log_path
+
+        # 3) 面板接口提示人话（不碰真实日志 / 不弹窗）
+        check("open_ext_url 未知 key → 人话", panel.open_ext_url("nope"), (False, "无法打开这个链接（链接标识不对）"))
+        check("open_ext_url support 占位 → 敬请期待", panel.open_ext_url("support"), (False, "支持作者页面即将上线，敬请期待"))
+        panel._ctx = lambda: ({}, {}, [], "", None, {}, "netease")
+        ok_f, msg_f = panel.open_folder("music")
+        check_true("open_folder 没 music → 引导一键安装", ok_f is False and "一键安装 / 更新" in msg_f and "%r" not in msg_f, msg_f)
+        ok_f2, msg_f2 = panel.open_folder("other")
+        check_true("open_folder 其他缺失 → 人话", ok_f2 is False and "还没找到" in msg_f2 and "%r" not in msg_f2, msg_f2)
+        try:
+            panel.build_job("nope", {})
+            got = ""
+        except ValueError as e:
+            got = str(e)
+        check_true("build_job 不认识的操作 → 人话", "不认识这个操作" in got and "请刷新" in got, got)
+
+        # 4) api_log_export：报告里缺失的日志给空态说明、含快照说明、不出现 FileNotFoundError
+        ldir = os.path.join(tmp, "logs")
+        os.makedirs(ldir)
+        with open(os.path.join(ldir, "panel.log"), "w", encoding="utf-8") as f:
+            f.write("2026-12-22 10:00:00 [启动] 面板启动\n2026-12-22 10:00:01 [操作] 测试操作\n")
+        with open(os.path.join(ldir, "sync_radio.log"), "w", encoding="utf-8") as f:
+            f.write("00:01 同步一行\n")
+        paths = {"panel.log": os.path.join(ldir, "panel.log"),
+                 "sync_radio.log": os.path.join(ldir, "sync_radio.log"),
+                 "lyrics_pregen.log": os.path.join(ldir, "lyrics_pregen.log"),
+                 "vise.log": os.path.join(ldir, "vise.log")}
+        panel.log_path = lambda n: paths.get(n, "")
+        panel._panel_log_path = lambda: os.path.join(ldir, "panel.log")
+        panel._ctx = lambda: ({}, {}, [], "", None, {}, "netease")
+        panel._runners = lambda: []
+        home = os.path.join(tmp, "home")
+        os.makedirs(os.path.join(home, "Desktop"))
+        os.path.expanduser = lambda p0: home if p0 == "~" else old_expanduser(p0)
+
+        def _no_e(p0, *a, **k):
+            if str(p0).replace("/", "\\").rstrip("\\") == "E:":
+                return False
+            return old_isdir(p0, *a, **k)
+        os.path.isdir = _no_e
+        if hasattr(os, "startfile"):
+            os.startfile = lambda p0, *a, **k: None
+        panel.JOB.update({"id": 1, "name": "歌词预生成", "lines": ["后端任务行1"],
+                          "running": False, "done": True, "code": 0})
+        r = panel.api_log_export({"lines": ["UI行1"], "ops": []})
+        check("人话导出 ok", r.get("ok"), True)
+        rep = open(r["path"], "rb").read().decode("utf-8")
+        check_true("导出：lyrics_pregen.log 缺失 → 友好空态（无 FileNotFoundError / 读取失败）",
+                   "【lyrics_pregen.log】" in rep and "没有记录" in rep and "正常" in rep
+                   and "FileNotFoundError" not in rep and "读取失败" not in rep and "%r" not in rep)
+        check_true("导出：vise.log 缺失 → 友好空态", "【vise.log】" in rep and "还没有游戏日志" in rep)
+        check_true("导出：含「本次导出是那一刻的快照」说明", "说明：本次导出是导出那一刻的快照" in rep)
+        check_true("导出：含任务输出与日志内容", "UI行1" in rep and "同步一行" in rep and "测试操作" in rep)
+        # 还没跑过任务：占位文案
+        panel.JOB.update({"id": 2, "name": "", "lines": [], "running": False, "done": True, "code": None})
+        r2 = panel.api_log_export({"lines": [], "ops": []})
+        rep2 = open(r2["path"], "rb").read().decode("utf-8")
+        check_true("导出：无任务输出 → 「这次任务还没有输出」", "（这次任务还没有输出）" in rep2 and "（还没有运行过任务）" in rep2)
+        # 保存位置全写不进去 → 人话错误（不是 %r）
+        os.path.expanduser = lambda p0: os.path.join(tmp, "no_such_home") if p0 == "~" else old_expanduser(p0)
+        panel._panel_log_path = lambda: os.path.join(tmp, "no_such_home", "panel.log")
+
+        def _boom_open(*a, **k):
+            raise PermissionError(13, "Permission denied", "x")
+        with mock.patch.object(builtins, "open", side_effect=_boom_open):
+            with mock.patch.object(os, "makedirs", side_effect=PermissionError(13, "Permission denied", "x")):
+                r3 = panel.api_log_export({"lines": ["x"], "ops": []})
+        check("导出全失败 → ok False", r3.get("ok"), False)
+        check_true("导出全失败 → 人话提示（检查磁盘空间/权限）",
+                   "检查磁盘空间和文件夹权限" in (r3.get("error") or "")
+                   and "%r" not in (r3.get("error") or "")
+                   and "PermissionError" not in (r3.get("error") or ""), r3.get("error"))
+
+        # 5) 前端源码：助手 / 空态 / 不再拼英文 HTTP 兜底
+        with open(os.path.join(HERE, "panel.py"), "r", encoding="utf-8") as f:
+            src = f.read()
+        check_true("前端有 _msg / _toastErr 提示助手",
+                   "function _msg(e, fallback)" in src and "function _toastErr(prefix, e, fallback, ms)" in src)
+        check_true("前端连不上面板 → 可操作提示",
+                   "连不上面板服务：面板可能被关闭或正在重启，请重新打开「GTA6云电台」后再试" in src)
+        check_true("前端不再拼英文 HTTP 兜底、500 给人话",
+                   '"HTTP " + r.status' not in src and '面板内部出错了（" + r.status' in src)
+        check_true("前端日志空态表 LOG_EMPTY（lyrics_pregen.log 说明没内容是正常的）",
+                   "const LOG_EMPTY = {" in src and "LOG_EMPTY[name]" in src
+                   and "歌词预生成正常跑完不会写这个日志" in src)
+        check_true("日志下拉 / 说明把 lyrics_pregen.log 标成「出错时的记录」",
+                   'value="lyrics_pregen.log">lyrics_pregen.log（歌词生成出错时的记录）' in src
+                   and "歌词生成出错时才写的记录" in src)
+        check_true("导出提示区分「没自动打开」",
+                   "没能自动打开所在文件夹，请手动打开" in src and "已导出并打开所在目录：" in src)
+        check_true("后端日志缺失空态表齐全",
+                   all(k in src for k in ('"lyrics_pregen.log": "（没有记录）', '"panel.log": "（还没有面板操作记录',
+                                          '"sync_radio.log": "（还没有同步记录', '"vise.log": "（还没有游戏日志')))
+        check_true("panel.py 提示统一走 human_err（无 %r / repr(e)）",
+                   "from nr import humanerr as HE" in src and "%r" not in src and "repr(e)" not in src)
+        check_true("panel.py 日志选项说明更新（LOG_NOTE）",
+                   '"lyrics_pregen.log": "歌词生成出错时的记录（正常跑完不写这个日志）"' in src)
+
+        # 6) 脚本源码：过时文案更新 + 异常走 human_err
+        for fn in ("sync_radio.py", "lyrics_pregen.py"):
+            with open(os.path.join(HERE, fn), "r", encoding="utf-8") as f:
+                sf = f.read()
+            check_true("%s 过时文案改成一键安装 / 更新" % fn,
+                       "修复依赖" not in sf and "修复 Python 依赖" not in sf and "pip install pillow" not in sf
+                       and "一键安装 / 更新" in sf)
+            check_true("%s 不再把 %%r / repr(e) 甩给玩家" % fn, "%r" not in sf and "repr(e)" not in sf)
+        with open(os.path.join(HERE, "install_mod.py"), "r", encoding="utf-8") as f:
+            im = f.read()
+        check_true("install_mod.py 异常提示走 human_err",
+                   "from nr.humanerr import human_err" in im
+                   and '"改名失败：%s" % human_err(e)' in im
+                   and '"[配置] config.json 读取失败，跳过路径写入：%s" % human_err(e)' in im)
+        with open(os.path.join(HERE, "nr", "upgrade.py"), "r", encoding="utf-8") as f:
+            ug = f.read()
+        check_true("upgrade.py 异常提示走 human_err",
+                   "from .humanerr import human_err" in ug
+                   and '"歌词库占位补写失败：%s" % human_err(e)' in ug
+                   and "failed.append((rel, human_err(e)))" in ug)
+        with open(os.path.join(HERE, "make_clean_pkg.py"), "r", encoding="utf-8") as f:
+            mc = f.read()
+        check_true("make_clean_pkg.py 必需列表含 tools/nr/humanerr.py", '"/tools/nr/humanerr.py"' in mc)
+    finally:
+        panel._plog_write = old_plog
+        panel._ctx = old_ctx
+        panel.log_path = old_log_path
+        panel._panel_log_path = old_panel_log_path
+        panel._runners = old_runners
+        os.path.expanduser = old_expanduser
+        os.path.isdir = old_isdir
+        if old_startfile is not None:
+            os.startfile = old_startfile
+        panel.JOB.clear()
+        panel.JOB.update(old_job)
+        panel.JOB["lines"] = old_job_lines
         shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -1828,6 +2054,138 @@ def test_cross_fallback():
     check_true("旧的「VIP / 付费歌不做跨平台找源」文案已删除", "不做跨平台找源，直接跳过" not in ssrc)
 
 
+def test_panel_update_and_hardening_src():
+    """面板源码（v2.3）：顶栏更新小部件 + 每版强制弹窗 + 两枚斜切徽章 + 本地服务加固 + 自动更新安全要求。"""
+    with open(os.path.join(HERE, "panel.py"), "r", encoding="utf-8") as f:
+        src = f.read()
+    with open(os.path.join(HERE, "nr", "updater.py"), "r", encoding="utf-8") as f:
+        usrc = f.read()
+    # ---- 顶栏「检查更新 / 一键更新」小部件 ----
+    check_true("顶栏更新小部件 HTML 存在（upd-chip / upd-drop）",
+               'id="upd-chip"' in src and 'id="upd-drop"' in src and 'id="upd-chip-t"' in src)
+    check_true("更新前端函数齐全",
+               all(k in src for k in ("function renderUpd()", "function renderUpdDrop()", "function updCheck(",
+                                      "function updPoll()", "function updInstall(", "function updPollStart()",
+                                      "async function maybeAutoUpdCheck()")))
+    check_true("启动后自动检查一次更新（maybeAutoUpdCheck();）", "maybeAutoUpdCheck();" in src)
+    check_true("轮询状态不重复弹 toast（_doneToast / _errShown）",
+               "UPD._doneToast" in src and "UPD._errShown" in src)
+    check_true("前端调 /api/update/status | check | install 三个接口",
+               '"/api/update/status"' in src and '"/api/update/check"' in src and '"/api/update/install"' in src)
+    # ---- 每版强制弹一次的「本版更新」弹窗 ----
+    check_true("每版弹窗函数齐全",
+               all(k in src for k in ("function maybeVersionGuide()", "function _verGuideKey()",
+                                      "function _verGuideMark()", "function _verNotesSteps()",
+                                      "function _openVerGuide()")))
+    check_true("按版本号记一次（guide_ver_ + ST.version）",
+               '"guide_ver_" + String((ST && ST.version) || "")' in src)
+    check_true("refresh() 里调 maybeVersionGuide();（所有用户都弹，不看旧 noask）", "maybeVersionGuide();" in src)
+    # 回归（2026-12-22 截图）：版本弹窗两个按钮语义和登录/歌单引导相反 —— 主按钮「知道了」只关闭，
+    # 次按钮「查看完整更新说明」才打开发布页（之前接反：点「查看完整更新说明」只关弹窗，像页面消失）
+    check_true("版本弹窗按钮：知道了=关闭 / 查看完整更新说明=看完整说明",
+               '$("#gd-ok").onclick = _verGuideOk;' in src and '$("#gd-later").onclick = _verGuideMore;' in src
+               and "function _verGuideOk()" in src and "function _verGuideMore()" in src
+               and '_verGuideMark();\n  openVerNotes();' in src)
+    check_true("完整更新说明弹窗：本地直接看（ver-modal / openVerNotes / closeVerNotes / ST.notes）",
+               'id="ver-modal"' in src and 'id="ver-body"' in src and "function openVerNotes()" in src
+               and "function closeVerNotes()" in src and 'String((ST && ST.notes) || "")' in src
+               and 'b.textContent = raw;' in src)
+    check_true("没有更新说明时回退打开 release 页",
+               'if (!raw) { toast("这个版本没带更新说明，帮你打开 GitHub 发布页", 3500); openExt("releases"); return; }' in src)
+    # ---- 旧版开发目录残留：弹窗一键清理（2026-12-22 用户要求）----
+    check_true("旧版开发目录弹窗 HTML（dev-modal / dv-list / dv-noask）",
+               'id="dev-modal"' in src and 'id="dv-list"' in src and 'id="dv-noask"' in src
+               and 'onclick="devCleanup()"' in src and 'onclick="closeDevModal(false)"' in src)
+    check_true("开发目录弹窗函数齐全",
+               all(k in src for k in ("function maybeDevLeftovers()", "function closeDevModal(",
+                                      "async function devCleanup()", "function _devLeftHtml(")))
+    check_true("refresh() 里调 maybeDevLeftovers();（可「以后不再提示」）",
+               "maybeDevLeftovers();" in src and 'UI_NOASK["dev_leftover"] === 1' in src)
+    check_true("清理接口 /api/dev/cleanup + api_state 带 dev_leftovers",
+               'path == "/api/dev/cleanup"' in src and '"dev_leftovers": _dev_leftovers()' in src)
+    check_true("后端只删开发侧目录（不碰 profiles）",
+               "def api_dev_cleanup(" in src and "def _dev_leftovers()" in src
+               and "from nr import upgrade as UP" in src)
+    check_true("遮罩 / Esc 可关开发目录弹窗",
+               'm.id === "dev-modal"' in src and '$("#dev-modal").classList.contains("on")' in src)
+    # ---- 导出日志后自动打开保存目录 ----
+    check_true("导出成功后自动打开所在目录（_reveal_path + opened）",
+               "def _reveal_path(path):" in src and "opened = _reveal_path(p)" in src
+               and '"opened": bool(opened)' in src and "os.startfile(d)" in src)
+    check_true("前端导出提示已打开所在目录",
+               "已导出并打开所在目录：" in src)
+    check_true("登录/歌单引导仍用 guideGo / closeGuide（不被版本弹窗覆盖）",
+               '$("#gd-ok").onclick = guideGo;' in src and '$("#gd-later").onclick = closeGuide;' in src)
+    # ---- 两枚斜切徽章（GitHub 作者页 + 支持/投喂） ----
+    check_true("顶栏两枚徽章存在（badge gh / badge sup）",
+               'class="badge gh"' in src and 'class="badge sup"' in src and "class=\"ver-badges\"" in src.replace("'", "\""))
+    check_true("徽章走 openExt('github') / openExt('support')",
+               "openExt('github')" in src and "openExt('support')" in src)
+    check_true("外链白名单 EXT_URLS 固定常量（含 github / releases / support）",
+               "EXT_URLS = {" in src and '"github":' in src and '"releases":' in src and '"support":' in src)
+    check_true("外链只认 key、只允许 http/https",
+               "def open_ext_url(key):" in src and 'if key not in EXT_URLS:' in src
+               and 'if u.scheme not in ("http", "https") or not u.hostname:' in src)
+    check_true("POST /api/open_url 走白名单", 'path == "/api/open_url"' in src)
+    # ---- 面板本地服务加固（红灯 5） ----
+    check_true("token 常量时间比较（hmac.compare_digest）", "hmac.compare_digest(" in src and "def _check_token(self):" in src)
+    check_true("只接受本机 Host（防 DNS rebinding）", "def _host_ok(self):" in src
+               and 'names = ("127.0.0.1", "localhost", "[::1]")' in src)
+    check_true("GET 接口（首页 / ping / show 之外）也要 token",
+               'if path.startswith("/api/") and not self._check_token():' in src)
+    check_true("POST 全部要 token", "if not self._check_token():" in src and "def do_POST(self):" in src)
+    check_true("安全响应头（nosniff / no-referrer / X-Frame-Options DENY / no-store）",
+               'self.send_header("X-Content-Type-Options", "nosniff")' in src
+               and 'self.send_header("Referrer-Policy", "no-referrer")' in src
+               and 'self.send_header("X-Frame-Options", "DENY")' in src
+               and 'self.send_header("Cache-Control", "no-store")' in src)
+    # ---- 后端更新接口 ----
+    check_true("后端更新函数齐全",
+               all(k in src for k in ("def api_update_status()", "def update_check_async()",
+                                      "def update_install_async(", "def _update_install_worker(",
+                                      "def _relaunch_panel()", "def _ext_notes_text(")))
+    check_true("更新后重新拉起面板带 --after-update",
+               '"--after-update"' in src and 'ap.add_argument("--after-update"' in src)
+    check_true("一键更新只接受「刚检查到的新版本」且校验 version 一致",
+               'if not (ck.get("ok") and ck.get("newer")):' in src
+               and 'if ver != ck.get("version"):' in src)
+    check_true("安装包版本与清单版本对不上就取消", "和更新清单（v%s）对不上，已取消" in src)
+    # ---- 自动更新器安全要求（红灯 4） ----
+    check_true("清单地址固定 https://github.com/.../releases/latest/download/update.json",
+               'MANIFEST_URL = "https://github.com/' in usrc and "/releases/latest/download/update.json" in usrc)
+    check_true("更新器主机白名单 + 大小上限 + 受保护文件名单",
+               "ALLOWED_HOSTS = frozenset({" in usrc and "MAX_ZIP_BYTES" in usrc
+               and "MAX_MANIFEST_BYTES" in usrc and "PROTECT_NAMES = frozenset({" in usrc)
+    check_true("更新器有双校验（sha256 + 包内 SHA256SUMS）",
+               "def verify_zip(" in usrc and "SUMS_NAME" in usrc and "def parse_manifest(" in usrc)
+    check_true("更新器不写玩家数据（install_tree 有备份参数）",
+               "def install_tree(" in usrc and "backup_dir" in usrc)
+
+
+def test_clean_leftovers():
+    """upgrade.clean_leftovers：只删 MOD_DEV_DIRS 里的开发目录，profiles 永远不碰（面板一键清理用）。"""
+    from nr import upgrade as UP
+    tmp = tempfile.mkdtemp(prefix="nr_left_")
+    try:
+        r = os.path.join(tmp, "runner")
+        os.makedirs(os.path.join(r, "profiles"))
+        os.makedirs(os.path.join(r, "scripts", "examples"))
+        os.makedirs(os.path.join(r, "sdk"))
+        open(os.path.join(r, "profiles", "x.json"), "w").write("{}")
+        open(os.path.join(r, "sdk", "a.h"), "w").write("x")
+        open(os.path.join(r, "scripts", "examples", "e.luau"), "w").write("x")
+        check("find_leftovers 列出 sdk / scripts/examples", sorted(x[0] for x in UP.find_leftovers(r)),
+              ["scripts/examples", "sdk"])
+        rm, fl = UP.clean_leftovers(r)
+        check("clean_leftovers 删掉 2 个开发目录", sorted(x[0] for x in rm), ["scripts/examples", "sdk"])
+        check("clean_leftovers 没有失败项", fl, [])
+        check("clean_leftovers 不动 profiles", os.path.isdir(os.path.join(r, "profiles")), True)
+        check("clean_leftovers 删完后再查为空", UP.find_leftovers(r), [])
+        check("clean_leftovers 二次调用无操作", UP.clean_leftovers(r), ([], []))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _kind_of(fn):
     """调用 fn，返回它抛出的 SourceError.kind（没抛返回 None）。"""
     from nr.sources.base import err_kind
@@ -1860,10 +2218,13 @@ def main():
     test_panel_deps()
     test_repair_misnamed()
     test_panel_logs()
+    test_friendly_messages()
     test_panel_guide_and_bugfix_src()
     test_luau_oplog_src()
     test_lyrics_summary()
     test_cross_fallback()
+    test_panel_update_and_hardening_src()
+    test_clean_leftovers()
     print()
     if FAILS:
         print("%d 项失败：" % len(FAILS))

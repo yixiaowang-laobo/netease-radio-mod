@@ -1,0 +1,146 @@
+name: release
+
+# 自动发版（公开仓库后新增）：push 到 main 时，如果 tools/install_mod.py 的 VERSION 还是
+# 一个新版本（还没有对应的 GitHub Release），就自动打纯净版包 + 生成 update.json 并发布 Release。
+#
+# 为什么要发 Release：
+#   · 玩家面板的「检查更新 / 一键更新」读的是
+#     https://github.com/<repo>/releases/latest/download/update.json
+#   · 玩家下载的是 Release 资产里的纯净版 zip（tools/nr/updater.py 只认 GitHub 官方域名）
+#
+# 同一版本只发一次：已有 v<版本> 的 Release 就直接跳过（所以平时改文档 / 修小东西的 push
+# 不会重复发版）；真要重发同一个版本，先在 GitHub 上删掉旧 Release 再手动 workflow_dispatch，
+# 或者升版本号（tools/bump_version.py）后再 push。
+#
+# 安全：只用内置 GITHUB_TOKEN（permissions: contents: write），不引第三方 action、
+# 不引任何 secret；所有 action 固定到 commit SHA（和 ci.yml 同一套）。
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      # ⚠ 必须在 checkout 之前：Windows Git 默认 core.autocrlf=true 会把 CRLF 改成 LF，
+      # 那样 SHA256SUMS 与 bat（GBK+CRLF）字节全变 —— 和 ci.yml 同一防线。
+      - name: 关闭换行转换（必须在 checkout 之前）
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.safecrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          fetch-depth: 1
+          # make_clean_pkg.py 用 `git ls-files` 取文件清单，不需要完整历史
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+        with:
+          python-version: "3.11"
+
+      - name: 安装测试依赖
+        shell: bash
+        run: python -m pip install --disable-pip-version-check requests
+
+      - name: 读取版本号
+        id: ver
+        shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: |
+          VER=$(python -c "import re;print(re.search(r'^VERSION\s*=\s*\"([\d.]+)\"', open('tools/install_mod.py', encoding='utf-8').read(), re.M).group(1))")
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+          echo "版本号: v$VER"
+
+      # 已有同版本 Release → 跳过（平时 push 不重复发版）
+      - name: 检查是否已发布过该版本
+        id: exists
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${{ steps.ver.outputs.tag }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "已存在 Release ${{ steps.ver.outputs.tag }}，跳过发布"
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 仓库自检（快速：跳过 SHA256SUMS 重算）
+        if: steps.exists.outputs.skip != '1'
+        shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: python tools/check_repo.py --fast
+
+      - name: 打纯净版包
+        if: steps.exists.outputs.skip != '1'
+        shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: |
+          mkdir -p dist
+          python tools/make_clean_pkg.py --no-bump \
+            --out "dist/NetEaseRadio_v${{ steps.ver.outputs.version }}_clean.zip" \
+            --top "网易云电台Mod_v${{ steps.ver.outputs.version }}"
+
+      - name: 生成 update.json（自动更新清单）
+        if: steps.exists.outputs.skip != '1'
+        shell: bash
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
+        run: |
+          python tools/make_update_manifest.py \
+            --zip "dist/NetEaseRadio_v${{ steps.ver.outputs.version }}_clean.zip" \
+            --asset "NetEaseRadio_v${{ steps.ver.outputs.version }}_clean.zip" \
+            --out "dist/update.json" \
+            --date "$(date -u +%F)"
+
+      - name: 发布 GitHub Release（zip + update.json）
+        if: steps.exists.outputs.skip != '1'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          VER="${{ steps.ver.outputs.version }}"
+          NOTES="release-notes/更新说明_v${VER}.txt"
+          if [ ! -f "$NOTES" ]; then NOTES="dist/update.json"; fi
+          gh release create "$TAG" \
+            "dist/NetEaseRadio_v${VER}_clean.zip" \
+            "dist/update.json" \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "v${VER}" \
+            --notes-file "$NOTES" \
+            --latest
+
+      - name: 结果摘要
+        if: steps.exists.outputs.skip != '1'
+        shell: bash
+        run: |
+          {
+            echo "### 已发布 v${{ steps.ver.outputs.version }}"
+            echo ""
+            echo "- Release: \`v${{ steps.ver.outputs.version }}\`"
+            echo "- 资产: \`NetEaseRadio_v${{ steps.ver.outputs.version }}_clean.zip\`、\`update.json\`"
+            echo "- 更新清单: https://github.com/${{ github.repository }}/releases/latest/download/update.json"
+          } >> "$GITHUB_STEP_SUMMARY"

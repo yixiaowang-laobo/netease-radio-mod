@@ -21,6 +21,8 @@ import time
 
 import requests
 
+from .humanerr import human_err
+
 UA_APP = "QQMusic 14090008(android 15)"
 MUSICU_URL = "https://u.y.qq.com/cgi-bin/musicu.fcg"
 MQTT_HOST = "mu.y.qq.com"
@@ -47,19 +49,19 @@ def create_qr():
                                    "Referer": "https://y.qq.com/"}, timeout=15)
         j = r.json()
     except Exception as e:
-        raise QqMqttError("获取 QQ 音乐扫码二维码失败: %r" % (e,))
+        raise QqMqttError("获取 QQ 音乐扫码二维码失败：%s" % human_err(e))
     req = j.get("req_0") or j.get("req") or {}
     d = req.get("data") or {}
     qid = str(d.get("qrcodeID") or "")
     img_s = str(d.get("qrcode") or "")
     if not qid or "," not in img_s:
-        raise QqMqttError("QQ 音乐扫码接口没有返回二维码（code=%s）" % req.get("code"))
+        raise QqMqttError("QQ 音乐没有返回登录二维码（接口返回 code=%s），请稍后重试" % req.get("code"))
     try:
         img = base64.b64decode(img_s.split(",", 1)[1])
     except Exception:
         img = b""
     if not img.startswith(b"\x89PNG"):
-        raise QqMqttError("QQ 音乐扫码二维码图片异常")
+        raise QqMqttError("QQ 音乐返回的二维码图片有问题，请刷新二维码重试")
     return {"qrcode_id": qid, "image": img, "expires": int(d.get("expiresIn") or 300)}
 
 
@@ -86,7 +88,7 @@ def _dec_varint(buf, off=0):
         if not (d & 0x80):
             return val, i + 1
         mult *= 128
-    raise QqMqttError("MQTT 可变长度编码异常")
+    raise QqMqttError("扫码通道数据异常，请刷新二维码重试")
 
 
 def _u8(s):
@@ -96,12 +98,12 @@ def _u8(s):
 
 def _read_u8(buf, off):
     if off + 2 > len(buf):
-        raise QqMqttError("MQTT 字符串截断")
+        raise QqMqttError("扫码通道数据不完整，请刷新二维码重试")
     ln = struct.unpack(">H", buf[off:off + 2])[0]
     start = off + 2
     end = start + ln
     if end > len(buf):
-        raise QqMqttError("MQTT 字符串截断")
+        raise QqMqttError("扫码通道数据不完整，请刷新二维码重试")
     return buf[start:end].decode("utf-8", "replace"), end
 
 
@@ -122,7 +124,7 @@ def _parse_props(buf, off):
     """解析 MQTT 5 properties：返回 (user_props, other_props, next_offset)。"""
     res = _dec_varint(buf, off)
     if not res:
-        raise QqMqttError("MQTT properties 截断")
+        raise QqMqttError("扫码通道数据不完整，请刷新二维码重试")
     length, n = res
     cur = off + n
     end = cur + length
@@ -145,23 +147,23 @@ def _parse_props(buf, off):
             cur += 1
         elif pid in (0x09, 0x16):
             if cur + 2 > len(buf):
-                raise QqMqttError("MQTT properties 截断")
+                raise QqMqttError("扫码通道数据不完整，请刷新二维码重试")
             ln = struct.unpack(">H", buf[cur:cur + 2])[0]
             cur += 2 + ln
         elif pid == 0x0B:
             r = _dec_varint(buf, cur)
             if not r:
-                raise QqMqttError("MQTT properties 截断")
+                raise QqMqttError("扫码通道数据不完整，请刷新二维码重试")
             cur += r[1]
         else:
-            raise QqMqttError("不支持的 MQTT property 0x%02x" % pid)
+            raise QqMqttError("扫码通道协议不兼容，请刷新二维码重试")
     return user, other, end
 
 
 def _parse_connack(pkt):
     rem = _dec_varint(pkt, 1)
     if not rem:
-        raise QqMqttError("MQTT CONNACK 截断")
+        raise QqMqttError("扫码通道握手没完成，请刷新二维码重试")
     off = 1 + rem[1]
     reason = pkt[off + 1] if off + 1 < len(pkt) else 0x80
     user, other, _ = _parse_props(pkt, off + 2)
@@ -171,7 +173,7 @@ def _parse_connack(pkt):
 def _parse_publish(pkt):
     rem = _dec_varint(pkt, 1)
     if not rem:
-        raise QqMqttError("MQTT PUBLISH 截断")
+        raise QqMqttError("扫码通道消息不完整，请刷新二维码重试")
     cur = 1 + rem[1]
     _topic, cur = _read_u8(pkt, cur)
     if ((pkt[0] >> 1) & 0x03) > 0:
@@ -199,7 +201,7 @@ class _WebSocket:
             ctx = ssl.create_default_context()
             self.sock = ctx.wrap_socket(raw, server_hostname=host)
         except Exception as e:
-            raise QqMqttError("连接 MQTT 服务器失败: %r" % (e,))
+            raise QqMqttError("连接 QQ 音乐扫码服务器失败：%s" % human_err(e))
         self.sock.settimeout(timeout)
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         req = ("GET /%s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -211,15 +213,15 @@ class _WebSocket:
             while b"\r\n\r\n" not in buf:
                 chunk = self.sock.recv(4096)
                 if not chunk:
-                    raise QqMqttError("WebSocket 握手连接被关闭")
+                    raise QqMqttError("QQ 音乐扫码服务器关闭了连接，请稍后重试")
                 buf += chunk
         except QqMqttError:
             raise
         except Exception as e:
-            raise QqMqttError("WebSocket 握手失败: %r" % (e,))
+            raise QqMqttError("连接 QQ 音乐扫码服务器失败：%s" % human_err(e))
         head, _, rest2 = buf.partition(b"\r\n\r\n")
         if b" 101 " not in head.split(b"\r\n")[0]:
-            raise QqMqttError("WebSocket 握手被拒: %s" % head.split(b"\r\n")[0].decode("latin1", "replace"))
+            raise QqMqttError("QQ 音乐扫码服务器拒绝了连接，请稍后重试")
         self.buf = rest2
 
     def settimeout(self, t):
@@ -229,7 +231,7 @@ class _WebSocket:
         while len(self.buf) < n:
             chunk = self.sock.recv(4096)
             if not chunk:
-                raise QqMqttError("WebSocket 连接已关闭")
+                raise QqMqttError("QQ 音乐扫码连接断开了，请刷新二维码重试")
             self.buf += chunk
         out, self.buf = self.buf[:n], self.buf[n:]
         return out
@@ -276,7 +278,7 @@ class _WebSocket:
             if op == 0xA:      # pong
                 continue
             if op == 0x8:      # close
-                raise QqMqttError("WebSocket 连接已关闭")
+                raise QqMqttError("QQ 音乐扫码连接断开了，请刷新二维码重试")
             if op in (0x0, 0x1, 0x2):
                 buf += data
                 if fin:
@@ -327,7 +329,7 @@ class MobileQrSession:
             pkt = ws.recv()
             if (pkt[0] >> 4) != 2:
                 ws.close()
-                raise QqMqttError("MQTT CONNACK 异常")
+                raise QqMqttError("扫码通道握手异常，请刷新二维码重试")
             reason, _user, other = _parse_connack(pkt)
             if reason == 0:
                 sub_body = (b"\x00\x01"
@@ -343,7 +345,7 @@ class MobileQrSession:
                     if kind == 9:      # SUBACK
                         if (p[-1] if p else 0x80) >= 0x80:
                             ws.close()
-                            raise QqMqttError("MQTT 订阅被拒")
+                            raise QqMqttError("扫码通道订阅被拒绝，请刷新二维码重试")
                         ws.settimeout(1.0)
                         self.ws = ws
                         self.ready = True
@@ -352,14 +354,14 @@ class MobileQrSession:
                     if kind == 3:
                         self._packets.append(p)
                 ws.close()
-                raise QqMqttError("MQTT 订阅超时")
+                raise QqMqttError("扫码通道连接超时，请刷新二维码重试")
             # 重定向（0x9c / 0x9d）
             ref = other.get(0x1C) or ""
             ws.close()
             if reason in (0x9C, 0x9D) and ref and attempt < 3:
                 path = _redirect_path(path, ref)
                 continue
-            raise QqMqttError("MQTT CONNACK 被拒（0x%02x）" % reason)
+            raise QqMqttError("扫码通道握手被拒绝，请刷新二维码重试")
 
     # ---- 收事件 ----
     def poll(self, timeout=1.0):
@@ -391,7 +393,7 @@ class MobileQrSession:
                     self.last_ping = now
                 except Exception:
                     self.close()
-                    return {"type": "error", "message": "MQTT 连接断开"}
+                    return {"type": "error", "message": "QQ 音乐扫码连接断开了，请刷新二维码重试"}
             wait = min(0.3, max(0.05, deadline - now))
             try:
                 self.ws.settimeout(wait)
@@ -401,7 +403,7 @@ class MobileQrSession:
                 continue
             except Exception as e:
                 self.close()
-                return {"type": "error", "message": "MQTT 连接断开: %r" % (e,)}
+                return {"type": "error", "message": "QQ 音乐扫码连接断开了：%s" % human_err(e)}
         return {"type": "waiting"}
 
     def close(self):

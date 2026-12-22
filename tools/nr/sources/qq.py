@@ -17,6 +17,7 @@ from urllib.parse import quote, unquote
 
 import requests
 
+from ..humanerr import human_err
 from .base import (
     KIND_AUTH, KIND_NETWORK, KIND_NOCOPYRIGHT, KIND_NOTFOUND, KIND_OTHER,
     KIND_RATELIMIT, KIND_VIP, Source, SourceError, make_key, strip_prefix,
@@ -180,7 +181,7 @@ class QQSource(Source):
                                timeout=timeout)
             return r.json()
         except Exception as e:
-            raise SourceError("QQ 音乐接口请求失败: %r" % (e,), KIND_NETWORK)
+            raise SourceError("QQ 音乐接口请求失败：%s" % human_err(e), KIND_NETWORK)
 
     # ---------------- 登录 ----------------
     def login_qr(self, mode="qq"):
@@ -196,7 +197,7 @@ class QQSource(Source):
             try:
                 q = create_qr()
             except Exception as e:
-                raise SourceError("获取 QQ 音乐扫码二维码失败: %s" % e, KIND_NETWORK)
+                raise SourceError("获取 QQ 音乐扫码二维码失败：%s" % human_err(e), KIND_NETWORK)
             self._qr_qid = q["qrcode_id"]
             return {"key": q["qrcode_id"], "image": q["image"], "url": "",
                     "expires": q.get("expires") or 300}
@@ -209,7 +210,7 @@ class QQSource(Source):
             r = s.get("https://ssl.ptlogin2.qq.com/ptqrshow", params=p,
                       headers={"Referer": "https://y.qq.com/"}, timeout=15)
             if r.status_code != 200 or len(r.content) < 50:
-                raise SourceError("获取 QQ 登录二维码失败 (HTTP %s)" % r.status_code, KIND_NETWORK)
+                raise SourceError("获取 QQ 登录二维码失败（HTTP %s），请稍后重试" % r.status_code, KIND_NETWORK)
             qrsig = ""
             for c in s.cookies:
                 if c.name == "qrsig":
@@ -217,7 +218,7 @@ class QQSource(Source):
             if not qrsig:
                 qrsig = r.cookies.get("qrsig", "")
             if not qrsig:
-                raise SourceError("QQ 登录二维码缺少 qrsig", KIND_NETWORK)
+                raise SourceError("QQ 登录二维码不完整，请刷新二维码重试", KIND_NETWORK)
             self._qr_sig = qrsig
             return {"key": qrsig, "image": r.content,
                     "url": "https://ssl.ptlogin2.qq.com/ptqrshow?appid=716027609&daid=383",
@@ -225,14 +226,14 @@ class QQSource(Source):
         except SourceError:
             raise
         except Exception as e:
-            raise SourceError("获取 QQ 登录二维码失败: %r" % (e,), KIND_NETWORK)
+            raise SourceError("获取 QQ 登录二维码失败：%s" % human_err(e), KIND_NETWORK)
 
     def login_poll(self, key):
         if self._qr_mode == "qqmusic":
             return self._login_poll_mobile(key)
         qrsig = str(key or getattr(self, "_qr_sig", "") or "")
         if not qrsig:
-            return {"status": "error", "message": "缺少 qrsig，请刷新二维码"}
+            return {"status": "error", "message": "二维码信息丢失了，请刷新二维码"}
         try:
             p = {"u1": "https://graph.qq.com/oauth2.0/login_jump",
                  "ptqrtoken": str(hash33(qrsig)), "ptredirect": "100",
@@ -249,7 +250,7 @@ class QQSource(Source):
                                "Cookie": "qrsig=" + qrsig}, timeout=15)
             code, redirect, msg = parse_ptui(r.text)
         except Exception as e:
-            return {"status": "error", "message": "轮询失败: %r" % (e,)}
+            return {"status": "error", "message": "查询扫码结果失败：%s" % human_err(e)}
         if code == "66":
             return {"status": "waiting", "message": "请用 QQ 手机版扫码"}
         if code == "67":
@@ -257,7 +258,7 @@ class QQSource(Source):
         if code == "65":
             return {"status": "expired", "message": "二维码已过期，请刷新"}
         if code != "0":
-            return {"status": "error", "message": msg or ("扫码失败 code=%s" % code)}
+            return {"status": "error", "message": msg or "扫码没成功，请刷新二维码重试"}
         # 成功：跟随跳转收集 cookie → OAuth 拿 code → QQLogin 换 musickey
         try:
             cookies = _cookie_dict("; ".join(
@@ -275,13 +276,13 @@ class QQSource(Source):
                     "auth": {"cookie": self.cookie, "uid": acc["uid"],
                              "nickname": acc["nickname"]}}
         except Exception as e:
-            return {"status": "error", "message": "换取 QQ 音乐登录态失败: %s" % e}
+            return {"status": "error", "message": "换取 QQ 音乐登录态失败：%s" % human_err(e)}
 
     def _login_poll_mobile(self, key):
         """QQ 音乐 App 扫码：从 MQTT 推送事件取状态，成功时用 Login 换最终 musickey。"""
         qid = self._qr_qid or str(key or "")
         if not qid:
-            return {"status": "error", "message": "缺少 qrcodeID，请刷新二维码"}
+            return {"status": "error", "message": "二维码信息丢失了，请刷新二维码"}
         if self._qr_mqtt is None:
             from ..qq_mqtt import MobileQrSession
             self._qr_mqtt = MobileQrSession(qid)
@@ -297,13 +298,13 @@ class QQSource(Source):
             return {"status": "error", "message": "QQ 音乐扫码被取消或失败，请刷新二维码重试"}
         if typ == "error":
             self._close_qr_mqtt()
-            return {"status": "error", "message": ev.get("message") or "MQTT 连接失败"}
+            return {"status": "error", "message": ev.get("message") or "连接 QQ 音乐扫码服务器失败，请刷新二维码重试"}
         if typ == "cookies":
             try:
                 return self._finish_mobile_login(qid, ev.get("payload") or {})
             except Exception as e:
                 self._close_qr_mqtt()
-                return {"status": "error", "message": "换取 QQ 音乐登录态失败: %s" % e}
+                return {"status": "error", "message": "换取 QQ 音乐登录态失败：%s" % human_err(e)}
         return {"status": "waiting", "message": "请用 QQ音乐 App 扫码"}
 
     def _finish_mobile_login(self, qid, payload):
@@ -407,7 +408,7 @@ class QQSource(Source):
         if not m:
             m = re.search(r"code%3D([^&]+)", loc)
         if not m:
-            raise SourceError("OAuth 未返回 code（Location=%s）" % loc[:120], KIND_AUTH)
+            raise SourceError("QQ 授权没有完成（没拿到登录凭证），请重新扫码", KIND_AUTH)
         code = unquote(m.group(1))
         body = {"comm": {"g_tk": 5381, "platform": "yqq", "ct": 24, "cv": 0},
                 "req": {"module": "QQConnectLogin.LoginServer", "method": "QQLogin",
@@ -423,11 +424,11 @@ class QQSource(Source):
         try:
             j = r2.json()
         except Exception:
-            raise SourceError("QQLogin 响应不是 JSON", KIND_NETWORK)
+            raise SourceError("QQ 登录接口返回了看不懂的内容，请稍后重试", KIND_NETWORK)
         if j.get("code") not in (0, None) or (j.get("req") or {}).get("code") not in (0, None):
             msg = ((j.get("req") or {}).get("message") or (j.get("req") or {}).get("msg")
                    or j.get("message") or "code=%s" % j.get("code"))
-            raise SourceError("QQLogin 失败: %s" % msg, KIND_AUTH)
+            raise SourceError("QQ 登录失败：%s" % msg, KIND_AUTH)
         data = (j.get("req") or {}).get("data") or {}
         key = data.get("musickey") or data.get("music_key") or data.get("qqmusic_key") or ""
         if key:
@@ -472,8 +473,8 @@ class QQSource(Source):
         if int(res.get("code") or 0) != 0:
             msg = res.get("message") or res.get("msg") or ("code %s" % res.get("code"))
             if "登录" in str(msg) or str(res.get("code")) in ("80030", "10006"):
-                raise SourceError("读取 QQ 歌单失败（登录态可能失效）: %s" % msg, KIND_AUTH)
-            raise SourceError("读取 QQ 歌单失败: %s" % msg, KIND_OTHER)
+                raise SourceError("读取 QQ 歌单失败（登录可能失效，重新扫码试试）：%s" % msg, KIND_AUTH)
+            raise SourceError("读取 QQ 歌单失败：%s" % msg, KIND_OTHER)
         out = []
         for x in (res.get("data") or {}).get("v_playlist") or []:
             if not x.get("tid") or not x.get("dirName"):
@@ -500,7 +501,7 @@ class QQSource(Source):
         j = self._post_musicu(body)
         res = j.get("req_0") or {}
         if int(res.get("code") or 0) != 0:
-            raise SourceError("读取歌单失败: %s" % (res.get("message") or res.get("msg") or res.get("code")),
+            raise SourceError("读取歌单失败：%s" % (res.get("message") or res.get("msg") or res.get("code")),
                               KIND_AUTH if int(res.get("code") or 0) in (10004, 80030) else KIND_OTHER)
         data = res.get("data") or {}
         return data.get("songlist") or [], data

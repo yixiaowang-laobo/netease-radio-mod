@@ -16,6 +16,8 @@
   ⚠ 前缀规则与 install_mod.py 部署共用一份：tools/nr/layout.py 的
     MOD_DEV_DIRS / REPO_DEV_PREFIXES / KEEP_FILES（改规则只改 layout.py）
   文件名全排：见 EXCLUDE_NAME（开发文档、开发/维护脚本、隐私文件、生成物占位、打包脚本自己）
+              含 v2.3 新增：SECURITY.md（安全策略，开发侧）/ test_update.py / make_update_manifest.py（开发/发布脚本）；
+              LICENSE 与 THIRD_PARTY_NOTICES.md 会随包（MIT 与第三方许可合规要求，务必保留）
   扩展名：.pyc/.pyo/.log/.part/.tmp；目录名：__pycache__/music/removed-music/cache
 
 ⚠ 绝对不能排的（排了玩家就用不了，改规则前先看这里）：
@@ -119,6 +121,9 @@ EXCLUDE_NAME = {
     "diagnose_npc_voice.py",
     "test_split_song_name.py",
     "test_sources.py",
+    "test_update.py",      # v2.3 自动更新器离线单测（开发侧）
+    "make_update_manifest.py",  # v2.3 发布脚本：生成 update.json（只给 release workflow 用）
+    "SECURITY.md",         # 安全策略（开发 / 提 Issue 用，不给玩家）
     "launcher.py",         # 启动器源码；玩家用打包好的根目录 GTA6云电台.exe
     "build_exe.py",        # 打包 exe 的开发脚本（要 PyInstaller，只在开发机用）
     # 生成物占位。这里只排 radio_pc_config.luau：
@@ -150,7 +155,8 @@ PRIVATE_NAMES = {"config.json", "accounts.json", "runner_paths.json", "sync_stat
 DEV_PY_NAMES = {"check_repo.py", "make_sums.py", "make_release.py", "make_clean_pkg.py",
                 "bump_version.py",
                 "localize_custom_radio.py", "diagnose_npc_voice.py",
-                "test_split_song_name.py", "test_sources.py",
+                "test_split_song_name.py", "test_sources.py", "test_update.py",
+                "make_update_manifest.py",
                 "launcher.py", "build_exe.py"}
 
 
@@ -364,7 +370,8 @@ def main():
                 dev_left.append(n)
         pyc = [n for n in names if n.endswith((".pyc", ".pyo"))]
         ag = [n for n in names if os.path.basename(n) in
-              ("AGENTS.md", "CONTRIBUTING.md", "CHANGELOG.md", ".gitattributes", ".gitignore")]
+              ("AGENTS.md", "CONTRIBUTING.md", "CHANGELOG.md", ".gitattributes", ".gitignore",
+               "SECURITY.md")]
         dev_py = [n for n in names if os.path.basename(n) in DEV_PY_NAMES]
         # 正向断言（少了玩家就用不了）
         profiles = [n for n in names if "/mod/profiles/" in "/" + n]
@@ -373,8 +380,10 @@ def main():
         for need in ("/tools/find_python.bat", "/tools/panel.py",
                      "/tools/install_mod.py", "/tools/sync_radio.py",
                      "/tools/start_game.py", "/tools/lyrics_pregen.py",
-                     "/tools/gen_radio_pc_config.py", "/" + EXE_NAME,
-                     "/" + NOTES_NAME, "/" + CHANGELOG_NAME, "/" + SUMS_NAME):
+                     "/tools/gen_radio_pc_config.py", "/tools/nr/updater.py",
+                     "/tools/nr/humanerr.py",
+                     "/" + EXE_NAME, "/" + NOTES_NAME, "/" + CHANGELOG_NAME,
+                     "/" + SUMS_NAME, "/LICENSE", "/THIRD_PARTY_NOTICES.md"):
             if not any(n.endswith(need) for n in names):
                 fails.append("缺少必需文件: %s" % need)
         root_exes = [n for n in names if n.count("/") == 1 and n.lower().endswith(".exe")]

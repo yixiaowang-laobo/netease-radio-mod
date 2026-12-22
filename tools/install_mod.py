@@ -28,9 +28,10 @@ from nr import discover  # noqa: E402
 from nr import layout  # noqa: E402
 from nr import prefs  # noqa: E402
 from nr import upgrade  # noqa: E402
+from nr.humanerr import human_err  # noqa: E402
 
 MOD_DIR = os.path.join(os.path.dirname(HERE), "mod")
-VERSION = "2.2"
+VERSION = "2.3"
 
 # 这些是「运行时由 tools\ 下的脚本预生成」的文件：仓库里只放占位（给校验器/打包用），
 # 安装时不能拿占位覆盖 runner 里已经生成好的真数据。
@@ -112,7 +113,7 @@ def disable_conflict_plugins(runner):
             os.replace(src, dst)
             notes.append((name, os.path.basename(dst)))
         except Exception as e:
-            notes.append((name, "改名失败: %s" % e))
+            notes.append((name, "改名失败：%s" % human_err(e)))
     return notes
 
 
@@ -248,7 +249,7 @@ def sync_config_paths(runners):
         with open(cfg_path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
     except Exception as e:
-        print("[配置] config.json 读取失败，跳过路径写入:", e)
+        print("[配置] config.json 读取失败，跳过路径写入：%s" % human_err(e))
         return
 
     gr = cfg.setdefault("game_radio", {})
@@ -306,7 +307,7 @@ def sync_config_paths(runners):
             else:
                 cfg["provider"] = "netease"
         except Exception as e:
-            print("[配置] 迁移 runner 设置失败（不影响安装）:", e)
+            print("[配置] 迁移 runner 设置失败（不影响安装）：%s" % human_err(e))
 
     with open(cfg_path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
@@ -456,6 +457,7 @@ def main():
         for d, rel, n in leftovers:
             print("   %s  (%d 个文件)" % (rel, n))
         print("   这些是 VISE 的示例/文档/开发工具，游戏不会加载它们。")
+        print("   （也可以在面板里点「一键清理」自动删掉这几个目录）")
 
     if todos:
         print("\n" + "-" * 62)

@@ -48,6 +48,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+from nr.humanerr import human_err as _human  # noqa: E402
+
 BASE = "https://music.163.com"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
@@ -1725,7 +1727,7 @@ def main():
         print("没找到 VODKA runner 目录（可以用 --runner 指定）")
         return 1
     if Image is None:
-        print("[警告] 没装 Pillow：歌词 PNG 无法渲染（pip install pillow）")
+        print("[警告] 缺少 Pillow 组件，歌词图片画不出来：请到面板「工具」页点「一键安装 / 更新」补装（文字歌词不受影响）")
     if not _acquire_lock():
         print("已有另一个歌词预生成在运行，本次跳过（等它写完歌词库即可）")
         return 0
@@ -1759,18 +1761,18 @@ if __name__ == "__main__":
         print("=" * 60)
         lines = [l for l in tb.strip().splitlines() if l.strip()]
         if lines:
-            print(" 原因：" + lines[-1].strip())
+            print(" 原因：" + _human(lines[-1].strip(), "程序意外中断了"))
             loc = [l.strip() for l in lines if l.strip().startswith("File ")]
             if loc:
                 print(" 位置：" + loc[-1])
         print()
         print(" 常见原因和办法：")
         print("   1) 网络不通 / 网易云接口暂时不可用 -> 稍后重试")
-        print("   2) 缺 Python 库（pillow 等）      -> 面板 → 工具 → 修复 Python 依赖")
+        print("   2) 缺 Python 库（pillow 等）      -> 面板 → 工具 → 点「一键安装 / 更新」补装")
         print("   3) 歌曲文件被占用 / 磁盘满        -> 关掉播放器再试")
         print()
-        print(" 详细信息已写入 tools\\lyrics_pregen.log")
-        print(" 歌词没生成不影响电台播放，只是游戏里看不到歌词。")
+        print(" 详细记录已写入 tools\\lyrics_pregen.log（面板「任务输出」页点「导出日志」也会带上）")
+        print(" 歌词没生成不影响电台播放，只是游戏里看不到歌词；稍后再点一次「歌词预生成」即可重试。")
         print("=" * 60)
         print()
         try:

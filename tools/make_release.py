@@ -23,7 +23,7 @@ import zipfile
 from datetime import date
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VERSION = "2.2"
+VERSION = "2.3"
 ARCHIVE_ROOT = r"K:\全部产物归档"
 RELEASE_NOTES_DIR = os.path.join(ROOT, "release-notes")
 

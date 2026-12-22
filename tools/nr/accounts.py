@@ -13,7 +13,7 @@
     "updated": "2026-12-18 17:00:00",
     "provider": "netease",                 // 上次用的音源（仅记录，真源是 runner 的 prefs）
     "accounts": {
-      "netease": {"cookie": "...", "uid": 121617065, "nickname": "...", "vip": true, "vip_label": "黑胶VIP", "updated": "..."},
+      "netease": {"cookie": "...", "uid": 123456, "nickname": "...", "vip": true, "vip_label": "黑胶VIP", "updated": "..."},
       "qq":      {"cookie": "...", "uid": "12345", ...},
       "kugou":   {"cookie": "...", "uid": "12345", ...}
     }
@@ -28,6 +28,7 @@ import os
 import time
 
 from . import config as C
+from .humanerr import human_err
 from .sources import normalize_provider
 
 ACCOUNTS_SCHEMA = "nr.accounts.v1"
@@ -205,7 +206,7 @@ def qr_login(source, provider, on_qr=None, on_status=None, stop=None,
         else:
             qr = source.login_qr()
     except Exception as e:
-        return {"status": "error", "message": str(e), "account": None}
+        return {"status": "error", "message": human_err(e, "获取登录二维码失败，请重试一次"), "account": None}
     if on_qr:
         try:
             on_qr(qr)
@@ -222,7 +223,7 @@ def qr_login(source, provider, on_qr=None, on_status=None, stop=None,
         try:
             st = source.login_poll(key)
         except Exception as e:
-            st = {"status": "error", "message": "轮询失败: %r" % (e,)}
+            st = {"status": "error", "message": "查询扫码结果失败：%s" % human_err(e)}
         s = st.get("status")
         if s != last:
             last = s

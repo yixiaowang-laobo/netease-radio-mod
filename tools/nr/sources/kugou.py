@@ -26,6 +26,7 @@ from urllib.parse import unquote
 
 import requests
 
+from ..humanerr import human_err
 from .base import (
     KIND_AUTH, KIND_NETWORK, KIND_NOCOPYRIGHT, KIND_NOTFOUND, KIND_OTHER,
     KIND_RATELIMIT, KIND_RISK, KIND_VIP, Source, SourceError, make_key, strip_prefix,
@@ -482,7 +483,7 @@ class KugouSource(Source):
                 r = self.http.post(url, params=p, data=(ds.encode("utf-8") if ds else b""),
                                    headers=h, timeout=timeout)
         except Exception as e:
-            raise SourceError("酷狗接口请求失败: %r" % (e,), KIND_NETWORK)
+            raise SourceError("酷狗接口请求失败：%s" % human_err(e), KIND_NETWORK)
         return self._parse(r)
 
     def _parse(self, r):
@@ -490,24 +491,24 @@ class KugouSource(Source):
         try:
             j = r.json()
         except Exception:
-            raise SourceError("酷狗接口返回非 JSON (HTTP %s)" % r.status_code, KIND_NETWORK)
+            raise SourceError("酷狗接口返回了看不懂的内容（HTTP %s），请稍后重试" % r.status_code, KIND_NETWORK)
         st = j.get("status")
         ec = j.get("error_code") or j.get("errcode") or 0
         if st == 1 or (st is None and not ec):
             return j
         if ec in _AUTH_CODES or ssa:
-            raise SourceError("酷狗需要登录或登录已失效（error_code=%s）" % (ec or ssa), KIND_AUTH)
+            raise SourceError("酷狗需要登录或登录已失效（error_code=%s），请重新扫码登录" % (ec or ssa), KIND_AUTH)
         if ec in _RISK_CODES or ssa:
-            raise SourceError("酷狗风控/需要验证（error_code=%s）" % ec, KIND_RISK)
+            raise SourceError("酷狗要求验证（error_code=%s），稍后再试或重新登录" % ec, KIND_RISK)
         if ec == 200103:
-            raise SourceError("酷狗该功能需要登录（error_code=%s）" % ec, KIND_AUTH)
+            raise SourceError("这个功能需要先登录酷狗（error_code=%s）" % ec, KIND_AUTH)
         if not ec and st:
             # status 非 0 但没有 error_code：是业务状态而不是接口错误
             # （如 /tracker/v5/url 返回 status=2 = 需要 VIP/付费，没有 url）——
             # 交给上层按 status 判断（参考实现也只在 status===0 或 error_code 非 0 时算失败）
             return j
         msg = j.get("error") or j.get("errmsg") or j.get("msg") or ("error_code=%s" % ec)
-        raise SourceError("酷狗接口失败: %s" % msg, KIND_OTHER)
+        raise SourceError("酷狗接口失败：%s" % msg, KIND_OTHER)
 
     def _cloud_post(self, path, data, timeout=15):
         """云歌单服务（cloudlist.service.kugou.com）加密协议：AES-128-CBC 体 + RSA 会话串 p。"""
@@ -525,14 +526,14 @@ class KugouSource(Source):
         except SourceError:
             raise
         except Exception as e:
-            raise SourceError("酷狗云歌单 RSA 加密失败: %r" % (e,), KIND_NETWORK)
+            raise SourceError("读取酷狗云歌单失败（加密出错）：%s" % human_err(e), KIND_NETWORK)
         params = {"appid": APPID, "clientver": CLIENTVER, "mid": self._mid,
                   "clienttime": ct, "key": key, "dfid": self._dfid, "p": p}
         try:
             body = _aes_cbc_encrypt(json.dumps(data, ensure_ascii=False,
                                                separators=(",", ":")).encode("utf-8"), k, iv)
         except Exception as e:
-            raise SourceError("酷狗云歌单 AES 加密失败: %r" % (e,), KIND_NETWORK)
+            raise SourceError("读取酷狗云歌单失败（加密出错）：%s" % human_err(e), KIND_NETWORK)
         headers = {"x-router": "cloudlist.service.kugou.com", "dfid": self._dfid,
                    "clienttime": str(ct), "mid": self._mid, "kg-rc": "1",
                    "kg-thash": "5d816a0", "kg-rec": "1",
@@ -543,7 +544,7 @@ class KugouSource(Source):
             r = self.http.post("https://gateway.kugou.com" + path, params=params,
                                data=body, headers=headers, timeout=timeout)
         except Exception as e:
-            raise SourceError("酷狗云歌单请求失败: %r" % (e,), KIND_NETWORK)
+            raise SourceError("酷狗云歌单请求失败：%s" % human_err(e), KIND_NETWORK)
         raw = r.content
         text = ""
         try:
@@ -558,16 +559,16 @@ class KugouSource(Source):
         try:
             j = json.loads(text)
         except Exception:
-            raise SourceError("酷狗云歌单响应无法解析", KIND_NETWORK)
+            raise SourceError("酷狗云歌单返回了看不懂的内容，请稍后重试", KIND_NETWORK)
         st = j.get("status")
         ec = j.get("error_code") or j.get("errcode") or 0
         if st == 1 or (st is None and not ec):
             return j
         if ec in _AUTH_CODES:
-            raise SourceError("酷狗登录已失效（error_code=%s）" % ec, KIND_AUTH)
+            raise SourceError("酷狗登录已失效（error_code=%s），请重新扫码登录" % ec, KIND_AUTH)
         if ec in _RISK_CODES:
-            raise SourceError("酷狗风控/需要验证（error_code=%s）" % ec, KIND_RISK)
-        raise SourceError("酷狗云歌单失败: %s" % (j.get("error") or j.get("errmsg") or ("error_code=%s" % ec)), KIND_OTHER)
+            raise SourceError("酷狗要求验证（error_code=%s），稍后再试或重新登录" % ec, KIND_RISK)
+        raise SourceError("酷狗云歌单失败：%s" % (j.get("error") or j.get("errmsg") or ("error_code=%s" % ec)), KIND_OTHER)
 
     # ---------------- 登录 ----------------
     def register_device(self, force=False):
@@ -611,10 +612,10 @@ class KugouSource(Source):
                                params=params, data=body.encode("utf-8"), headers=headers, timeout=15)
             j = _kx_aes_unseal(r.content, seed)
         except Exception as e:
-            raise SourceError("酷狗设备注册失败: %r" % (e,), KIND_NETWORK)
+            raise SourceError("酷狗设备注册失败：%s" % human_err(e), KIND_NETWORK)
         dfid = ((j or {}).get("data") or {}).get("dfid") or ""
         if j.get("status") != 1 or not dfid:
-            raise SourceError("酷狗设备注册失败（%s）" % (j.get("error") or j.get("status")), KIND_OTHER)
+            raise SourceError("酷狗设备注册失败（%s），请稍后重试" % (j.get("error") or j.get("status")), KIND_OTHER)
         self._dfid = str(dfid)
         self._cookies["dfid"] = self._dfid
         self._cookies["mid"] = self._mid
@@ -639,7 +640,7 @@ class KugouSource(Source):
                              headers={"User-Agent": UA_WEB})
             j = r.json()
         except Exception as e:
-            raise SourceError("获取酷狗登录二维码失败: %r" % (e,), KIND_NETWORK)
+            raise SourceError("获取酷狗登录二维码失败：%s" % human_err(e), KIND_NETWORK)
         d = j.get("data") or {}
         key = d.get("qrcode") or ""
         img = b""
@@ -652,7 +653,7 @@ class KugouSource(Source):
                 except Exception:
                     img = b""
         if not key:
-            raise SourceError("酷狗登录二维码缺少 qrcode key（%s）" % (j.get("error_code") or j.get("status")), KIND_NETWORK)
+            raise SourceError("酷狗登录二维码不完整（%s），请刷新二维码重试" % (j.get("error_code") or j.get("status")), KIND_NETWORK)
         return {"key": key, "image": img,
                 "url": "https://h5.kugou.com/apps/loginQRCode/html/index.html?qrcode=" + key,
                 "expires": 300, "_mid": mid}
@@ -729,7 +730,7 @@ class KugouSource(Source):
                              params=p, timeout=15, headers={"User-Agent": UA_WEB})
             j = r.json()
         except Exception as e:
-            return {"status": "error", "message": "轮询失败: %r" % (e,)}
+            return {"status": "error", "message": "查询扫码结果失败：%s" % human_err(e)}
         d = j.get("data") or {}
         st = d.get("status")
         if st == 1:
@@ -742,7 +743,7 @@ class KugouSource(Source):
             token = d.get("token") or ""
             uid = d.get("userid") or ""
             if not token:
-                return {"status": "error", "message": "酷狗登录成功但未返回 token"}
+                return {"status": "error", "message": "酷狗登录成功但没拿到登录凭证，请重新扫码"}
             self._cookies.update({"token": str(token), "userid": str(uid), "mid": mid})
             self._mid = mid
             if d.get("dfid"):
@@ -764,7 +765,7 @@ class KugouSource(Source):
                 acc = {"uid": str(uid), "nickname": "酷狗用户 %s" % uid, "vip": False, "vip_label": ""}
             return {"status": "success", "message": "登录成功", "account": acc,
                     "auth": {"cookie": self.cookie, "uid": acc["uid"], "nickname": acc["nickname"]}}
-        return {"status": "error", "message": d.get("msg") or ("未知状态 status=%s" % st)}
+        return {"status": "error", "message": d.get("msg") or "扫码没成功，请刷新二维码重试"}
 
     def fetch_account(self):
         if not self._logged_in():
@@ -1169,7 +1170,7 @@ class KugouSource(Source):
             raise SourceError("找不到「我喜欢」歌单", KIND_NOTFOUND)
         ids = self.playlist_info(fav["id"])["ids"]
         if not ids:
-            raise SourceError("「我喜欢」歌单为空或读取失败", KIND_NOTFOUND)
+            raise SourceError("「我喜欢」歌单是空的或读取失败", KIND_NOTFOUND)
         return ids
 
     def daily_ids(self):
@@ -1202,12 +1203,12 @@ class KugouSource(Source):
                               headers={"User-Agent": UA_WEB}, timeout=15)
             j = r.json()
         except Exception as e:
-            raise SourceError("获取酷狗歌曲信息失败: %r" % (e,), KIND_NETWORK)
+            raise SourceError("获取酷狗歌曲信息失败：%s" % human_err(e), KIND_NETWORK)
         if not j.get("songName") and not j.get("fileName"):
             # 2026-12-20：旧接口对新版曲库 hash 返回 {"errcode":2,"error":"请求参数无效"}
             # （酷狗 web 接口认这个 hash、歌是存在的）→ 不能当「已下架」永久拉黑（KIND_OTHER 不记 seen）
             if j.get("errcode") == 2 or "参数无效" in str(j.get("error") or ""):
-                raise SourceError("酷狗旧接口不认这个 hash（%s）" % (j.get("error") or "errcode 2"), KIND_OTHER)
+                raise SourceError("酷狗旧接口不认这首歌（%s）" % (j.get("error") or "errcode 2"), KIND_OTHER)
             raise SourceError("酷狗歌曲不存在或已下架", KIND_NOTFOUND)
         artist = j.get("singerName") or j.get("author_name") or ""
         artists = " / ".join(x for x in str(artist).split("、") if x)
@@ -1260,7 +1261,7 @@ class KugouSource(Source):
                               headers={"User-Agent": UA_ANDROID}, timeout=15)
             j = r.json()
         except Exception as e:
-            raise SourceError("酷狗取流失败: %r" % (e,), KIND_NETWORK)
+            raise SourceError("酷狗取流失败：%s" % human_err(e), KIND_NETWORK)
         st = j.get("status")
         if st == 1:
             urls = j.get("url") or []
@@ -1304,7 +1305,7 @@ class KugouSource(Source):
                               sign_key_hash=h, dfid=dfid)
         except SourceError as e:
             if e.kind == KIND_RISK:
-                raise SourceError("酷狗风控/需要验证（20028）：登录态与设备不匹配或请求过频", KIND_RISK)
+                raise SourceError("酷狗要求验证（20028）：登录状态和设备对不上，或请求太频繁，稍后再试", KIND_RISK)
             raise
         self._v5_status = j.get("status")
         data = j.get("data") or {}
@@ -1451,7 +1452,7 @@ class KugouSource(Source):
                     info, h, meta = info2, h2, meta2
         if not info.get("url"):
             if risk:
-                raise SourceError("酷狗风控拦截（20028）：登录态与设备不匹配，请退出登录后重新扫码", KIND_RISK)
+                raise SourceError("酷狗拦截了请求（20028）：登录状态和设备对不上，请退出登录后重新扫码", KIND_RISK)
             self._raise_url_error(meta, info)
         m = {k: v for k, v in meta.items() if not k.startswith("_")}
         # ext 可能是空串（服务端没标、URL 也看不出后缀）→ 交给 sync_radio 按文件头嗅探真实格式

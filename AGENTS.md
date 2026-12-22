@@ -16,7 +16,7 @@
 直接 `git commit -m "..."`，什么都不加。禁止 `git -c user.name=... -c user.email=... commit`、
 `GIT_AUTHOR_NAME` / `GIT_COMMITTER_*` 环境变量、`--author="..."`、临时 `git config user.name`。
 身份只由 `git config` 决定。用 `@local` 之类假邮箱会让 GitHub 认不出作者、头像变默认方块、贡献图不计数。
-> 本仓库历史上已因此产生两种假身份：`haidou <haidou@local>`（8 个提交）、`wangwenbo <wangwenbo@local>`（3 个提交）。
+> 本仓库历史上已因此产生两种 `@local` 假身份（共 11 个提交），已统一改写为 GitHub noreply 身份。
 
 **2. ⛔ 本地改完别自己 PR / 别推 main。**
 改动只留在工作区或本地分支，等用户验证完并**明确说「进行PR」或「提交」**才推送。
@@ -32,6 +32,8 @@
 - **外发给玩家的「纯净版」= `python tools\make_clean_pkg.py`**（只留玩家双击就能用的最小集：根入口 `GTA6云电台.exe` + 备用 `网易云电台.bat` + `README_必读.txt` + `AI安装指令.md` + `更新说明.txt` + `mod\` 运行文件 + `tools\` 运行脚本（含 `panel.py`）+ `docs\` 两张图 + 包内 `SHA256SUMS.txt`；排掉开发文档、开发脚本、`mod/sdk`、`mod/tools`、`mod/scripts/examples`、`mod/docs`、`mod/mods`、`.github`、`release-notes`、`.gitattributes/.gitignore`）。**排除规则以 `tools/nr/layout.py` 为唯一真源**（部署 `install_mod.py` 与打包共用同一份 `MOD_DEV_DIRS` / `REPO_DEV_PREFIXES` / `KEEP_FILES`），自检有正向断言：`mod/profiles/`、歌词库占位、`tools/panel.py`、根 exe 恰 1 个（`GTA6云电台.exe`）、根 bat 恰 1 个（`网易云电台.bat`）。
 - **开发快照 = `python tools\make_release.py`**（完整仓库快照，只排 8 个开发文档 + `.github/`，给开发者/备份用，**不是外发包**）。
 - 玩家文档（`README_必读.txt` / `AI安装指令.md`）引用的文件必须真在纯净版里；新增开发文档/开发脚本要同步加进 `make_clean_pkg.py` 的排除表。
+- **v2.3 自动更新 / 发版**：面板顶栏「检查更新」读 `https://github.com/yixiaowang-laobo/netease-radio-mod/releases/latest/download/update.json`（`tools/nr/updater.py` 只认 GitHub 官方 HTTPS 域名 + 清单/SHA256/zip 双校验 + 隐私文件不覆盖 + 失败回滚）；push main 后 `.github/workflows/release.yml` 发现 `VERSION` 是一个没有 Release 的新版本就自动打纯净版（`make_clean_pkg.py --no-bump`）+ `tools/make_update_manifest.py` 生成 `update.json` + `gh release create` 上传（zip 资产名 `NetEaseRadio_v<版本>_clean.zip`，和 `update.json` 里的 `zip_url` 必须一致，所以手动重发也要保持同名）。改更新器跑 `python tools\test_update.py`（68 项）。
+- **公开仓库安全**（v2.3 · 2026-12-22）：已加 `LICENSE`（MIT）/ `THIRD_PARTY_NOTICES.md`（**不得删**）/ `SECURITY.md`（不进纯净版）；面板只接受本机 Host（防 DNS rebinding）、除 `/ /api/ping /api/show` 外接口都要 `X-NR-Token`、`hmac.compare_digest` 常量时间比较、响应加 `nosniff` / `no-referrer` / `X-Frame-Options: DENY`；外链只走 `EXT_URLS` 固定白名单（`POST /api/open_url` 只收 key）；文档/示例/日志别写真实 UID、本机路径、cookie、token。
 
 ---
 

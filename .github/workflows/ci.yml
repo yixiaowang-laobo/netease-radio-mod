@@ -36,12 +36,14 @@ jobs:
           git config --global core.eol lf
           git config --global core.safecrlf false
 
-      - uses: actions/checkout@v7
+      # 公开仓库供应链加固：第三方 action 固定到 commit SHA（注释保留可读的版本号），
+      # 避免上游 tag 被改指向后执行了非预期代码。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           # check_repo.py 靠 `git ls-files` 判断清单；浅克隆足够，但要能跑 git 命令
           fetch-depth: 1
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: "3.11"
 

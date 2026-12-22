@@ -24,13 +24,17 @@
 """
 import argparse
 import base64
+import hashlib
+import hmac
 import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -45,15 +49,26 @@ if HERE not in sys.path:
 from nr import accounts as A  # noqa: E402
 from nr import config as C  # noqa: E402
 from nr import prefs as P  # noqa: E402
+from nr import humanerr as HE  # noqa: E402
 from nr.sources import (  # noqa: E402
     PROVIDER_META, PROVIDERS, SourceError, get_source, is_valid_provider,
     normalize_provider, provider_name,
 )
 
 import sync_radio as S  # noqa: E402
+from nr import updater as U  # noqa: E402
+from nr import upgrade as UP  # noqa: E402
 
-VERSION = "2.2"
+VERSION = "2.3"
 TOKEN = secrets.token_urlsafe(18)
+ROOT = os.path.dirname(HERE)   # 面板安装目录根（tools 的上一级）：自动更新覆盖的就是这里
+# 面板里允许打开的外链（固定常量，前端只能传 key，不能传任意 URL）
+EXT_URLS = {
+    "github": "https://github.com/yixiaowang-laobo",
+    "releases": "https://github.com/yixiaowang-laobo/netease-radio-mod/releases/latest",
+    "support": "",   # 支持 / 投喂页占位：拿到链接后填这里（只填 http/https）
+}
+UPDATE_LOCK = threading.Lock()
 JOB_LOCK = threading.Lock()
 JOB = {"id": 0, "name": "", "lines": [], "running": False, "done": True, "code": None}
 # 面板直接操作记录（不走后台任务的：删歌 / 改音质 / 保存歌单来源 / 切换音源 / 登录 / 退出登录…），
@@ -201,7 +216,7 @@ def save_ui(patch):
                 json.dump(cur, f, ensure_ascii=False, indent=2)
             os.replace(tmp, path)
         except Exception as e:
-            raise ValueError("保存 UI 设置失败：%r" % (e,))
+            raise ValueError("保存界面设置失败：%s" % HE.human_err(e))
         return cur
 
 
@@ -403,7 +418,270 @@ def api_state():
         "pool": _pool_info(cfg, gr, dirs, primary, runner, prefs),
         "ui": load_ui(),
         "job": _job_brief(),
+        "dev_leftovers": _dev_leftovers(),   # 旧版留下的开发侧目录（面板「一键清理」弹窗用）
+        "notes": _ext_notes_text(VERSION),   # 本版更新说明要点（每版强制引导弹窗用；只读展示）
     }
+
+
+# ---------------------------------------------------------------------- 旧版开发目录残留（清理）
+def _dev_leftovers():
+    """所有 runner 里旧版留下的开发侧目录：[{"runner","rel","n"}...]。"""
+    out = []
+    for d in _runners():
+        try:
+            for rel, n in UP.find_leftovers(d):
+                out.append({"runner": d, "rel": rel, "n": n})
+        except Exception:
+            continue
+    return out
+
+
+def api_dev_cleanup(body=None):
+    """清理旧版留下的开发侧目录（docs / sdk / tools / mods / scripts/examples）。
+
+    只删 nr/layout.py 的 MOD_DEV_DIRS 里那几项；profiles 是 VISE 运行时必需，永远不碰。
+    返回 {"ok", "removed": [{"runner","rel","n"}], "failed": [{"runner","rel","error"}], "left": [...]}。
+    """
+    with JOB_LOCK:
+        if JOB.get("running"):
+            return {"ok": False, "error": "正在执行「%s」，等它跑完再清理" % (JOB.get("name") or "后台任务")}
+    removed, failed = [], []
+    for d in _runners():
+        try:
+            rm, fl = UP.clean_leftovers(d)
+        except Exception as e:
+            failed.append({"runner": d, "rel": "", "error": HE.human_err(e)})
+            continue
+        for rel, n in rm:
+            removed.append({"runner": d, "rel": rel, "n": n})
+        for rel, err in fl:
+            failed.append({"runner": d, "rel": rel, "error": err})
+    if removed:
+        oplog("已清理旧版开发目录：%s（共 %d 个文件）" % ("、".join(x["rel"] for x in removed), sum(x["n"] for x in removed)))
+    else:
+        _plog_write("操作", "清理旧版开发目录：没有可清理的（失败 %d 项）" % len(failed))
+    return {"ok": True, "removed": removed, "failed": failed, "left": _dev_leftovers()}
+
+
+# ---------------------------------------------------------------------- 自动更新 / 外链
+# 更新清单和安装包只从 GitHub Releases（HTTPS）取，校验 SHA256 后安全覆盖安装目录（tools 的上一级）。
+# 安全细节（域名白名单 / zip slip / 隐私文件不覆盖 / 回滚）都在 nr/updater.py，那里有离线单测。
+UPDATE = {"checking": False, "check": None, "installing": False, "install": None}
+_NOTES_CACHE = {"key": "", "text": ""}
+
+
+def _ext_notes_text(version):
+    """读安装目录里更新包自带的「更新说明.txt」（只给玩家看，不执行）；版本对不上返回空。
+
+    开发机上没有包根的 更新说明.txt 时，退回读仓库里的 release-notes/更新说明_v<版本>.txt（同样只读展示）。
+    """
+    try:
+        p = os.path.join(ROOT, "更新说明.txt")
+        if not os.path.isfile(p):
+            p = os.path.join(ROOT, "release-notes", "更新说明_v%s.txt" % version)
+        if not os.path.isfile(p):
+            return ""
+        st = os.stat(p)
+        key = "%s|%s|%s" % (p, st.st_mtime_ns, st.st_size)
+        if _NOTES_CACHE.get("key") == key:
+            return _NOTES_CACHE.get("text") or ""
+        if st.st_size > 30000:
+            return ""
+        with open(p, "r", encoding="utf-8", errors="replace") as f:
+            txt = f.read().strip()
+        m = re.search(r"(?m)^版本：v([\d.]+)", txt)
+        if m and str(m.group(1)) != str(version):
+            txt = ""
+        txt = txt[:4000]
+        _NOTES_CACHE["key"] = key
+        _NOTES_CACHE["text"] = txt
+        return txt
+    except Exception:
+        return ""
+
+
+def api_update_status():
+    """更新小部件轮询用：当前版本 + 最近一次检查结果 + 安装进度（不含任何敏感信息）。"""
+    with UPDATE_LOCK:
+        return {"current": VERSION, "checking": UPDATE["checking"],
+                "check": UPDATE["check"], "installing": UPDATE["installing"],
+                "install": UPDATE["install"], "notes": _ext_notes_text(VERSION)}
+
+
+def update_check_async():
+    """后台检查更新（不阻塞页面）：结果写进 UPDATE，前端轮询 /api/update/status 拿。"""
+    with UPDATE_LOCK:
+        if UPDATE["checking"]:
+            return {"ok": True, "busy": True, "check": UPDATE["check"]}
+        if UPDATE["installing"]:
+            return {"ok": False, "error": "正在更新，等它完成"}
+        UPDATE["checking"] = True
+        UPDATE["check"] = None
+
+    def _work():
+        r = U.check_update(VERSION)
+        r["checked_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        if r.get("ok"):
+            if r.get("newer"):
+                _plog_write("更新", "发现新版本 v%s（当前 v%s）" % (r.get("version"), VERSION))
+            else:
+                _plog_write("更新", "检查更新：已是最新（v%s）" % VERSION)
+        else:
+            _plog_write("更新", "检查更新失败：%s" % r.get("error", "?"))
+        with UPDATE_LOCK:
+            UPDATE["check"] = r
+            UPDATE["checking"] = False
+
+    threading.Thread(target=_work, daemon=True).start()
+    return {"ok": True, "started": True}
+
+
+def update_install_async(body):
+    """一键更新：只接受「刚检查到的新版本」，后台线程下载 → 校验 → 覆盖 → 重启面板。"""
+    body = body if isinstance(body, dict) else {}
+    with UPDATE_LOCK:
+        ck = dict(UPDATE.get("check") or {})
+        installing = UPDATE["installing"]
+    if installing:
+        return {"ok": False, "error": "正在更新，请稍等…"}
+    if not (ck.get("ok") and ck.get("newer")):
+        return {"ok": False, "error": "还没有检查到新版本，请先点「检查更新」"}
+    ver = str(body.get("version") or "").strip()
+    if ver != ck.get("version"):
+        return {"ok": False, "error": "更新清单有变化，请重新点「检查更新」"}
+    with JOB_LOCK:
+        if JOB.get("running"):
+            return {"ok": False, "error": "正在执行「%s」，等它跑完再更新" % (JOB.get("name") or "后台任务")}
+    with UPDATE_LOCK:
+        if UPDATE["installing"]:
+            return {"ok": False, "error": "正在更新，请稍等…"}
+        UPDATE["installing"] = True
+        UPDATE["install"] = {"state": "download", "text": "正在准备下载…", "pct": 0, "error": "",
+                             "version": ck.get("version"), "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    _plog_write("更新", "开始更新：v%s -> v%s" % (VERSION, ck.get("version")))
+    threading.Thread(target=_update_install_worker, args=(ck,), daemon=True).start()
+    return {"ok": True, "started": True}
+
+
+def _update_set(**kw):
+    with UPDATE_LOCK:
+        d = dict(UPDATE.get("install") or {})
+        d.update(kw)
+        UPDATE["install"] = d
+
+
+def _update_install_worker(ck):
+    tmp = ""
+    try:
+        tmp = tempfile.mkdtemp(prefix="nr_update_")
+        zpath = os.path.join(tmp, "pkg.zip")
+        _update_set(state="download", text="正在下载安装包（%.1f MB）…" % float(ck.get("size_mb") or 0), pct=0)
+
+        def _prog(done, total):
+            total = total or ck.get("size") or 0
+            if total:
+                pct = min(100, int(done * 100 / total))
+                _update_set(pct=pct, text="正在下载安装包（%d%%）…" % pct)
+
+        U.download_zip(ck["zip_url"], zpath, ck["sha256"], ck.get("size") or 0, progress=_prog)
+        _update_set(state="verify", text="正在校验安装包…", pct=100)
+        U.verify_zip(zpath, ck["sha256"])
+        _update_set(state="extract", text="正在解压…")
+        top = U.extract_zip(zpath, os.path.join(tmp, "ex"))
+        pkg_ver = U.read_package_version(top)
+        if not pkg_ver:
+            raise U.UpdateError("安装包里读不到版本号，已取消")
+        if pkg_ver != ck.get("version"):
+            raise U.UpdateError("安装包里的版本（v%s）和更新清单（v%s）对不上，已取消" % (pkg_ver, ck.get("version")))
+        _update_set(state="install", text="正在写入新版本文件…")
+        backup_dir = ""
+        try:
+            backup_dir = os.path.join(os.path.dirname(A.accounts_path()), "update_backup",
+                                      time.strftime("%Y%m%d-%H%M%S"))
+            os.makedirs(backup_dir, exist_ok=True)
+        except Exception:
+            backup_dir = os.path.join(tmp, "backup")
+            os.makedirs(backup_dir, exist_ok=True)
+        res = U.install_tree(top, ROOT, backup_dir)
+        _plog_write("更新", "已写入 v%s：覆盖 %d 个文件（备份 %d 个）→ %s"
+                    % (ck.get("version"), res.get("installed", 0), res.get("backed_up", 0), backup_dir))
+        _update_set(state="done", text="更新完成，正在重新打开面板…", pct=100)
+        with UPDATE_LOCK:
+            UPDATE["check"] = None
+        if _relaunch_panel():
+            return
+        _update_set(state="done", text="更新完成，请关掉面板后重新双击「GTA6云电台.exe」", pct=100)
+        with UPDATE_LOCK:
+            UPDATE["installing"] = False
+    except Exception as e:
+        msg = str(e) if isinstance(e, U.UpdateError) else U._friendly(e)
+        _plog_write("更新", "更新失败：%s" % msg)
+        _update_set(state="error", text="", error=msg)
+        with UPDATE_LOCK:
+            UPDATE["installing"] = False
+    finally:
+        try:
+            if tmp and os.path.isdir(tmp):
+                shutil.rmtree(tmp, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def _relaunch_panel():
+    """更新完成后重新打开面板：先把新面板拉起来（--after-update 跳过「已有面板」检测），再退出当前进程。"""
+    try:
+        if getattr(sys, "frozen", False):
+            argv = [sys.executable] + sys.argv[1:] + ["--after-update"]
+        else:
+            argv = [sys.executable, os.path.abspath(__file__)] + sys.argv[1:] + ["--after-update"]
+        kw = {"cwd": HERE, "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+              "stderr": subprocess.DEVNULL, "close_fds": True}
+        if os.name == "nt":
+            kw["creationflags"] = 0x08000000 | 0x01000000   # CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB
+        try:
+            subprocess.Popen(argv, **kw)
+        except Exception:
+            kw.pop("creationflags", None)
+            subprocess.Popen(argv, **kw)
+    except Exception as e:
+        _plog_write("更新", "重新打开面板失败：%s" % HE.human_err(e))
+        return False
+
+    def _bye():
+        time.sleep(1.2)   # 给新面板一点启动时间
+        _plog_write("更新", "更新完成，旧面板退出")
+        try:
+            _quit_desktop()
+        except Exception:
+            pass
+        try:
+            # 主线程可能停在 main() 的 while True（--no-browser / --browser / 无桌面窗口回退），
+            # 所以直接结束整个进程（httpd 线程是 daemon，跟着一起退）
+            os._exit(0)
+        except Exception:
+            pass
+
+    threading.Thread(target=_bye, daemon=True).start()
+    return True
+
+
+def open_ext_url(key):
+    """打开固定外链（只认 EXT_URLS 里的 key；地址是常量，前端不能传任意 URL）。"""
+    key = str(key or "").strip()
+    if key not in EXT_URLS:
+        return False, "无法打开这个链接（链接标识不对）"
+    url = str(EXT_URLS.get(key) or "").strip()
+    if not url:
+        return False, "支持作者页面即将上线，敬请期待"
+    u = urlparse(url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return False, "这个链接地址无效，暂时打不开"
+    try:
+        webbrowser.open(url)
+        _plog_write("操作", "打开外链：%s" % key)
+        return True, ""
+    except Exception as e:
+        return False, "打不开链接：%s" % HE.human_err(e)
 
 
 def api_overview():
@@ -425,7 +703,7 @@ def _save_settings(provider=None, quality=None, playlists=None, pool_tracks=None
     target = cur
     if provider is not None:
         if not is_valid_provider(provider):
-            raise ValueError("不认识的音源：%r" % (provider,))
+            raise ValueError("不支持这个音源，请刷新面板后重新选择")
         target = normalize_provider(provider)
         pr["provider"] = target
         cfg["provider"] = target
@@ -433,7 +711,7 @@ def _save_settings(provider=None, quality=None, playlists=None, pool_tracks=None
     if quality is not None:
         q = str(quality).strip().lower()
         if q not in [x[0] for x in QUALITIES]:
-            raise ValueError("不认识的音质：%r" % (quality,))
+            raise ValueError("不支持这个音质，请刷新面板后重新选择")
         pr["quality"] = q
         gr["quality"] = q
         cfg["game_radio"] = gr
@@ -491,7 +769,7 @@ def _login_worker(seq, provider, mode=""):
         qr = src.login_qr(mode) if (mode and provider == "qq") else src.login_qr()
     except Exception as e:
         human = _dep_err_text(e)
-        msg = human if human else ("获取二维码失败：%s" % e)
+        msg = human if human else ("获取登录二维码失败：%s" % HE.human_err(e))
         with LOGIN_LOCK:
             if LOGIN["seq"] == seq:
                 LOGIN.update({"status": "error", "message": msg,
@@ -532,7 +810,7 @@ def _login_worker(seq, provider, mode=""):
                          poll_interval=2.0, timeout=300, mode=(mode if provider == "qq" else None))
     except Exception as e:
         human = _dep_err_text(e)
-        res = {"status": "error", "message": human if human else ("登录异常：%r" % (e,)),
+        res = {"status": "error", "message": human if human else ("登录出错了：%s" % HE.human_err(e)),
                "account": None}
     with LOGIN_LOCK:
         if LOGIN["seq"] == seq:
@@ -553,7 +831,7 @@ def _login_worker(seq, provider, mode=""):
 def login_start(provider, mode=""):
     global LOGIN_THREAD
     if not is_valid_provider(provider):
-        return False, "不认识的音源：%r" % (provider,)
+        return False, "不支持这个音源，请重新选择"
     p = normalize_provider(provider)
     if not _ensure_core_deps("获取登录二维码"):
         return False, DEP_ERR_TEXT
@@ -673,8 +951,8 @@ def login_client_cookie(provider="netease"):
         human = _dep_err_text(e)
         if human:
             return False, human
-        _plog_write("客户端", "校验本机网易云客户端登录态失败：%r" % (e,))
-        return False, "校验本机网易云客户端登录态失败（网络或客户端登录态失效）：%r" % (e,)
+        _plog_write("客户端", "校验本机网易云客户端登录态失败：%s" % HE.human_err(e))
+        return False, "校验本机网易云客户端登录态失败：%s（检查网络，或在客户端里重新登录后再试）" % HE.human_err(e)
     if not acc:
         _plog_write("客户端", "本机网易云客户端登录态已失效（fetch_account 为空）")
         return False, "本机网易云客户端的登录态已失效：请在客户端里重新登录后再试"
@@ -715,7 +993,7 @@ def _job_worker(jid, steps):
                                  stdin=subprocess.DEVNULL, env=_env_utf8(), text=True,
                                  encoding="utf-8", errors="replace", bufsize=1)
         except Exception as e:
-            _append_job_line(jid, "[错误] 启动失败：%r" % (e,))
+            _append_job_line(jid, "[错误] 启动失败：%s" % HE.human_err(e))
             final = 1
             break
         for line in p.stdout:
@@ -973,7 +1251,7 @@ def _build_job(action, params):
         steps.append(("生成 PC 音量条配置（radio.ini 没改过会跳过）",
                       _py("gen_radio_pc_config.py"), True))
         return "一键安装 / 更新（缺啥补啥）", steps
-    raise ValueError("未知操作：%r" % (action,))
+    raise ValueError("面板不认识这个操作，请刷新页面后再试")
 
 
 # ---------------------------------------------------------------------- 日志 / 文件夹
@@ -981,9 +1259,21 @@ LOG_FILES = ("panel.log", "sync_radio.log", "lyrics_pregen.log", "vise.log")
 LOG_NOTE = {
     "panel.log": "面板操作记录（登录、删歌、改音质、保存歌单、任务起止、接口异常、游戏日志）",
     "sync_radio.log": "同步 / 下载歌单记录",
-    "lyrics_pregen.log": "歌词生成记录",
+    "lyrics_pregen.log": "歌词生成出错时的记录（正常跑完不写这个日志）",
     "vise.log": "游戏内 Mod 运行日志（进游戏后点过的键、电台操作都在这里）",
 }
+# 日志文件不存在时给玩家的说明（不是报错：没生成/没出错本来就是正常的）
+_LOG_MISSING_NOTE = {
+    "lyrics_pregen.log": "（没有记录）歌词预生成正常跑完不会写这个日志，只有出错崩溃时才会生成 —— 这次没有出错，这里没内容是正常的。",
+    "panel.log": "（还没有面板操作记录：面板刚启动或还没产生记录时是正常的）",
+    "sync_radio.log": "（还没有同步记录：点一次「同步歌单」或「一键安装 / 更新」后才会生成）",
+    "vise.log": "（还没有游戏日志：进游戏运行过电台后才会生成）",
+}
+
+
+def _log_missing_note(src):
+    nm = os.path.basename(str(src or "")).lower()
+    return _LOG_MISSING_NOTE.get(nm, "（这个日志文件还没生成）")
 
 
 def log_path(name):
@@ -1013,7 +1303,7 @@ def _read_log_tail(name, lines=200):
             data = f.read().splitlines()
         return "\n".join(data[-lines:])
     except Exception as e:
-        return "读取失败：%r" % (e,)
+        return "（读不了这个日志：%s）" % HE.human_err(e)
 
 
 def tail_log(name, lines=200):
@@ -1033,9 +1323,11 @@ def _export_window_lines(src, max_lines=3000):
         with open(src, "r", encoding="utf-8", errors="replace") as f:
             data = f.read().splitlines()
     except Exception as e:
-        return "（读取失败：%r）" % (e,)
+        if HE.is_missing(e):
+            return _log_missing_note(src)
+        return "（读不了这个日志：%s）" % HE.human_err(e)
     if not data:
-        return "（空）"
+        return "（日志文件是空的，这次还没有记录）"
     if src.endswith("panel.log"):
         start = 0
         for i, ln in enumerate(data):
@@ -1065,14 +1357,16 @@ def open_folder(which):
         target = ""
     if not target or not os.path.isdir(target):
         _plog_write("操作", "打开 %s 文件夹失败：目录不存在 %s" % (which or "?", target or ""))
-        return False, "目录不存在：%s" % (target or "(未找到 music 目录)")
+        if which == "music":
+            return False, "还没找到 music 目录：先点一次「一键安装 / 更新」，或到「设置 › 工具」里确认安装位置"
+        return False, "这个文件夹还没找到，请先完成安装后再试"
     try:
         os.startfile(target)  # noqa: S606  (Windows 专用，打开资源管理器)
         _plog_write("操作", "打开 %s 文件夹：%s" % (which or "?", target))
         return True, ""
     except Exception as e:
-        _plog_write("操作", "打开 %s 文件夹失败：%r" % (which or "?", e))
-        return False, "打开失败：%r" % (e,)
+        _plog_write("操作", "打开 %s 文件夹失败：%s" % (which or "?", HE.human_err(e)))
+        return False, "打不开文件夹：%s" % HE.human_err(e)
 
 
 # ---------------------------------------------------------------------- 歌单
@@ -1149,10 +1443,10 @@ def api_playlists(view_provider=None):
         out["account"] = _public_account({**acc, **info})
     except SourceError as e:
         human = _dep_err_text(e)
-        out["error"] = human if human else ("读取歌单失败：%s" % e)
+        out["error"] = human if human else ("读取歌单失败：%s" % HE.human_err(e))
     except Exception as e:
         human = _dep_err_text(e)
-        out["error"] = human if human else ("读取歌单异常：%r" % (e,))
+        out["error"] = human if human else ("读取歌单失败：%s" % HE.human_err(e))
     return out
 
 
@@ -1210,10 +1504,10 @@ def api_playlist_songs(pid, view_provider=None):
         _PL_SONGS_CACHE[key] = (now, {"songs": norm, "count": total, "truncated": out["truncated"]})
     except SourceError as e:
         human = _dep_err_text(e)
-        out["error"] = human if human else ("读取歌单歌曲失败：%s" % e)
+        out["error"] = human if human else ("读取歌单歌曲失败：%s" % HE.human_err(e))
     except Exception as e:
         human = _dep_err_text(e)
-        out["error"] = human if human else ("读取歌单歌曲异常：%r" % (e,))
+        out["error"] = human if human else ("读取歌单歌曲失败：%s" % HE.human_err(e))
     return out
 
 
@@ -1234,7 +1528,7 @@ def api_pool_songs():
     cfg, gr, dirs, primary, runner, prefs, provider = _ctx()
     out = {"songs": [], "count": 0, "error": ""}
     if not primary:
-        out["error"] = "还没找到 music 目录"
+        out["error"] = "还没找到 music 目录：先点一次「一键安装 / 更新」"
         return out
     S.set_state_dir(primary)
     try:
@@ -1320,8 +1614,20 @@ def api_detail(kind=""):
             "logs": {n: (log_path(n) or "") for n in LOG_FILES},
         }
     except Exception as e:
-        out["error"] = repr(e)
+        out["error"] = HE.human_err(e)
     return out
+
+
+def _reveal_path(path):
+    """在资源管理器里打开 path 所在目录（导出日志后自动打开）。失败静默返回 False。"""
+    try:
+        d = os.path.dirname(os.path.abspath(path))
+        if d and os.path.isdir(d):
+            os.startfile(d)  # noqa: S606  (Windows 专用)
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def api_log_export(body):
@@ -1368,13 +1674,14 @@ def api_log_export(body):
         "生成时间：%s" % time.strftime("%Y-%m-%d %H:%M:%S"),
         "面板版本：%s" % VERSION,
         "当前音源：%s%s" % (prov_name or "—", ("（%s）" % prov) if prov else ""),
-        "music 目录：%s" % (primary or "（未找到）"),
+        "music 目录：%s" % (primary or "（还没找到，先点一次「一键安装 / 更新」）"),
         "最近一次任务：%s · %s" % (jn or "（无）", jstat),
+        "说明：本次导出是导出那一刻的快照；之前导出的旧文件各自保留在保存目录里。",
         "=" * 72,
         "",
         "【任务输出】",
         "=" * 72,
-        "\n".join(lines_ui) if lines_ui else "（空）",
+        "\n".join(lines_ui) if lines_ui else "（这次任务还没有输出）",
         "",
     ]
     if ops_ui:
@@ -1382,10 +1689,10 @@ def api_log_export(body):
     for nm, tail in (("panel.log", 3000), ("sync_radio.log", 3000), ("lyrics_pregen.log", 3000), ("vise.log", 1500)):
         try:
             src = log_path(nm)
-            txt = _export_window_lines(src, tail) if src else "（没有这个日志文件）"
+            txt = _export_window_lines(src, tail) if src else _log_missing_note(nm)
             parts += ["【%s】%s" % (nm, ("（%s）" % src) if src else ""), "=" * 72, txt, ""]
         except Exception as e:
-            parts += ["【%s】" % nm, "（读取失败：%r）" % (e,), ""]
+            parts += ["【%s】" % nm, "（读不了这个日志：%s）" % HE.human_err(e), ""]
     report = "\n".join(parts) + "\n"
     data = report.encode("utf-8", "replace")
     fname = "任务输出_%s.txt" % stamp
@@ -1411,12 +1718,13 @@ def api_log_export(body):
             with open(p, "w", encoding="utf-8", newline="\r\n") as f:
                 f.write(report)
             _plog_write("导出", "已导出任务输出：%s（%d 字节）" % (p, len(data)))
+            opened = _reveal_path(p)   # 导出成功后自动打开保存目录
             return {"ok": True, "path": p, "name": os.path.basename(p), "bytes": len(data),
-                    "lines": len(lines_ui)}
+                    "lines": len(lines_ui), "opened": bool(opened)}
         except Exception as e:
-            last_err = "%r" % (e,)
+            last_err = HE.human_err(e)
             continue
-    return {"ok": False, "error": "导出失败（保存位置都不可写：%s）" % (last_err or "?")}
+    return {"ok": False, "error": "导出失败：保存位置都写不进去（%s）。检查磁盘空间和文件夹权限后再试" % (last_err or "没有可用的保存位置")}
 
 
 def api_pool_delete(body):
@@ -1431,12 +1739,12 @@ def api_pool_delete(body):
             return {"ok": False, "error": msg}
     cfg, gr, dirs, primary, runner, prefs, provider = _ctx()
     if not primary:
-        return {"ok": False, "error": "还没找到 music 目录"}
+        return {"ok": False, "error": "还没找到 music 目录：先点一次「一键安装 / 更新」"}
     S.set_state_dir(primary)
     try:
         st = S.load_state()
     except Exception as e:
-        return {"ok": False, "error": "读取歌曲池状态失败：%r" % (e,)}
+        return {"ok": False, "error": "读取歌曲池状态失败：%s" % HE.human_err(e)}
     # 先对账（清幽灵记录、补登记磁盘文件），避免删到幽灵记录 / 找不到文件
     try:
         S.prune_missing_tracks(st, primary)
@@ -1457,7 +1765,7 @@ def api_pool_delete(body):
     try:
         S.save_state(st)
     except Exception as e:
-        return {"ok": False, "error": "保存歌曲池状态失败：%r" % (e,)}
+        return {"ok": False, "error": "保存歌曲池状态失败：%s" % HE.human_err(e)}
     log.info("面板删除：%s (%s)", title, key)
     oplog("已删除 1 首：%s" % title)
     return {"ok": True, "removed": n, "key": key, "title": title}
@@ -1480,12 +1788,12 @@ def api_pool_delete_batch(body):
             return {"ok": False, "error": msg}
     cfg, gr, dirs, primary, runner, prefs, provider = _ctx()
     if not primary:
-        return {"ok": False, "error": "还没找到 music 目录"}
+        return {"ok": False, "error": "还没找到 music 目录：先点一次「一键安装 / 更新」"}
     S.set_state_dir(primary)
     try:
         st = S.load_state()
     except Exception as e:
-        return {"ok": False, "error": "读取歌曲池状态失败：%r" % (e,)}
+        return {"ok": False, "error": "读取歌曲池状态失败：%s" % HE.human_err(e)}
     try:
         S.prune_missing_tracks(st, primary)
         S.adopt_existing_files(st, primary)
@@ -1509,7 +1817,7 @@ def api_pool_delete_batch(body):
     try:
         S.save_state(st)
     except Exception as e:
-        return {"ok": False, "error": "保存歌曲池状态失败：%r" % (e,)}
+        return {"ok": False, "error": "保存歌曲池状态失败：%s" % HE.human_err(e)}
     log.info("面板批量删除：%d 首 (%s)", n, ", ".join(valid[:20]))
     more = (" 等 %d 首" % n) if n > len(names) else ""
     oplog("已删除 %d 首：%s%s" % (n, "、".join(names), more))
@@ -1531,6 +1839,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        # 本地服务加固：禁止浏览器把响应猜成别的类型 / 不把面板地址带给外站 / 不允许被外站 iframe 嵌套
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -1552,13 +1864,35 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def _check_token(self):
-        return self.headers.get("X-NR-Token", "") == TOKEN
+        # 常量时间比较（别用 == ：逐字节比较会泄露前缀匹配长度）
+        return hmac.compare_digest(self.headers.get("X-NR-Token", "") or "", TOKEN)
+
+    def _host_ok(self):
+        """只接受本机 Host（127.0.0.1:<端口> / localhost:<端口> / [::1]:<端口>）。
+
+        防 DNS rebinding：恶意网页把自己的域名解析到 127.0.0.1 后，浏览器发来的 Host 是恶意域名，
+        这里直接拒掉；面板只监听 127.0.0.1，所以合法访问的 Host 一定带本机名和端口。
+        """
+        host = (self.headers.get("Host") or "").strip().lower()
+        if not host:
+            return False
+        try:
+            port = str(self.server.server_address[1])
+        except Exception:
+            return False
+        names = ("127.0.0.1", "localhost", "[::1]")
+        if host in tuple("%s:%s" % (n, port) for n in names):
+            return True
+        return port == "80" and host in names
 
     # ---- GET ----
     def do_GET(self):
         u = urlparse(self.path)
         path = u.path
         qs = parse_qs(u.query)
+        if not self._host_ok():
+            self._json({"error": "面板只接受本机访问，请在本机直接打开面板"}, 403)
+            return
         try:
             if path == "/" or path == "/index.html":
                 page = (HTML.replace("__TOKEN__", TOKEN).replace("__VERSION__", VERSION)
@@ -1574,6 +1908,14 @@ class Handler(BaseHTTPRequestHandler):
                 if w is not None:
                     _show_desktop_window()
                 self._json({"ok": True, "desktop": w is not None})
+                return
+            # 除首页 / ping / show 外，所有接口都要带 X-NR-Token（前端 api() 每个请求都带）。
+            # 首页必须免 token：token 本身就写在页面里；ping / show 是启动器判「面板已在运行」用的。
+            if path.startswith("/api/") and not self._check_token():
+                self._json({"error": "安全校验没通过，请刷新面板页面后再试"}, 403)
+                return
+            if path == "/api/update/status":
+                self._json(api_update_status())
                 return
             if path == "/api/state":
                 self._json(api_state())
@@ -1619,16 +1961,19 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as e:
                     self._json({"error": str(e)}, 400)
                 return
-            self._json({"error": "not found"}, 404)
+            self._json({"error": "面板没有这个接口（可能版本不一致，重启面板后再试）"}, 404)
         except Exception as e:
-            self._json({"error": "服务端异常：%r" % (e,)}, 500)
+            self._json({"error": "面板内部出错了：%s（重试一次；还不行请导出日志）" % HE.human_err(e)}, 500)
 
     # ---- POST ----
     def do_POST(self):
         u = urlparse(self.path)
         path = u.path
+        if not self._host_ok():
+            self._json({"error": "面板只接受本机访问，请在本机直接打开面板"}, 403)
+            return
         if not self._check_token():
-            self._json({"error": "token 不匹配（请从面板页面操作）"}, 403)
+            self._json({"error": "安全校验没通过，请刷新面板页面后再试"}, 403)
             return
         body = self._body()
         try:
@@ -1673,7 +2018,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/account/logout":
                 p = body.get("provider")
                 if not is_valid_provider(p):
-                    self._json({"error": "不认识的音源"}, 400)
+                    self._json({"error": "不支持这个音源，请重新选择"}, 400)
                     return
                 A.clear_account(normalize_provider(p))
                 oplog("已退出登录：%s" % provider_name(normalize_provider(p)))
@@ -1686,6 +2031,10 @@ class Handler(BaseHTTPRequestHandler):
                 r = api_log_export(body)
                 self._json(r, 200 if r.get("ok") else 500)
                 return
+            if path == "/api/dev/cleanup":
+                r = api_dev_cleanup(body)
+                self._json(r, 200 if r.get("ok") else 409)
+                return
             if path == "/api/clientlog":
                 api_clientlog(body)
                 self._json({"ok": True})
@@ -1695,7 +2044,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     name, steps = build_job(action, body.get("params") or {})
                 except ValueError as e:
-                    _plog_write("任务", "启动被拒（参数不对）：%r → %s" % (action, e))
+                    _plog_write("任务", "启动被拒（参数不对）：%s → %s" % (str(action or "")[:40], HE.human_err(e)))
                     self._json({"error": str(e), "code": "bad_request"}, 400)
                     return
                 ok, err, jid = start_job(name, steps)
@@ -1706,11 +2055,22 @@ class Handler(BaseHTTPRequestHandler):
                 ok, err = open_folder(str(body.get("which") or ""))
                 self._json({"ok": ok, "error": err}, 200 if ok else 400)
                 return
-            self._json({"error": "not found"}, 404)
+            if path == "/api/open_url":
+                ok, err = open_ext_url(body.get("key"))
+                self._json({"ok": ok, "error": err}, 200 if ok else 400)
+                return
+            if path == "/api/update/check":
+                self._json(update_check_async())
+                return
+            if path == "/api/update/install":
+                r = update_install_async(body)
+                self._json(r, 200 if r.get("ok") else 409)
+                return
+            self._json({"error": "面板没有这个接口（可能版本不一致，重启面板后再试）"}, 404)
         except ValueError as e:
             self._json({"error": str(e)}, 400)
         except Exception as e:
-            self._json({"error": "服务端异常：%r" % (e,)}, 500)
+            self._json({"error": "面板内部出错了：%s（重试一次；还不行请导出日志）" % HE.human_err(e)}, 500)
 
 
 # ---------------------------------------------------------------------- 页面
@@ -1832,6 +2192,37 @@ button,input,select,textarea{font-family:inherit}
 .logo svg{width:16px;height:16px}
 .app-name{font-size:14.5px;font-weight:600;letter-spacing:.1px;white-space:nowrap}
 .ver{font-size:11px;color:var(--muted);font-weight:500;border:1px solid var(--line2);border-radius:999px;padding:1px 7px;white-space:nowrap}
+/* 顶栏版本号旁的更新小部件（自动检查 / 一键更新） */
+.upd-wrap{position:relative}
+.upd-chip{display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 9px;border-radius:999px;border:1px solid var(--line2);
+  background:var(--card-2);color:var(--text-2);font:500 11.5px/1 var(--font);cursor:pointer;white-space:nowrap;
+  transition:background .15s,border-color .15s,color .15s}
+.upd-chip:hover{background:var(--card)}
+.upd-chip svg{width:12px;height:12px;flex:none}
+.upd-chip.spin svg{animation:upd-spin 1s linear infinite}
+.upd-chip.new{color:var(--primary);border-color:color-mix(in srgb, var(--primary) 45%, transparent);background:var(--primary-tint);font-weight:600}
+.upd-chip.err{color:var(--danger)}
+@keyframes upd-spin{to{transform:rotate(360deg)}}
+.upd-drop{position:absolute;left:-8px;top:32px;width:min(320px,86vw);padding:12px 14px;border-radius:18px;background:var(--card-solid);
+  border:1px solid var(--line);box-shadow:var(--shadow);z-index:85;display:none;text-align:left}
+.upd-drop.on{display:block;animation:m-pop-in .18s var(--m-spring-default-spatial) both}
+.upd-drop .ud-t{font-size:13px;font-weight:600;color:var(--text)}
+.upd-drop .ud-s{font-size:12px;color:var(--muted);line-height:1.65;margin-top:5px;white-space:pre-line;max-height:150px;overflow:auto}
+.upd-drop .ud-err{color:var(--danger)}
+.upd-drop .ud-row{display:flex;gap:8px;justify-content:flex-end;margin-top:10px;flex-wrap:wrap}
+.upd-bar{height:6px;border-radius:999px;background:var(--line);overflow:hidden;margin-top:9px}
+.upd-bar i{display:block;height:100%;width:0;background:var(--primary);transition:width .2s}
+/* 两枚斜切徽章：GitHub 作者页 / 支持作者（投喂占位） */
+.ver-badges{display:flex;align-items:center;gap:7px;margin-left:3px}
+.badge{position:relative;display:inline-flex;align-items:center;height:24px;padding:0 10px;border:0;border-radius:6px;
+  transform:skewX(-12deg);cursor:pointer;font:600 11px/1 var(--font);white-space:nowrap;overflow:hidden;
+  box-shadow:0 2px 6px rgba(62,70,140,.16);transition:transform .15s,box-shadow .15s,filter .15s}
+.badge:hover{transform:skewX(-12deg) translateY(-1px);box-shadow:0 4px 12px rgba(62,70,140,.24)}
+.badge:active{transform:skewX(-12deg) scale(.97)}
+.badge > span{display:inline-flex;align-items:center;gap:5px;transform:skewX(12deg)}
+.badge svg{width:13px;height:13px;flex:none}
+.badge.gh{background:linear-gradient(135deg,#6c4cf5 0%,#8a5cff 100%);color:#fff}
+.badge.sup{background:linear-gradient(135deg,#d9ecff 0%,#eaf5ff 100%);color:#1c3a6b;border:1px solid #b5d9ff}
 .cap-drag{flex:1;height:40px;min-width:14px}
 .cap-search{position:relative;flex:0 1 340px;min-width:170px}
 .cap-search input[type=text]{width:100%;height:38px;border-radius:19px;border:1px solid var(--panel-line);
@@ -2357,6 +2748,10 @@ pre#joblog .jl.dim{color:var(--muted)}
 .modal .lbox{width:min(600px,92vw)}
 .modal .lbox pre#logview{margin-top:12px;max-height:44vh}
 .modal .lbox .lnote{margin:8px 0 0;font-size:12px;color:var(--muted);line-height:1.65}
+.modal .vbox{width:min(600px,92vw);text-align:left;padding:24px 26px 22px}
+.modal .vbox .st{margin:0 0 4px;font-size:17px}
+.modal .vbox .vnote{margin-top:10px;max-height:56vh;overflow:auto;font-size:12.5px;line-height:1.8;color:var(--text);white-space:pre-wrap;word-break:break-word;background:var(--card-2);border:1px solid var(--line);border-radius:16px;padding:12px 14px;text-align:left}
+.modal .dvlist{margin-top:10px;max-height:40vh;overflow:auto}
 .modal .plbox{width:min(580px,94vw);text-align:left;padding:22px 24px 20px;max-height:88vh;display:flex;flex-direction:column}
 .modal .plbox .st{margin:0;font-size:17px}
 .plbox-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
@@ -2417,6 +2812,8 @@ body.desktop.maxed .resize-grip{display:none}
   .stats{grid-template-columns:repeat(3,minmax(0,1fr))}
   .path-chip{max-width:40%}
   .cap-search{flex-basis:230px}
+  .badge.sup .bt{display:none}
+  .ver-badges{gap:4px}
   .tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
   .qhint{display:none}
   .songs.grid{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -2442,6 +2839,21 @@ body.desktop.maxed .resize-grip{display:none}
       </div>
       <span class="app-name">GTA6云电台</span>
       <span class="ver">v__VERSION__</span>
+      <div class="upd-wrap">
+        <button class="upd-chip" id="upd-chip" onclick="updToggle(event)" title="检查更新 / 一键更新到最新版">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 6.3"/><path d="M20 5v6h-6"/></svg>
+          <span id="upd-chip-t">检查更新</span>
+        </button>
+        <div class="upd-drop" id="upd-drop"></div>
+      </div>
+      <div class="ver-badges">
+        <button class="badge gh" onclick="openExt('github')" title="作者 GitHub 主页（yixiaowang-laobo）">
+          <span><svg viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>GitHub</span>
+        </button>
+        <button class="badge sup" onclick="openExt('support')" title="支持作者 · 请作者喝杯咖啡">
+          <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9h13v6a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4z"/><path d="M17 10h1.5a2.5 2.5 0 0 1 0 5H17"/><path d="M8 4.5c0 1 .8 1.3.8 2.2M12 4.5c0 1 .8 1.3.8 2.2"/></svg><i class="bt" style="font-style:normal">支持作者</i></span>
+        </button>
+      </div>
     </div>
     <div class="cap-drag pywebview-drag-region"></div>
     <div class="cap-search">
@@ -2661,14 +3073,14 @@ body.desktop.maxed .resize-grip{display:none}
         <div class="page-col">
           <div class="page-head">
             <h1>任务输出</h1>
-            <p>一键安装 / 更新、保存歌单、歌词预生成等任务输出，以及删歌、改音质、登录等操作记录；收进托盘再打开还在。上面「清除输出」只清本页显示，「导出日志」会把任务输出 + 操作记录 + 面板 / 同步 / 歌词 / 游戏日志（vise.log）一起保存成一份文本，方便复查。</p>
+            <p>一键安装 / 更新、保存歌单、歌词预生成等任务输出，以及删歌、改音质、登录等操作记录；收进托盘再打开还在。上面「清除输出」只清本页显示，「导出日志」会把任务输出 + 操作记录 + 面板 / 同步 / 歌词 / 游戏日志（vise.log）一起保存成一份文本，方便复查；导出的只是那一刻的快照，之前导出的旧文件会各自留在保存目录里。</p>
           </div>
           <div class="card" id="job-card">
             <div class="job-head">
               <span class="jdot" id="job-dot"></span>
               <div>
                 <div class="gt" id="job-title">还没有运行过任务</div>
-                <div class="gs" id="job-sub">点「一键安装 / 更新」「启动游戏」或删歌等操作后，输出会显示在这里</div>
+                <div class="gs" id="job-sub">点「一键安装 / 更新」「同步歌单」等任务后，进度和结果会显示在这里</div>
               </div>
               <div class="job-legend"><span class="lg step">步骤</span><span class="lg ok">成功</span><span class="lg warn">提示</span><span class="lg err">失败 / 异常</span></div>
               <div class="job-tools">
@@ -2892,6 +3304,21 @@ body.desktop.maxed .resize-grip{display:none}
     </div>
   </div>
 </div>
+<!-- 旧版开发目录残留（docs / sdk / tools / mods / scripts/examples）：弹窗一键清理 -->
+<div class="modal" id="dev-modal">
+  <div class="box ibox">
+    <div class="iico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg></div>
+    <div class="st">旧版留下了一些开发用目录</div>
+    <div class="idesc" id="dv-lead">不影响使用，想清理可以一键删掉：</div>
+    <div class="im-steps dvlist" id="dv-list"></div>
+    <div class="imnote">这些是 VISE 的示例 / 文档 / 开发工具，游戏不会加载它们；一键清理只删这些目录，<b>不会动</b> VISE 运行必需的 profiles、脚本和插件。</div>
+    <label class="cchk"><input type="checkbox" id="dv-noask"><span>以后不再提示</span></label>
+    <div class="row" style="justify-content:center;margin-top:14px">
+      <button class="btn tonal" onclick="closeDevModal(false)">先不清理</button>
+      <button class="btn primary" onclick="devCleanup()">一键清理</button>
+    </div>
+  </div>
+</div>
 <div class="modal" id="help-modal">
   <div class="box hbox">
     <div class="st">帮助与说明</div>
@@ -2918,13 +3345,13 @@ body.desktop.maxed .resize-grip{display:none}
       <select id="log-sel" onchange="loadLog()">
         <option value="panel.log">panel.log（面板操作记录）</option>
         <option value="sync_radio.log">sync_radio.log（同步记录）</option>
-        <option value="lyrics_pregen.log">lyrics_pregen.log（歌词生成）</option>
+        <option value="lyrics_pregen.log">lyrics_pregen.log（歌词生成出错时的记录）</option>
         <option value="vise.log">vise.log（游戏内 Mod 日志）</option>
       </select>
       <button class="btn sm" onclick="loadLog()">刷新日志</button>
     </div>
     <pre id="logview">正在读取…</pre>
-    <p class="lnote">music = 游戏里电台播放的歌（自己拖进去也行，会自动登记）；panel.log = 面板操作记录（登录、删歌、改音质、任务起止、接口异常），sync_radio.log = 同步记录，lyrics_pregen.log = 歌词生成，vise.log = 进游戏后电台按键 / 歌词 / 播放操作。完整导出用「任务输出」页的「导出日志」。</p>
+    <p class="lnote">music = 游戏里电台播放的歌（自己拖进去也行，会自动登记）；panel.log = 面板操作记录（登录、删歌、改音质、任务起止、接口异常），sync_radio.log = 同步记录，lyrics_pregen.log = 歌词生成出错时才写的记录（正常为空，没内容是好事），vise.log = 进游戏后电台按键 / 歌词 / 播放操作。完整导出用「任务输出」页的「导出日志」。</p>
     <div class="row" style="justify-content:center;margin-top:14px">
       <button class="btn primary" onclick="closeLogs()">知道了</button>
     </div>
@@ -2971,6 +3398,17 @@ body.desktop.maxed .resize-grip{display:none}
     <div class="row" style="justify-content:center;margin-top:16px">
       <button class="btn tonal" id="gd-later" onclick="closeGuide(false)">以后再说</button>
       <button class="btn primary" id="gd-ok" onclick="guideGo()">去登录</button>
+    </div>
+  </div>
+</div>
+<!-- 完整更新说明（本版更新弹窗点「查看完整更新说明」→ 本地直接看完整说明，不跳外站；没带说明才去发布页） -->
+<div class="modal" id="ver-modal">
+  <div class="box hbox vbox">
+    <div class="st" id="ver-title">本版更新说明</div>
+    <div class="vnote" id="ver-body"></div>
+    <div class="row" style="justify-content:center;margin-top:14px">
+      <button class="btn tonal" onclick="openExt('releases')">去发布页看</button>
+      <button class="btn primary" onclick="closeVerNotes()">知道了</button>
     </div>
   </div>
 </div>
@@ -3065,6 +3503,17 @@ function toast(msg, ms) {
   const t = $("#toast"); t.textContent = msg; t.classList.add("on");
   clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("on"), ms || 2200);
 }
+/* 提示拼接用：后端已经给了完整人话时不再重复加前缀；空消息给兜底，不把 undefined / 英文异常甩给玩家 */
+function _msg(e, fallback) {
+  let m = "";
+  if (e) m = (typeof e === "string") ? e : (e.message || e.msg || "");
+  m = String(m == null ? "" : m).trim();
+  return m || fallback || "操作没成功，请重试一次";
+}
+function _toastErr(prefix, e, fallback, ms) {
+  const m = _msg(e, fallback);
+  toast(m.indexOf(prefix) === 0 ? m : (prefix + m), ms || 2200);
+}
 async function api(path, opts) {
   opts = opts || {};
   const headers = {"X-NR-Token": TOKEN};
@@ -3072,11 +3521,20 @@ async function api(path, opts) {
   if (opts.body !== undefined) { headers["Content-Type"] = "application/json"; body = JSON.stringify(opts.body); }
   let r;
   try { r = await fetch(path, {method: opts.method || "GET", headers, body}); }
-  catch (e) { reportBug("连不上面板服务：" + (e && e.message ? e.message : e)); throw e; }
+  catch (e) {
+    // 连不上本地面板：多半是面板被关了 / 正在重启 —— 给玩家能看懂的话，详细原因记进日志
+    reportBug("连不上面板服务：" + (e && e.message ? e.message : e));
+    const err = new Error("连不上面板服务：面板可能被关闭或正在重启，请重新打开「GTA6云电台」后再试");
+    err._reported = true;
+    throw err;
+  }
   let j = {};
   try { j = await r.json(); } catch (e) {}
   if (!r.ok) {
-    const msg = j.error || ("HTTP " + r.status);
+    const msg = j.error || (r.status === 403 ? "安全校验没通过，请刷新面板页面后再试"
+      : r.status === 404 ? "面板没有这个接口（可能版本不一致，重启面板后再试）"
+      : r.status >= 500 ? "面板内部出错了（" + r.status + "），重试一次；还不行请导出日志"
+      : "面板返回了意外的结果（" + r.status + "），请重试一次");
     const err = new Error(msg);
     err._reported = true;   // 调用方自己会 toast / 提示，别让 unhandledrejection 再记一遍
     // 业务拒绝（400/409：参数不对、已有任务在运行、歌曲不在池里、没登录…）是操作被拒，
@@ -3100,7 +3558,7 @@ function fmtMB(mb) {
 }
 
 async function refresh(force) {
-  try { ST = await api("/api/state"); } catch (e) { toast("读取状态失败：" + e.message); return; }
+  try { ST = await api("/api/state"); } catch (e) { _toastErr("读取状态失败：", e, "请重新打开面板后再试"); return; }
   renderHeader(); renderBanner(); renderAccounts(); renderPool(); renderEnv();
   renderPlSources("pl"); renderPlSources("plm");
   if (ST.job && ST.job.running && !JOB_POLL) attachJob();
@@ -3108,6 +3566,9 @@ async function refresh(force) {
   if (TAB === "settings" && SUB === "lyrics") loadLyricsInfo();
   maybeFirstRunPrompt();
   maybeGuide("login");   // 装好 / 一键安装完成后：第一次用提醒登录；登录后提醒去歌曲池导入歌单
+  maybeVersionGuide();   // 每版强制弹一次的「本版更新」弹窗（对所有用户，含已登录 / 池里有歌的老用户）
+  maybeDevLeftovers();   // 旧版留下开发用目录（docs/sdk/tools…）→ 弹窗一键清理（每会话一次，可「不再提示」）
+  maybeAutoUpdCheck();   // 启动后自动检查一次更新（每会话一次，后台查不阻塞）
 }
 /* ---- 首次启动提示：还没装好（没部署 Mod / 缺 Python 依赖）→ 弹窗引导先点「一键安装」 ---- */
 let FR_PROMPTED = false;    // 本次会话已经提示过（关掉后 / 轮询 refresh 不再弹）
@@ -3151,6 +3612,89 @@ function installPromptGo() { closeInstallPrompt(); job("first-install"); }
 const GUIDE = {kind: ""};
 const GUIDE_SEEN = {};   // 本次会话已经处理过的（避免 6 秒轮询重复写盘）
 function _guideKey(k) { return k === "pool" ? "guide_pool" : "guide_login"; }
+/* ---- 每版强制弹一次：本版更新说明（所有用户都弹，不看旧的 noask；只按版本号记一次） ---- */
+const VER_GUIDE_SEEN = {};
+function _verGuideKey() { return "guide_ver_" + String((ST && ST.version) || "").replace(/[^0-9.]/g, ""); }
+function _verGuideMark() {
+  const key = _verGuideKey();
+  if (UI_NOASK[key] === 1) return;
+  UI_NOASK[key] = 1;
+  saveUi({noask: UI_NOASK});
+}
+function maybeVersionGuide() {
+  if (!ST) return;
+  if (GUIDE.kind) return;
+  if (ST.job && ST.job.running) return;
+  const im = $("#install-modal"); if (im && im.classList.contains("on")) return;
+  const qr = $("#qr-modal"); if (qr && qr.classList.contains("on")) return;
+  const key = _verGuideKey();
+  if (UI_NOASK[key] === 1) return;
+  if (VER_GUIDE_SEEN[key]) return;
+  VER_GUIDE_SEEN[key] = 1;
+  _openVerGuide();
+}
+function _verNotesSteps() {
+  const raw = String((ST && ST.notes) || "").replace(/\r/g, "");
+  if (!raw) return [];
+  // 优先取「【这一版更新了什么】」到下一个【…】之间的条目；没有就取全文里像要点的行
+  let seg = raw;
+  const m = /【这一版更新了什么】([\s\S]*?)(?=\n【|$)/.exec(raw);
+  if (m && m[1].trim()) seg = m[1];
+  const out = [];
+  for (const ln of seg.split("\n")) {
+    const t = ln.trim();
+    if (!t) continue;
+    if (/^[=\-]{4,}$/.test(t)) continue;
+    if (/^GTA6云电台 Mod/.test(t) || /^版本：/.test(t) || /^适用：/.test(t)) continue;
+    if (/^【/.test(t)) continue;
+    out.push(t);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+function _openVerGuide() {
+  const m = $("#guide-modal"); if (!m) return;
+  GUIDE.kind = "ver";
+  const v = (ST && ST.version) || "";
+  $("#gd-ico").innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M18.5 15.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7z"/></svg>';
+  $("#gd-title").textContent = "已更新到 v" + v;
+  $("#gd-lead").textContent = "本版更新要点（每版只弹这一次，点「知道了」开始使用）：";
+  const steps = _verNotesSteps();
+  $("#gd-steps").innerHTML = (steps.length ? steps : ["本版有一些改进和小修复。"])
+    .map(t => '<div><span class="im-dot"></span>' + esc(t) + '</div>').join("");
+  $("#gd-note").textContent = "点「查看完整更新说明」看本版完整说明；更新说明只展示、不会执行任何东西。";
+  $("#gd-ok").textContent = "知道了";
+  $("#gd-later").textContent = "查看完整更新说明";
+  // 注意：版本弹窗两个按钮的语义和登录/歌单引导相反 —— 主按钮「知道了」只关闭，
+  // 次按钮「查看完整更新说明」才打开发布页（之前接反了：点它只是关掉弹窗，看着像页面消失）
+  $("#gd-ok").onclick = _verGuideOk;
+  $("#gd-later").onclick = _verGuideMore;
+  m.classList.add("on");
+}
+function _verGuideOk() {
+  const k = _guideClose();
+  if (k !== "ver") return;
+  _verGuideMark();
+}
+function _verGuideMore() {
+  const k = _guideClose();
+  if (k !== "ver") return;
+  _verGuideMark();
+  openVerNotes();
+}
+/* ---- 完整更新说明（本地直接看，不用跳外站；这个版本没带说明才去发布页） ---- */
+function openVerNotes() {
+  const m = $("#ver-modal"); if (!m) return;
+  const raw = String((ST && ST.notes) || "").replace(/\r/g, "").trim();
+  if (!raw) { toast("这个版本没带更新说明，帮你打开 GitHub 发布页", 3500); openExt("releases"); return; }
+  const v = (ST && ST.version) || "";
+  $("#ver-title").textContent = "已更新到 v" + v + " · 完整更新说明";
+  const b = $("#ver-body");
+  b.textContent = raw;
+  b.scrollTop = 0;
+  m.classList.add("on");
+}
+function closeVerNotes() { const m = $("#ver-modal"); if (m) m.classList.remove("on"); }
 function _guideMark(k) {
   const key = _guideKey(k);
   if (UI_NOASK[key] === 1) return;
@@ -3211,6 +3755,9 @@ function _openGuide(kind) {
     $("#gd-ok").textContent = "去歌曲池";
     $("#gd-later").textContent = "以后再说（不再提示）";
   }
+  // 登录 / 歌单引导用原来的按钮语义（主按钮=去登录/去歌曲池，次按钮=以后再说）
+  $("#gd-ok").onclick = guideGo;
+  $("#gd-later").onclick = closeGuide;
   m.classList.add("on");
 }
 function _guideClose() {
@@ -3222,12 +3769,14 @@ function closeGuide() {
   // 「以后再说」/ 遮罩 / Esc：不算完成，但记下 noask → 后续打开不再弹
   const k = _guideClose();
   if (!k) return;
+  if (k === "ver") { _verGuideMark(); return; }
   GUIDE_SEEN[k === "pool" ? "pool" : "login"] = 1;
   _guideMark(k);
 }
 function guideGo() {
   const k = _guideClose();
   if (!k) return;
+  if (k === "ver") { _verGuideMark(); return; }
   GUIDE_SEEN[k === "pool" ? "pool" : "login"] = 1;
   _guideMark(k);
   if (k === "login") {
@@ -3238,6 +3787,174 @@ function guideGo() {
     toast("点「歌单来源」勾选歌单，保存后自动加入歌曲池");
   }
 }
+/* ---- 外链（GitHub / 发布页 / 支持作者）：只传 key，URL 是后端固定常量 ---- */
+async function openExt(key) {
+  try {
+    const r = await api("/api/open_url", {method: "POST", body: {key}});
+    if (!r.ok) toast(r.error || "打不开链接，请稍后再试", 3000);
+  } catch (e) { toast(_msg(e, "打不开链接，请检查默认浏览器设置后再试"), 3000); }
+}
+
+/* ---- 顶栏版本号旁：检查更新 / 一键更新小部件 ---- */
+let UPD = {checking: false, check: null, installing: false, install: null, open: false, poll: null, auto: false};
+function _updChip() {
+  const c = $("#upd-chip"), t = $("#upd-chip-t");
+  if (!c || !t) return;
+  c.classList.remove("spin", "new", "err");
+  const ins = UPD.installing ? (UPD.install || {}) : null;
+  const ck = UPD.check || {};
+  if (ins) {
+    c.classList.add("spin");
+    t.textContent = ins.state === "done" ? "更新完成" : ("更新中 " + (ins.pct || 0) + "%");
+  } else if (UPD.checking) {
+    c.classList.add("spin"); t.textContent = "检查中…";
+  } else if (UPD.check && ck.ok && ck.newer) {
+    c.classList.add("new"); t.textContent = "发现 v" + ck.version;
+  } else if (UPD.check && ck.ok) {
+    t.textContent = "已是最新";
+  } else if (UPD.check && !ck.ok) {
+    c.classList.add("err"); t.textContent = "检查失败";
+  } else {
+    t.textContent = "检查更新";
+  }
+}
+function renderUpd() {
+  _updChip();
+  if (UPD.open) renderUpdDrop();
+}
+function updToggle(ev) {
+  if (ev && ev.stopPropagation) ev.stopPropagation();
+  UPD.open = !UPD.open;
+  const d = $("#upd-drop"); if (d) d.classList.toggle("on", UPD.open);
+  if (UPD.open) {
+    renderUpdDrop();
+    if (!UPD.checking && !UPD.installing && !UPD.check) updCheck(false);
+  }
+}
+function updClose() {
+  UPD.open = false;
+  const d = $("#upd-drop"); if (d) d.classList.remove("on");
+}
+async function updCheck(manual) {
+  if (UPD.checking || UPD.installing) return;
+  UPD.checking = true; UPD.check = null; UPD.install = null;
+  renderUpd();
+  try {
+    const r = await api("/api/update/check", {method: "POST", body: {}});
+    if (r && r.busy) { UPD.checking = false; updPollStart(); return; }
+    updPollStart();
+  } catch (e) {
+    UPD.checking = false;
+    UPD.check = {ok: false, error: e.message || "检查更新失败"};
+    renderUpd();
+    if (manual) toast(_msg(UPD.check.error, "检查更新失败，请稍后再试"), 3500);
+  }
+}
+async function maybeAutoUpdCheck() {
+  // 启动后自动检查一次（每次打开面板只查一次；失败不打扰用户）
+  if (UPD.auto) return;
+  if (!ST || !ST.version) return;
+  if (UPD.checking || UPD.installing || UPD.check) return;
+  UPD.auto = true;
+  // 刷新页面 / 重开面板：先接上后端已有的检查结果或正在跑的更新，不重复发检查请求
+  try {
+    const st = await api("/api/update/status");
+    if (st && (st.checking || st.installing || st.check)) {
+      UPD.checking = !!st.checking;
+      UPD.check = st.check || null;
+      UPD.installing = !!st.installing;
+      UPD.install = st.install || null;
+      renderUpd();
+      if (UPD.checking || UPD.installing) updPollStart();
+      return;
+    }
+  } catch (e) {}
+  updCheck(false);
+}
+function updPollStart() {
+  clearInterval(UPD.poll);
+  UPD.poll = setInterval(updPoll, 500);
+  updPoll();
+}
+async function updPoll() {
+  let st;
+  try { st = await api("/api/update/status"); } catch (e) { return; }
+  const wasInstalling = UPD.installing;
+  UPD.checking = !!st.checking;
+  UPD.check = st.check || UPD.check;
+  UPD.installing = !!st.installing;
+  // 只有「本次 / 正在更新」才跟随后端的安装进度（避免上次失败的旧记录在下次检查时又弹一次 toast）
+  if (UPD.installing || wasInstalling) UPD.install = st.install || UPD.install;
+  if (!UPD.checking && !UPD.installing) { clearInterval(UPD.poll); UPD.poll = null; }
+  renderUpd();
+  const ins = UPD.install || {};
+  if (UPD.installing || wasInstalling) {
+    if (ins.state === "done" && !UPD._doneToast) {
+      UPD._doneToast = true;
+      toast(ins.text || "更新完成", 5000);
+    }
+    if (!UPD.installing && ins.state === "error" && UPD._errShown !== ins.at) {
+      UPD._errShown = ins.at;
+      _toastErr("更新失败：", ins.error, "请稍后再试，或到 GitHub 发布页手动下载", 6000);
+    }
+  }
+}
+async function updInstall(ver) {
+  const ck = UPD.check || {};
+  const ok = await confirmDialog({
+    title: "更新到 v" + ver + "？",
+    name: "当前 v" + ((ST && ST.version) || "") + " → v" + ver,
+    desc: "会从 GitHub 下载安装包并校验（SHA256），只覆盖程序文件；账号、设置、歌曲池、歌词都不会动。更新完面板会自动重新打开。",
+    okText: "立即更新",
+  });
+  if (!ok) return;
+  try {
+    const r = await api("/api/update/install", {method: "POST", body: {version: ver}});
+    if (!r.ok) { toast(r.error || "更新没能启动，请稍后再试", 4000); return; }
+    UPD.installing = true; UPD._doneToast = false; UPD._errShown = null;
+    UPD.install = {state: "download", text: "正在准备下载…", pct: 0, version: ver};
+    renderUpd();
+    updPollStart();
+  } catch (e) { toast(_msg(e, "更新没能启动，请稍后再试"), 4000); }
+}
+function renderUpdDrop() {
+  const d = $("#upd-drop"); if (!d) return;
+  const cur = (ST && ST.version) || "";
+  const ins = UPD.installing ? (UPD.install || {}) : null;
+  const ck = UPD.check || {};
+  let h = "";
+  if (ins) {
+    const st = ins.state || "";
+    h += '<div class="ud-t">正在更新到 v' + esc(ins.version || "") + '</div>';
+    h += '<div class="ud-s">' + esc(ins.text || "正在处理…") + '</div>';
+    h += '<div class="upd-bar"><i style="width:' + Math.max(0, Math.min(100, ins.pct || 0)) + '%"></i></div>';
+    if (st === "done") h += '<div class="ud-row"><button class="btn tonal sm" onclick="updClose()">关闭</button></div>';
+    else h += '<div class="ud-s" style="margin-top:8px">账号、设置、歌曲池、歌词不会动；更新完面板会自动重新打开。</div>';
+  } else if (UPD.checking) {
+    h += '<div class="ud-t">正在检查更新…</div><div class="ud-s">正在从 GitHub 读取最新版本信息</div>';
+  } else if (UPD.check && ck.ok && ck.newer) {
+    h += '<div class="ud-t">发现新版本 v' + esc(ck.version) + '</div>';
+    h += '<div class="ud-s">当前 v' + esc(cur) + ' → v' + esc(ck.version) + (ck.size_mb ? ' · 安装包 ' + ck.size_mb + ' MB' : '') + '</div>';
+    if (ck.notes) h += '<div class="ud-s">' + esc(ck.notes.slice(0, 600)) + '</div>';
+    h += '<div class="ud-row"><button class="btn tonal sm" onclick="updClose()">稍后</button>' +
+         '<button class="btn primary sm" onclick="updInstall(\'' + esc(ck.version) + '\')">立即更新</button></div>';
+  } else if (UPD.check && ck.ok) {
+    h += '<div class="ud-t">已是最新版本</div>';
+    h += '<div class="ud-s">当前 v' + esc(cur) + (ck.checked_at ? '（' + esc(ck.checked_at) + ' 检查）' : '') + '</div>';
+    h += '<div class="ud-row"><button class="btn tonal sm" onclick="openExt(\'releases\')">发布页</button>' +
+         '<button class="btn primary sm" onclick="updCheck(true)">重新检查</button></div>';
+  } else if (UPD.check && !ck.ok) {
+    h += '<div class="ud-t">检查更新失败</div>';
+    h += '<div class="ud-s ud-err">' + esc(ck.error || "未知原因") + '</div>';
+    h += '<div class="ud-row"><button class="btn tonal sm" onclick="updClose()">关闭</button>' +
+         '<button class="btn primary sm" onclick="updCheck(true)">重试</button></div>';
+  } else {
+    h += '<div class="ud-t">检查更新</div><div class="ud-s">当前 v' + esc(cur) + '</div>' +
+         '<div class="ud-row"><button class="btn primary sm" onclick="updCheck(true)">立即检查</button></div>';
+  }
+  d.innerHTML = h;
+}
+
 function renderHeader() {
   const p = ST.provider;
   const hp = $("#h-provider");
@@ -3327,7 +4044,7 @@ async function pickProvider(p) {
 }
 async function setProvider(p) {
   try { const r = await api("/api/settings", {method: "POST", body: {provider: p}}); toast("已切换：" + r.changed.join("，")); await refresh(); }
-  catch (e) { toast("切换失败：" + e.message); }
+  catch (e) { _toastErr("切换失败：", e, "请重试一次"); }
 }
 async function logout(p) {
   const pn = ((ST && ST.providers) || []).find(x => x.id === p);
@@ -3339,7 +4056,7 @@ async function logout(p) {
   });
   if (!ok) return;
   try { await api("/api/account/logout", {method: "POST", body: {provider: p}}); toast("已退出登录"); await refresh(); }
-  catch (e) { toast("失败：" + e.message); }
+  catch (e) { _toastErr("操作失败：", e, "请重试一次"); }
 }
 
 /* ---- 扫码登录 ---- */
@@ -3372,7 +4089,7 @@ async function startLogin(p, mode) {
   }
   depWaitHint();
   try { await api("/api/login/start", {method: "POST", body: {provider: p, mode: mode || ""}}); }
-  catch (e) { toast(e.message); return; }
+  catch (e) { toast(_msg(e, "登录没能开始，请重试一次")); return; }
   LOGIN = null; LOGIN_MODE = mode || "";
   $("#qr-modal").classList.add("on");
   $("#qr-choose").style.display = "none";
@@ -3407,7 +4124,7 @@ async function clientLogin(p, fromModal) {
     closeQr(); await refresh();
     if (TAB === "settings" && SUB === "playlists") loadPlaylists();
     maybeGuide("pool");
-  } catch (e) { toast(e.message, 4000); }
+  } catch (e) { toast(_msg(e, "登录失败，请重试一次"), 4000); }
 }
 function clientLoginFromModal() {
   const p = (LOGIN && LOGIN.provider) || (ST && ST.provider) || "netease";
@@ -3435,7 +4152,7 @@ async function pollLogin() {
       if (TAB === "settings" && SUB === "playlists") loadPlaylists();
       maybeGuide("pool");
     } else if (st.status !== "stopped") {
-      $("#qr-status").textContent = "登录未完成：" + (st.message || st.status);
+      $("#qr-status").textContent = "登录未完成：" + (st.message || "请重新获取二维码再试一次");
     } else {
       closeQr();
     }
@@ -3744,7 +4461,7 @@ async function savePlaylists(pfx, closeAfter) {
     if (closeAfter) closePlModal();
     if (!closeAfter && TAB === "settings" && SUB === "playlists") loadPlaylists(false, pfx);
     job("sync-all", null, {stay: true});
-  } catch (err) { toast("保存失败：" + err.message); }
+  } catch (err) { _toastErr("保存失败：", err, "请重试一次"); }
 }
 
 /* ---- 歌单来源弹窗（歌曲池里点「歌单来源」直接弹出，不跳页面） ---- */
@@ -3788,7 +4505,7 @@ async function reloadPoolSongs() {
   if (b) { b.disabled = true; b.textContent = "读取中…"; }
   await loadPoolSongs();
   if (b) { b.disabled = false; b.textContent = "重新读取"; }
-  if (POOL_SONGS && POOL_SONGS.error) toast("读取失败：" + POOL_SONGS.error, 3500);
+  if (POOL_SONGS && POOL_SONGS.error) toast(_msg(POOL_SONGS.error, "读取歌曲池失败，请重试一次"), 3500);
   else toast("已重新读取：歌曲池共 " + ((POOL_SONGS && POOL_SONGS.count) || 0) + " 首");
 }
 
@@ -3906,7 +4623,7 @@ async function deletePoolSongs() {
     POOL_SEL.clear();
     await Promise.all([loadPoolSongs(), refresh()]);
   } catch (e) {
-    toast("批量删除失败：" + e.message, 3500);
+    _toastErr("批量删除失败：", e, "请重试一次", 3500);
     updatePoolSelUi();
   }
 }
@@ -4052,7 +4769,7 @@ function renderPool() {
 }
 async function setQuality(q) {
   try { await api("/api/settings", {method: "POST", body: {quality: q}}); toast("音质已设为 " + q); await refresh(); }
-  catch (e) { toast("设置失败：" + e.message); }
+  catch (e) { _toastErr("设置失败：", e, "请重试一次"); }
 }
 async function wipePool() {
   const p = ST && ST.pool ? ST.pool : {};
@@ -4116,17 +4833,24 @@ function renderEnv() {
 }
 async function openDir(which) {
   try { await api("/api/open", {method: "POST", body: {which}}); }
-  catch (e) { toast(e.message); }
+  catch (e) { toast(_msg(e, "打不开文件夹，请稍后再试")); }
 }
+// 日志为空时的说明（lyrics_pregen.log 只有出错时才会写，没内容是正常的）
+const LOG_EMPTY = {
+  "panel.log": "（还没有面板操作记录：面板刚启动或还没操作过时是正常的）",
+  "sync_radio.log": "（还没有同步记录：点一次「同步歌单」或「一键安装 / 更新」后才会生成）",
+  "lyrics_pregen.log": "（没有记录）歌词预生成正常跑完不会写这个日志，只有出错崩溃时才会生成 —— 这次没有出错，这里没内容是正常的。",
+  "vise.log": "（还没有游戏日志：进游戏运行过电台后才会生成）"
+};
 async function loadLog() {
   const sel = $("#log-sel"), view = $("#logview");
   if (!sel || !view) return;
   const name = sel.value;
   try {
     const r = await api("/api/log?name=" + encodeURIComponent(name));
-    view.textContent = r.text || "（这个日志还没有内容）";
+    view.textContent = r.text || LOG_EMPTY[name] || "（这个日志还没有内容）";
     view.scrollTop = view.scrollHeight;
-  } catch (e) { toast(e.message); }
+  } catch (e) { toast(_msg(e, "读取日志失败，请稍后再试")); }
 }
 
 /* ---- 右下角任务状态提示（自动淡入淡出；点一下进任务输出页） ---- */
@@ -4166,7 +4890,7 @@ async function job(action, params, opts) {
     clearInterval(JOB_POLL); JOB_POLL = setInterval(pollJob, 600); pollJob();
     if (!opts.stay) go("jobs");
     showJobPill("run", r.name + " · 运行中", 4000);
-  } catch (e) { toast(e.message, 3500); }
+  } catch (e) { toast(_msg(e, "任务没能启动，请重试一次"), 3500); }
 }
 function setJobLogs(text) {
   JOB_LOG_LINES.length = 0;
@@ -4178,7 +4902,7 @@ function setJobLogs(text) {
    运行中不允许清（清了也马上又刷出来）；清完 JOB_OFFSET 归零，轮询会从新位置接着读。 */
 async function clearJobOutput() {
   if (ST && ST.job && ST.job.running) { toast("任务正在运行，等它跑完再清除"); return; }
-  try { await api("/api/job/clear", {method: "POST", body: {}}); } catch (e) { toast(e.message, 3500); return; }
+  try { await api("/api/job/clear", {method: "POST", body: {}}); } catch (e) { toast(_msg(e, "没能清除当前输出，请重试一次"), 3500); return; }
   JOB_LOG_LINES.length = 0; OPS_LINES.length = 0; LOCAL_LINES.length = 0;
   JOB_OFFSET = 0;
   const el = $("#joblog");
@@ -4195,8 +4919,9 @@ async function exportJobLog() {
       lines: JOB_LOG_LINES.slice(-6000), ops: OPS_LINES.slice(-500),
       page: TAB + (SUB ? "/" + SUB : ""),
     }});
-    toast("已导出：" + r.path + "（" + r.lines + " 行）", 6000);
-  } catch (e) { toast("导出失败：" + e.message, 5000); }
+    if (r.opened === false) toast("已导出到：" + r.path + "（" + r.lines + " 行）· 没能自动打开所在文件夹，请手动打开", 7000);
+    else toast("已导出并打开所在目录：" + r.path + "（" + r.lines + " 行）", 6000);
+  } catch (e) { _toastErr("导出失败：", e, "请检查磁盘空间后再试", 5000); }
   finally { if (btn) { btn.disabled = false; btn.textContent = "导出日志"; } }
 }
 /* 任务输出分色：按行内容归类（步骤 / 操作 / 成功 / 提示 / 失败 / 异常 / 跳过 / 分隔线），时间戳弱化显示 */
@@ -4415,6 +5140,54 @@ function go(tab, sub) {
 }
 
 /* ---- 帮助弹窗 ---- */
+/* ---- 旧版开发目录残留：弹窗一键清理（docs / sdk / tools / mods / scripts/examples） ---- */
+const DEV_LEFT_SEEN = {sig: ""};
+function _devLeftHtml(ls) {
+  return (ls || []).map(x => '<div><span class="im-dot"></span>' + esc(x.rel) + '（' + (x.n || 0) + ' 个文件）</div>').join("");
+}
+function maybeDevLeftovers() {
+  const m = $("#dev-modal"); if (!m) return;
+  const ls = (ST && ST.dev_leftovers) || [];
+  if (!ls.length) return;
+  if (UI_NOASK["dev_leftover"] === 1) return;
+  if (GUIDE.kind) return;                                     // 正在弹首次引导 / 版本弹窗 → 等它关掉
+  if ($("#guide-modal").classList.contains("on")) return;
+  if ($("#install-modal").classList.contains("on")) return;   // 首启安装弹窗开着 → 等它关掉
+  if ($("#qr-modal").classList.contains("on")) return;
+  if (ST.job && ST.job.running) return;                       // 任务在跑 → 等它完
+  const sig = JSON.stringify(ls);
+  if (DEV_LEFT_SEEN.sig === sig) return;                      // 本次会话已经弹过
+  DEV_LEFT_SEEN.sig = sig;
+  const n = ls.reduce((a, x) => a + (x.n || 0), 0);
+  $("#dv-lead").textContent = "不影响使用，想清理可以一键删掉（共 " + n + " 个文件）：";
+  $("#dv-list").innerHTML = _devLeftHtml(ls);
+  const chk = $("#dv-noask"); if (chk) chk.checked = false;
+  m.classList.add("on");
+}
+function closeDevModal(silent) {
+  const m = $("#dev-modal"); if (m) m.classList.remove("on");
+  const chk = $("#dv-noask");
+  if (!silent && chk && chk.checked) {
+    UI_NOASK["dev_leftover"] = 1;
+    saveUi({noask: UI_NOASK});
+  }
+}
+async function devCleanup() {
+  const m = $("#dev-modal"); if (m) m.classList.remove("on");
+  const chk = $("#dv-noask");
+  if (chk && chk.checked) { UI_NOASK["dev_leftover"] = 1; saveUi({noask: UI_NOASK}); }
+  try {
+    const r = await api("/api/dev/cleanup", {method: "POST", body: {}});
+    const rm = r.removed || [], fl = r.failed || [];
+    const n = rm.reduce((a, x) => a + (x.n || 0), 0);
+    if (rm.length && !fl.length) toast("已清理 " + rm.length + " 个旧版开发目录（" + n + " 个文件）", 5000);
+    else if (rm.length) toast("已清理 " + rm.length + " 个目录，另有 " + fl.length + " 个没删掉：" + (fl[0].rel || "") + "（" + (fl[0].error || "") + "）", 7000);
+    else if (fl.length) toast("没清理掉：" + (fl[0].rel || "") + "（" + (fl[0].error || "") + "）", 6000);
+    else toast("没有需要清理的旧版开发目录");
+    DEV_LEFT_SEEN.sig = "";
+    await refresh();
+  } catch (e) { _toastErr("清理失败：", e, "请重试一次", 5000); }
+}
 function openHelp() { const m = $("#help-modal"); if (m) m.classList.add("on"); }
 function closeHelp() { const m = $("#help-modal"); if (m) m.classList.remove("on"); }
 
@@ -4493,19 +5266,26 @@ document.querySelectorAll(".modal").forEach(m => m.addEventListener("click", e =
   else if (m.id === "logs-modal") closeLogs();
   else if (m.id === "pl-modal") closePlModal();
   else if (m.id === "guide-modal") closeGuide();
+  else if (m.id === "ver-modal") closeVerNotes();
+  else if (m.id === "dev-modal") closeDevModal(true);
   else closeQr();
 }));
 document.addEventListener("click", e => {
   const w = document.querySelector(".cap-prov");
   if (w && !w.contains(e.target)) closeProvDrop();
+  const uw = document.querySelector(".upd-wrap");
+  if (uw && !uw.contains(e.target)) updClose();
   const qd = $("#qbar-drop");
   if (qd && qd.classList.contains("on") && !qd.contains(e.target) && !(e.target.closest && e.target.closest(".qbar-add"))) qaCloseDrop();
 });
 document.addEventListener("keydown", e => {
   if (e.key === "Escape") {
     closeProvDrop();
+    updClose();
     qaCloseDrop();
-    if ($("#install-modal").classList.contains("on")) closeInstallPrompt();
+    if ($("#ver-modal").classList.contains("on")) closeVerNotes();
+    else if ($("#dev-modal").classList.contains("on")) closeDevModal(true);
+    else if ($("#install-modal").classList.contains("on")) closeInstallPrompt();
     else if ($("#guide-modal").classList.contains("on")) closeGuide();
     else if ($("#confirm-modal").classList.contains("on")) cfClose(false);
     else if ($("#help-modal").classList.contains("on")) closeHelp();
@@ -4751,7 +5531,7 @@ def _tray_thread():
         DESKTOP["tray"] = icon
         icon.run()
     except Exception as e:
-        print("[提示] 托盘图标不可用（不影响窗口）：%r" % (e,))
+        print("[提示] 托盘图标不可用（不影响窗口）：%s" % HE.human_err(e))
 
 
 def _hide_own_console():
@@ -4790,7 +5570,7 @@ def _run_desktop(url):
             js_api=api, confirm_close=False,
         )
     except Exception as e:
-        print("[提示] 桌面窗口创建失败：%r" % (e,))
+        print("[提示] 桌面窗口创建失败：%s" % HE.human_err(e))
         return False
     if win is None:
         return False
@@ -4828,7 +5608,7 @@ def _run_desktop(url):
     try:
         webview.start(_after_start, gui="edgechromium", icon=ico if os.path.isfile(ico) else None)
     except Exception as e:
-        print("[提示] 桌面窗口启动失败：%r，改用浏览器打开" % (e,))
+        print("[提示] 桌面窗口启动失败：%s，改用浏览器打开" % HE.human_err(e))
         DESKTOP["win"] = None
         return False
     return True
@@ -4884,10 +5664,12 @@ def main():
     ap.add_argument("--port", type=int, default=0, help="监听端口（默认随机；固定端口被占用会退回随机）")
     ap.add_argument("--no-browser", action="store_true", help="只起本地服务，不打开窗口 / 浏览器（调试用）")
     ap.add_argument("--browser", action="store_true", help="强制用浏览器打开（不启动独立窗口）")
+    ap.add_argument("--after-update", action="store_true", help="自动更新后重新拉起（跳过「已有面板」检测）")
     args = ap.parse_args()
 
     # 已经开着一个面板 → 唤起已有窗口（双击 bat 两次不会开出两个）
-    old = _existing_panel()
+    # --after-update：旧面板还没退干净，新面板直接起自己的（不唤起旧窗口）
+    old = "" if args.after_update else _existing_panel()
     if old:
         print("面板已在运行：" + old)
         shown = False
@@ -4909,7 +5691,7 @@ def main():
     try:
         httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     except Exception as e:
-        print("[错误] 启动面板失败：%r" % (e,))
+        print("[错误] 启动面板失败：%s" % HE.human_err(e))
         return 1
     httpd.daemon_threads = True
     url = "http://127.0.0.1:%d/" % httpd.server_address[1]

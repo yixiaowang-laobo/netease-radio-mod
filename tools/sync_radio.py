@@ -57,6 +57,7 @@ if HERE not in sys.path:
 from nr import accounts as A  # noqa: E402
 from nr import config as C  # noqa: E402
 from nr import prefs as P  # noqa: E402
+from nr.humanerr import human_err as _human  # noqa: E402
 # 文件名拆分（歌名/歌手）只有一份真源，在 nr/song_name.py；lyrics_pregen.py 也 import 它
 from nr.song_name import split_song_name  # noqa: E402,F401
 from nr.sources import (  # noqa: E402
@@ -468,7 +469,7 @@ class CrossFallback:
         try:
             cands = src.search((title + " " + artists).strip(), page=1, limit=10) or []
         except Exception as e:
-            return {"ok": False, "provider": prov, "reason": "搜索失败（%r）" % (e,)}
+            return {"ok": False, "provider": prov, "reason": "搜索失败：%s" % _human(e)}
         matched = _match_candidates(cands, title, artists, info.get("duration") or 0)
         if not matched:
             return {"ok": False, "provider": prov, "reason": "没搜到同名同歌手的版本"}
@@ -484,7 +485,7 @@ class CrossFallback:
                 last = lbl if (not detail or detail == lbl) else ("%s：%s" % (lbl, detail))
                 continue
             except Exception as e:
-                last = "取流异常（%r）" % (e,)
+                last = "取流失败：%s" % _human(e)
                 continue
             ext0 = (meta.get("ext") or "mp3").lower().lstrip(".")
             if _stem_key(track_filename(meta, ext0)) in ps:
@@ -501,7 +502,7 @@ class CrossFallback:
                 last = str(e)
                 continue
             except Exception as e:
-                last = "下载失败（%r）" % (e,)
+                last = "下载失败：%s" % _human(e)
                 continue
             m2 = {k: v for k, v in meta.items() if not k.startswith("_")}
             m2["ext"] = ext
@@ -797,7 +798,7 @@ def _run_lyrics_pregen(dirs, log):
         if r.returncode != 0 and (r.stderr or "").strip():
             log.info("歌词预生成 stderr: %s", r.stderr.strip()[-300:])
     except Exception as e:
-        log.info("歌词预生成失败（不影响电台播放）: %r", e)
+        log.info("歌词预生成失败（不影响电台播放）：%s", _human(e))
 
 
 # ---------------------------------------------------------------------- 目标目录
@@ -863,7 +864,7 @@ def try_client_login(src, log):
         from nr.client_cookie import read_client_cookie_string
         ck = read_client_cookie_string()
     except Exception as e:
-        log.info("读取本机网易云客户端登录态失败: %s", e)
+        log.info("读取本机网易云客户端登录态失败：%s", _human(e))
         return None
     if not ck:
         return None
@@ -871,7 +872,7 @@ def try_client_login(src, log):
         src.set_cookie(ck)
         acc = src.fetch_account()
     except Exception as e:
-        log.info("校验客户端登录态失败: %r", e)
+        log.info("校验客户端登录态失败：%s", _human(e))
         acc = None
     if not acc:
         src.set_cookie(old)
@@ -900,7 +901,7 @@ def _pick_provider(args, prefs, cfg, log=None):
         # 中文别名（网易云/酷狗…）是合法写法，不算「不认识」
         from nr.sources import is_valid_provider
         if not is_valid_provider(raw):
-            log.info("[注意] 音源 %r 不认识（来自 %s），已按默认 %s 处理", raw, src, p)
+            log.info("[注意] 音源 %s 不认识（来自 %s），已按默认 %s 处理", str(raw)[:40], src, p)
     return p
 
 
@@ -1084,11 +1085,11 @@ def repair_bad_format_tracks(state, dirs, log, quality="exhigh", dry_run=False):
                         if os.path.exists(old_extra):
                             os.remove(old_extra)
                     except Exception as e:
-                        log.info("  [警告] 副目录旧文件删不掉 %s：%r（请手动删掉）", old_fn, e)
+                        log.info("  [警告] 副目录旧文件删不掉 %s：%s（请手动删掉）", old_fn, _human(e))
                     try:
                         link_or_copy(dest, os.path.join(d, new_fn))
                     except Exception as e:
-                        log.info("  [警告] 复制到 %s 失败: %r", d, e)
+                        log.info("  [警告] 复制到 %s 失败：%s", d, _human(e))
                 it.update({"file": new_fn, "ext": new_ext})
                 # 玩家自己加的歌 key 是 `file:<旧文件名>`：改名后把 key 也换掉，避免 key 里留着旧扩展名
                 if str(sid).startswith("file:") and ("file:" + new_fn) not in tracks:
@@ -1098,7 +1099,7 @@ def repair_bad_format_tracks(state, dirs, log, quality="exhigh", dry_run=False):
                 log.info("  改名：%s → %s（内容是 %s，扩展名写错了）",
                          old_fn, new_fn, _sniff_label(kind))
             except Exception as e:
-                log.info("  改名失败 %s：%r（保留原文件）", old_fn, e)
+                log.info("  改名失败 %s：%s（保留原文件）", old_fn, _human(e))
             continue
 
         # act == "redownload"：内容是游戏播不了的格式（Ogg Opus）→ 按音源重下
@@ -1144,19 +1145,19 @@ def repair_bad_format_tracks(state, dirs, log, quality="exhigh", dry_run=False):
                 except Exception as e:
                     # 删不掉的话旧坏文件会留在 music 里：下一轮 adopt_existing_files 会把它当成
                     # 玩家自己加的歌重新收进池子（adopted=True 永不退池），游戏里照样刷 unreadable
-                    log.info("  [警告] 旧文件删不掉 %s：%r（新文件已就位，请手动删掉旧文件）", old_fn, e)
+                    log.info("  [警告] 旧文件删不掉 %s：%s（新文件已就位，请手动删掉旧文件）", old_fn, _human(e))
                 for d in extra_dirs:
                     try:
                         old_extra = os.path.join(d, old_fn)
                         if os.path.exists(old_extra):
                             os.remove(old_extra)
                     except Exception as e:
-                        log.info("  [警告] 副目录旧文件删不掉 %s：%r（请手动删掉）", old_fn, e)
+                        log.info("  [警告] 副目录旧文件删不掉 %s：%s（请手动删掉）", old_fn, _human(e))
             for d in extra_dirs:
                 try:
                     link_or_copy(dest, os.path.join(d, fname))
                 except Exception as e:
-                    log.info("  [警告] 复制到 %s 失败: %r", d, e)
+                    log.info("  [警告] 复制到 %s 失败：%s", d, _human(e))
             it.update({"file": fname, "ext": new_ext, "br": meta.get("br", 0),
                        "title": meta.get("name", it.get("title", "")),
                        "artists": meta.get("artists", it.get("artists", ""))})
@@ -1169,7 +1170,7 @@ def repair_bad_format_tracks(state, dirs, log, quality="exhigh", dry_run=False):
                         os.remove(part)
                 except Exception:
                     pass
-            log.info("  修复失败 %s：%r（保留原文件，游戏里可能播不了）", old_fn, e)
+            log.info("  修复失败 %s：%s（保留原文件，游戏里可能播不了）", old_fn, _human(e))
     if fixed and not dry_run:
         save_state(state)
     log.info("格式修复完成：%d / %d 首", fixed, len(bad))
@@ -1306,7 +1307,7 @@ def repair_misnamed_tracks(state, dirs, log, src=None, quality="exhigh", dry_run
         try:
             os.replace(old_path, new_path)
         except Exception as e:
-            log.info("  改名失败 %s：%r（保留原文件）", old_fn, e)
+            log.info("  改名失败 %s：%s（保留原文件）", old_fn, _human(e))
             continue
         for d in extra_dirs:
             try:
@@ -1314,11 +1315,11 @@ def repair_misnamed_tracks(state, dirs, log, src=None, quality="exhigh", dry_run
                 if os.path.exists(old_extra):
                     os.remove(old_extra)
             except Exception as e:
-                log.info("  [警告] 副目录旧文件删不掉 %s：%r（请手动删掉）", old_fn, e)
+                log.info("  [警告] 副目录旧文件删不掉 %s：%s（请手动删掉）", old_fn, _human(e))
             try:
                 link_or_copy(new_path, os.path.join(d, new_fn))
             except Exception as e:
-                log.info("  [警告] 复制到 %s 失败: %r", d, e)
+                log.info("  [警告] 复制到 %s 失败：%s", d, _human(e))
         write_tags(new_path, ext, {"name": t2, "artists": a2, "album": m.get("album") or ""})
         it.update({"file": new_fn, "ext": ext, "title": t2, "artists": a2})
         fixed += 1
@@ -1819,7 +1820,7 @@ def download_track(src, sid, meta, url, primary, extra_dirs, pool_files, pool_st
         try:
             link_or_copy(dest, os.path.join(d, real_fname))
         except Exception as e:
-            log.info("  [警告] 复制到 %s 失败: %r", d, e)
+            log.info("  [警告] 复制到 %s 失败：%s", d, _human(e))
     if pool_files is not None:
         pool_files.add(real_fname)
     if pool_stems is not None:
@@ -1921,7 +1922,7 @@ def collect_candidates(src, uid, tokens, log):
         except SourceError as e:
             log.info("歌单 %s 读取失败: %s（%s）", tok, e, KIND_LABEL.get(e.kind, ""))
         except Exception as e:
-            log.info("歌单 %s 读取异常: %r", tok, e)
+            log.info("歌单 %s 读取失败：%s", tok, _human(e))
     seen, uniq = set(), []
     for i in ids:
         if i not in seen:
@@ -2073,7 +2074,7 @@ def wipe_pool(state, dirs, log, dry_run=False):
                 if idx == 0:
                     deleted += 1
             except Exception as e:
-                log.info("  删除失败 %s: %r", fn, e)
+                log.info("  删除失败 %s：%s", fn, _human(e))
     if dry_run:
         return deleted
     tracks.clear()
@@ -2133,11 +2134,12 @@ def main():
 
     # --provider / --login 的显式取值不认识就直接报错退出（不静默回默认，免得以为切过去了）
     if args.provider is not None and not is_valid_provider(args.provider):
-        log.error("[错误] 不认识的音源 %r；可选：netease（网易云）/ qq（QQ 音乐）/ kugou（酷狗音乐）",
-                  args.provider)
+        log.error("[错误] 不认识的音源「%s」；可选：netease（网易云）/ qq（QQ 音乐）/ kugou（酷狗音乐）",
+                  str(args.provider)[:40])
         return 2
     if args.login is not None and args.login.strip() and not is_valid_provider(args.login):
-        log.error("[错误] --login 不认识的音源 %r；可选：netease / qq / kugou", args.login)
+        log.error("[错误] --login 不认识的音源「%s」；可选：netease（网易云）/ qq（QQ 音乐）/ kugou（酷狗音乐）",
+                  str(args.login)[:40])
         return 2
 
     cfg = C.load_config()
@@ -2203,7 +2205,7 @@ def main():
                     prefs["playlists"] = list(_pby[provider])   # 每个音源各自的歌单来源
                 P.save_prefs(runner, prefs)
             except Exception as e:
-                log.info("保存音源设置失败（不影响本次同步）: %r", e)
+                log.info("保存音源设置失败（不影响本次同步）：%s", _human(e))
         if args.provider is not None:
             try:
                 if cfg.get("provider") != provider:
@@ -2211,7 +2213,7 @@ def main():
                     C.save_config(cfg)
                 log.info("音源已切换为：%s（%s）", provider_name(provider), provider)
             except Exception as e:
-                log.info("保存音源设置失败（不影响本次同步）: %r", e)
+                log.info("保存音源设置失败（不影响本次同步）：%s", _human(e))
 
     # 存量错名修复（2026-12-22）：旧版酷狗双歌手歌的歌名被写成歌手串（「歌手A、歌手B - 歌手A、歌手B.mp3」），
     # 歌词按错误歌名搜不到。只做一次（--lyrics-only / 同步歌单 / 池满提前返回前都走这里），
@@ -2234,7 +2236,7 @@ def main():
             _ksrc = get_source("kugou", _kcookie)
             repair_misnamed_tracks(state, dirs, log, src=_ksrc, quality=_q, dry_run=False)
         except Exception as e:
-            log.info("错名修复跳过（出错）：%r", e)
+            log.info("错名修复跳过（出错）：%s", _human(e))
 
     if args.show_pool:
         # 给面板的「默认值」：沿用现有池子。
@@ -2470,7 +2472,7 @@ def main():
                     link_or_copy(src_path, dst)
                     fixed += 1
                 except Exception as be:
-                    log.info("  [警告] 复制到 %s 失败: %r", d, be)
+                    log.info("  [警告] 复制到 %s 失败：%s", d, _human(be))
     if fixed:
         log.info("副目录补齐 %d 个文件", fixed)
 
@@ -2482,7 +2484,7 @@ def main():
             _q = prefs.get("quality") or gr.get("quality") or cfg.get("quality") or "exhigh"
             repair_bad_format_tracks(state, dirs, log, quality=_q, dry_run=args.dry_run)
         except Exception as e:
-            log.info("格式修复跳过（出错）：%r", e)
+            log.info("格式修复跳过（出错）：%s", _human(e))
         # 存量错名修复（旧版酷狗双歌手歌名=歌手串）：放在池满提前返回之前，池满点同步也能修好
         _repair_names()
 
@@ -2506,13 +2508,13 @@ def main():
     try:
         acc = src.fetch_account()
     except Exception as e:
-        log.info("校验登录态失败: %r", e)
+        log.info("校验登录态失败：%s", _human(e))
         acc = None
     if not acc:
         try:
             acc = _try_netease_client(src, log)
         except Exception as e:
-            log.info("读取客户端登录态失败: %r", e)
+            log.info("读取客户端登录态失败：%s", _human(e))
     if not acc:
         if provider == "netease":
             log.info("未登录/登录失效：请先在本机登录网易云音乐 PC 客户端，"
@@ -2582,7 +2584,7 @@ def main():
             prefs["pool_tracks"] = pool_target
             P.save_prefs(runner, prefs)
         except Exception as e:
-            log.info("保存设置失败（不影响本次同步）: %r", e)
+            log.info("保存设置失败（不影响本次同步）：%s", _human(e))
 
     # 命令行明确给了 --pool：写回 runner 的 .radio_prefs.json（真源）并同步一份到 config.json
     # （老版本 / 文档里仍看 config.json 的 game_radio.pool_tracks）。
@@ -2602,7 +2604,7 @@ def main():
             else:
                 log.info("歌曲池上限已保存：%d 首（换包 / 重装不丢）", pool_target)
         except Exception as e:
-            log.info("保存 pool_tracks 失败（不影响本次同步）: %r", e)
+            log.info("保存歌曲池上限失败（不影响本次同步）：%s", _human(e))
 
     # ---- 先缩池（多了把最旧的从歌曲池删掉：本地文件一并删除）
     #
@@ -2763,7 +2765,7 @@ def main():
         if got:
             log.info("  已批量预取 %d 首歌曲元数据", got)
     except Exception as e:
-        log.info("  元数据批量预取失败（将逐首查询）: %r", e)
+        log.info("  元数据批量预取失败（将逐首查询）：%s", _human(e))
     for sid in candidates:
         if added >= want or attempts >= max_attempts:
             break
@@ -2810,7 +2812,7 @@ def main():
         except Exception as e:
             failed += 1
             skip_counts[KIND_OTHER] = skip_counts.get(KIND_OTHER, 0) + 1
-            log.info("  跳过 %s（取流异常: %r）", _skip_label(src, sid), e)
+            log.info("  跳过 %s（取流失败：%s）", _skip_label(src, sid), _human(e))
             continue
         auth_streak = 0
         time.sleep(0.12)  # 轻微节流，降低取流接口被限流的概率
@@ -2845,7 +2847,7 @@ def main():
                 log.info("  跳过 %s — %s：%s（换一首）", meta.get("name"), meta.get("artists"), e)
             else:
                 failed += 1
-                log.info("  下载失败 %s — %s: %r", meta.get("name"), meta.get("artists"), e)
+                log.info("  下载失败 %s — %s：%s", meta.get("name"), meta.get("artists"), _human(e))
             continue
         added += 1
         tracks[sid] = {"file": fname, "title": meta.get("name", ""), "artists": meta.get("artists", ""),
@@ -2917,7 +2919,7 @@ if __name__ == "__main__":
         # 只打印最后两行（异常类型 + 消息）和出错位置，不糊满屏
         lines = [l for l in tb.strip().splitlines() if l.strip()]
         if lines:
-            print(" 原因：" + lines[-1].strip())
+            print(" 原因：" + _human(lines[-1].strip(), "程序意外中断了"))
             loc = [l.strip() for l in lines if l.strip().startswith("File ")]
             if loc:
                 print(" 位置：" + loc[-1])
@@ -2925,9 +2927,9 @@ if __name__ == "__main__":
         print(" 常见原因和办法：")
         print("   1) 网络不通 / 音源接口暂时不可用 -> 稍后重试，或换网络环境")
         print("   2) 没登录 / 登录失效              -> 双击 GTA6云电台.exe 打开面板，在「账号与音源」里扫码登录")
-        print("   3) 缺 Python 库                  -> 双击 GTA6云电台.exe 打开面板，在「工具」里修复依赖")
+        print("   3) 缺 Python 库                  -> 双击 GTA6云电台.exe 打开面板，在「工具」里点「一键安装 / 更新」")
         print()
-        print(" 详细信息已写入 tools\\sync_radio.log")
+        print(" 详细记录已写入 tools\\sync_radio.log（面板「任务输出」页也能点「导出日志」一起导出）")
         print("=" * 60)
         print()
         try:

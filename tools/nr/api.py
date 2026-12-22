@@ -53,19 +53,19 @@ class NetEase:
             code = d.get("code")
             msg = str(d.get("message") or d.get("msg") or "")
             if code in (405, 429) or "操作频繁" in msg:
-                last = RateLimitError("接口限流 %s: code=%s %s" % (path, code, msg))
+                last = RateLimitError("接口限流（%s，code=%s %s），稍后再试" % (path, code, msg.strip()))
                 time.sleep(1.5 * (attempt + 1))
                 continue
             return d
         if isinstance(last, ApiError):
             raise last
-        raise ApiError("网络请求失败 %s: %s" % (path, last))
+        raise ApiError("网络请求失败（%s）：%s" % (path, last))
 
     # ---------------- 登录 ----------------
     def qr_unikey(self):
         d = self._json("/api/login/qrcode/unikey", {"type": 1, "timestamp": int(time.time() * 1000)})
         if d.get("code") != 200 or not d.get("unikey"):
-            raise ApiError("获取登录二维码失败: %s" % (d.get("message") or d.get("code")))
+            raise ApiError("获取登录二维码失败：%s" % (d.get("message") or "接口返回 code=%s" % d.get("code")))
         return d["unikey"]
 
     def qr_poll(self, key):
@@ -183,12 +183,12 @@ class NetEase:
             trial = x.get("freeTrialInfo")
             if not url:
                 if x.get("fee") == 1 or x.get("code") == -110:
-                    last_reason = "需要黑胶VIP"
+                    last_reason = "需要黑胶 VIP"
                 else:
-                    last_reason = x.get("message") or "无版权/不可播放"
+                    last_reason = x.get("message") or "无版权 / 不可播放"
                 continue
             if trial and not play_trial:
-                last_reason = "仅可试听片段（需黑胶VIP）"
+                last_reason = "只能试听一小段（需要黑胶 VIP）"
                 continue
             m = dict(meta)
             m["br"] = x.get("br") or 0

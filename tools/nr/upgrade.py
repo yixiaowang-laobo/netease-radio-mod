@@ -33,6 +33,8 @@ import os
 import shutil
 import time
 
+from .humanerr import human_err
+
 # 版本状态文件名（放在 runner 根目录）
 STATE_NAME = ".mod_install.json"
 
@@ -225,6 +227,36 @@ def find_leftovers(runner, mod_dir=None):
     return out
 
 
+def clean_leftovers(runner, mod_dir=None):
+    """删除 find_leftovers() 查出来的开发侧残留目录（面板「一键清理」用）。
+
+    只删 nr/layout.py 的 MOD_DEV_DIRS 里那几项（docs / sdk / tools / mods /
+    scripts/examples），profiles 永远不碰（VISE 运行时必需，删了游戏起不来）。
+    返回 (removed, failed)：removed=[(相对路径, 删除的文件数)]，failed=[(相对路径, 错误)]。
+    删除前再确认一次：路径必须在 runner 目录里、不是符号链接 / 联接点，否则跳过记 failed。
+    """
+    removed, failed = [], []
+    base = os.path.abspath(runner)
+    for rel, n in find_leftovers(runner, mod_dir):
+        if rel == "profiles":
+            continue
+        p = os.path.join(runner, rel.replace("/", os.sep))
+        try:
+            ap = os.path.abspath(p)
+            if ap == base or os.path.commonpath([base, ap]) != base:
+                failed.append((rel, "路径不在 VODKA 目录里，已跳过"))
+                continue
+            is_junction = getattr(os.path, "isjunction", None)
+            if os.path.islink(p) or (is_junction is not None and is_junction(p)):
+                failed.append((rel, "是符号链接 / 联接点，已跳过"))
+                continue
+            shutil.rmtree(p)
+            removed.append((rel, n))
+        except Exception as e:
+            failed.append((rel, human_err(e)))
+    return removed, failed
+
+
 # --------------------------------------------------------------------------
 # 迁移步骤
 # --------------------------------------------------------------------------
@@ -250,7 +282,7 @@ def _step_fill_missing_generated(runner, ctx):
         shutil.copy2(src, dst)
         return "兜底补上了歌词库占位（%s）" % rel.replace(os.sep, "/")
     except Exception as e:
-        return "歌词库占位补写失败：%s" % e
+        return "歌词库占位补写失败：%s" % human_err(e)
 
 
 # 来源版本 -> 需要执行的步骤
@@ -296,7 +328,7 @@ def run_migration(runner, from_version, to_version, mod_dir):
         try:
             note = fn(runner, ctx)
         except Exception as e:
-            note = "%s 失败：%s" % (desc, e)
+            note = "%s 失败：%s" % (desc, human_err(e))
         if note:
             done.append(note)
 

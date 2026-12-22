@@ -9,6 +9,7 @@ from .base import (
     KIND_RATELIMIT, KIND_VIP, Source, SourceError, make_key,
 )
 from ..api import ApiError, NetEase, RateLimitError
+from ..humanerr import human_err
 
 PREFIX = ""          # 网易云保持纯数字 id（老 state 零迁移）
 SOURCE_ID = "netease"
@@ -146,7 +147,7 @@ class NetEaseSource(Source):
         try:
             key = self.api.qr_unikey()
         except Exception as e:
-            raise SourceError("获取网易云登录二维码失败: %s" % e, KIND_NETWORK)
+            raise SourceError("获取网易云登录二维码失败：%s" % human_err(e), KIND_NETWORK)
         url = "https://music.163.com/login?codekey=" + key
         img = _qr_png(url)
         if img is None:
@@ -160,7 +161,7 @@ class NetEaseSource(Source):
         except RateLimitError as e:
             return {"status": "error", "message": str(e)}
         except Exception as e:
-            return {"status": "error", "message": "轮询失败: %r" % (e,)}
+            return {"status": "error", "message": "查询扫码结果失败：%s" % human_err(e)}
         code = d.get("code")
         if code == 800:
             return {"status": "expired", "message": "二维码已过期，请刷新"}
@@ -180,7 +181,7 @@ class NetEaseSource(Source):
             # 账号级风控：手机确认了但服务端拒绝签发 MUSIC_U（换协议/UA 都绕不过）
             return {"status": "error",
                     "message": "网易云拦截了扫码登录（风控 8821）：请点「复用本机客户端登录」，或稍后再试"}
-        return {"status": "error", "message": d.get("message") or ("未知状态 code=%s" % code)}
+        return {"status": "error", "message": d.get("message") or "扫码没成功，请刷新二维码重试"}
 
     # ---- 歌单 ----
     def user_playlists(self, uid):
@@ -199,7 +200,7 @@ class NetEaseSource(Source):
         try:
             info = self.api.playlist_info(str(pid))
         except ApiError as e:
-            raise SourceError(str(e), _kind_from_message(e))
+            raise SourceError(human_err(e), _kind_from_message(e))
         ids = [make_key(PREFIX, i) for i in info.get("ids") or []]
         return {"id": str(pid), "name": info.get("name", ""), "count": info.get("count", len(ids)), "ids": ids}
 
@@ -244,7 +245,7 @@ class NetEaseSource(Source):
         try:
             return [make_key(PREFIX, i) for i in self.api.recommend_ids()]
         except ApiError as e:
-            raise SourceError(str(e), _kind_from_message(e))
+            raise SourceError(human_err(e), _kind_from_message(e))
 
     # ---- 歌曲 ----
     def prefetch_metas(self, ids, chunk=60):
@@ -256,7 +257,7 @@ class NetEaseSource(Source):
         try:
             m = self.api.song_meta(raw)
         except ApiError as e:
-            raise SourceError(str(e), _kind_from_message(e))
+            raise SourceError(human_err(e), _kind_from_message(e))
         m = dict(m)
         m["id"] = make_key(PREFIX, raw)
         return m
@@ -267,9 +268,9 @@ class NetEaseSource(Source):
         try:
             meta, url = self.api.song_url(raw, q, play_trial=play_trial)
         except RateLimitError as e:
-            raise SourceError(str(e), KIND_RATELIMIT)
+            raise SourceError(human_err(e), KIND_RATELIMIT)
         except ApiError as e:
-            raise SourceError(str(e), _kind_from_message(e))
+            raise SourceError(human_err(e), _kind_from_message(e))
         m = dict(meta)
         m["id"] = make_key(PREFIX, raw)
         return m, url
