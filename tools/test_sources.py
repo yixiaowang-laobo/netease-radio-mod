@@ -1338,7 +1338,13 @@ def test_friendly_messages():
 
         # 3) 面板接口提示人话（不碰真实日志 / 不弹窗）
         check("open_ext_url 未知 key → 人话", panel.open_ext_url("nope"), (False, "无法打开这个链接（链接标识不对）"))
-        check("open_ext_url support 占位 → 敬请期待", panel.open_ext_url("support"), (False, "支持作者页面即将上线，敬请期待"))
+        check("赞助页 support 固定为爱发电", panel.EXT_URLS.get("support"), "https://afdian.com/a/yixiaowang196")
+        old_sup = panel.EXT_URLS.get("support")
+        try:
+            panel.EXT_URLS["support"] = ""
+            check("open_ext_url 空地址 → 提示未配置", panel.open_ext_url("support"), (False, "这个链接暂时还没配置，请稍后再试"))
+        finally:
+            panel.EXT_URLS["support"] = old_sup
         panel._ctx = lambda: ({}, {}, [], "", None, {}, "netease")
         ok_f, msg_f = panel.open_folder("music")
         check_true("open_folder 没 music → 引导一键安装", ok_f is False and "一键安装 / 更新" in msg_f and "%r" not in msg_f, msg_f)
@@ -2116,10 +2122,13 @@ def test_panel_update_and_hardening_src():
                "已导出并打开所在目录：" in src)
     check_true("登录/歌单引导仍用 guideGo / closeGuide（不被版本弹窗覆盖）",
                '$("#gd-ok").onclick = guideGo;' in src and '$("#gd-later").onclick = closeGuide;' in src)
-    # ---- 两枚斜切徽章（GitHub 作者页 + 支持/投喂） ----
-    check_true("顶栏两枚徽章存在（badge gh / badge sup）",
-               'class="badge gh"' in src and 'class="badge sup"' in src and "class=\"ver-badges\"" in src.replace("'", "\""))
-    check_true("徽章走 openExt('github') / openExt('support')",
+    # ---- 顶栏 GitHub 徽章 + 左下角赞助入口 ----
+    check_true("顶栏仅保留 GitHub 徽章（badge gh），支持作者徽章已移除",
+               'class="badge gh"' in src and 'class="badge sup"' not in src and "class=\"ver-badges\"" in src.replace("'", "\""))
+    check_true("左下角 rail-foot 赞助按钮走 openExt('support')，提示只写「支持作者」",
+               'class="rail-ico" title="支持作者" onclick="openExt(\'support\')"' in src
+               and 'title="退出面板" onclick="quitApp()"' not in src)
+    check_true("GitHub 徽章与赞助入口走 openExt('github') / openExt('support')",
                "openExt('github')" in src and "openExt('support')" in src)
     check_true("外链白名单 EXT_URLS 固定常量（含 github / releases / support）",
                "EXT_URLS = {" in src and '"github":' in src and '"releases":' in src and '"support":' in src)
@@ -2162,6 +2171,241 @@ def test_panel_update_and_hardening_src():
                "def install_tree(" in usrc and "backup_dir" in usrc)
 
 
+def test_panel_about_changelog():
+    """关于页（非对称 bento 布局，参考 Moonlight 信息层级但独立设计）：品牌卡 + 侧栏入口 + 双栏面板 + 运行环境卡片。"""
+    import panel
+    ppath = os.path.join(HERE, "panel.py")
+    with open(ppath, "r", encoding="utf-8") as f:
+        src = f.read()
+    i_about = src.find('id="tab-about"')
+    i_about_end = src.find("<!-- ==================== 设置", i_about)
+    about = src[i_about:i_about_end] if 0 <= i_about < i_about_end else ""
+    check_true("关于页 bento 结构齐全（about-top / about-brand / about-side / about-mid / about-env）",
+               all(k in about for k in ('class="about-top"', 'class="about-brand"', 'class="about-side"',
+                                       'class="about-mid"', 'class="about-env"')))
+    check_true("不再沿用参考图的一模一样结构（无 about-hero / about-links / about-avatar）",
+               "about-hero" not in about and "about-links" not in about and "about-avatar" not in about)
+    check_true("品牌卡：方形圆角 logo / 名称 + 版本胶囊 / 标语 / 描述 / 更新按钮 / 装饰环",
+               'class="about-mark"' in about and 'class="brand-name">GTA6云电台' in about
+               and 'class="brand-ver"' in about and "把喜欢的歌，随身携带" in about
+               and 'class="brand-desc"' in about and 'id="about-upd-main"' in about
+               and 'onclick="aboutUpdGo()"' in about and 'id="about-upd-t"' in about
+               and 'class="brand-deco"' in about)
+    check_true("侧栏两张入口卡：GitHub 仓库（蓝）+ 更新日志（粉）",
+               'class="about-action blue"' in about and "openExt('github')" in about and "GitHub 仓库" in about
+               and "github.com/yixiaowang-laobo/netease-radio-mod" in about
+               and 'class="about-action pink"' in about and "openChangelog()" in about and "更新日志" in about)
+    check("外链 github 指向项目仓库主页（不是个人主页）",
+          panel.EXT_URLS.get("github"), "https://github.com/yixiaowang-laobo/netease-radio-mod")
+    check_true("双栏面板：面板信息（版本/构建/主题）+ 帮助与项目（3 行）",
+               'class="about-panel about-info"' in about and 'class="about-panel about-projects"' in about
+               and 'id="about-ver-line"' in about and 'onclick="copyAboutVersion()"' in about
+               and 'id="about-build-line"' in about and 'id="about-theme-seg"' in about
+               and 'onclick="setThemeChoice(\'light\')"' in about and 'onclick="setThemeChoice(\'dark\')"' in about
+               and about.count('class="proj-row"') == 4
+               and all(k in about for k in ('onclick="openHelp()"', 'onclick="openLogs()"', "openExt('releases')", "openExt('support')"))
+               and "帮助与说明" in about and "日志与文件夹" in about and "发布页" in about
+               and "支持作者" in about and "afdian.com/a/yixiaowang196" in about)
+    check("关于页 / 顶栏赞助入口指向爱发电", panel.EXT_URLS.get("support"), "https://afdian.com/a/yixiaowang196")
+    check_true("运行环境改为卡片网格容器（about-env，不再用 about-rows 行列表）",
+               'id="about-env"' in about and 'id="about-rows"' not in about)
+    # ---- 更新主按钮与主题分段接线 ----
+    check_true("更新主按钮跟随更新状态（_renderAboutUpd / aboutUpdGo / renderUpd 调用）",
+               "function _renderAboutUpd()" in src and "function aboutUpdGo()" in src
+               and "_renderAboutUpd();" in src and "function renderUpd()" in src)
+    check_true("主题分段与左下角主题按钮共用状态（setThemeChoice / _syncAboutTheme）",
+               "function setThemeChoice(th)" in src and "function _syncAboutTheme()" in src
+               and "_syncAboutTheme();" in src and "function copyAboutVersion()" in src)
+    check_true("renderEnv 填充版本 / 构建详情与运行环境卡片",
+               'const vline = $("#about-ver-line");' in src and 'const bline = $("#about-build-line");' in src
+               and 'const env = $("#about-env");' in src and "env-card" in src
+               and "env-k" in src and "env-v" in src and "env-s" in src)
+    # ---- 打开 music 文件夹仍在「日志与文件夹」弹窗里 ----
+    i_lm = src.find('id="logs-modal"')
+    i_lm_end = src.find('id="pl-modal"')
+    logs_html = src[i_lm:i_lm_end] if 0 <= i_lm < i_lm_end else ""
+    check_true("日志与文件夹弹窗里保留「打开 music 文件夹」按钮",
+               'id="logs-modal"' in src and "openDir('music')" in logs_html
+               and '打开 music 文件夹' in logs_html)
+    # ---- 更新日志弹窗 + 读取接口 ----
+    check_true("更新日志弹窗 HTML（changelog-modal / changelog-body）",
+               'id="changelog-modal"' in src and 'id="changelog-body"' in src
+               and 'onclick="closeChangelog()"' in src)
+    check_true("更新日志前端函数（openChangelog / closeChangelog，走 /api/changelog）",
+               "function openChangelog()" in src and "function closeChangelog()" in src
+               and 'api("/api/changelog")' in src)
+    check_true("更新日志弹窗可遮罩 / Esc 关闭",
+               'm.id === "changelog-modal"' in src
+               and '$("#changelog-modal").classList.contains("on")' in src)
+    check_true("后端 /api/changelog 接口 + _changelog_text()",
+               'path == "/api/changelog"' in src and "def _changelog_text():" in src
+               and 'os.path.join("release-notes", "更新日志.txt")' in src)
+    # ---- _changelog_text 读取顺序与空态 ----
+    old_root = panel.ROOT
+    tmp = tempfile.mkdtemp(prefix="nr_clog_")
+    try:
+        panel.ROOT = tmp
+        check("没有更新日志文件时返回空串", panel._changelog_text(), "")
+        os.makedirs(os.path.join(tmp, "release-notes"), exist_ok=True)
+        with open(os.path.join(tmp, "release-notes", "更新日志.txt"), "w", encoding="utf-8", newline="") as f:
+            f.write("开发仓库日志\r\nv2.3\r\n")
+        check("开发仓库读 release-notes/更新日志.txt（CRLF 归一）", panel._changelog_text(), "开发仓库日志\nv2.3")
+        with open(os.path.join(tmp, "更新日志.txt"), "w", encoding="utf-8") as f:
+            f.write("纯净包根日志\nv2.3\n")
+        check("纯净包根 更新日志.txt 优先", panel._changelog_text(), "纯净包根日志\nv2.3")
+    finally:
+        panel.ROOT = old_root
+        shutil.rmtree(tmp, ignore_errors=True)
+    check_true("仓库里的更新日志能读到当前版本 v2.3", "v2.3" in panel._changelog_text())
+
+
+def test_panel_custom_apps():
+    """快捷操作自定义启动本地软件：保存/校验/启动/删除 + 桌面扫描 + 前端接线（2026-12-22 用户要求）。"""
+    import panel
+    ppath = os.path.join(HERE, "panel.py")
+    with open(ppath, "r", encoding="utf-8") as f:
+        src = f.read()
+    check_true("前端快捷栏接入自定义软件（APP_LIST / qaAllDefs / qaDef 支持 app: / qaSvg）",
+               "let APP_LIST = (Array.isArray(UI0.customApps)" in src
+               and "function qaAllDefs()" in src and "function qaSvg(id)" in src
+               and 'String(id).indexOf("app:") === 0' in src
+               and "qaSvg(d.id)" in src)
+    check_true("快捷栏下拉有「添加 / 管理自定义软件…」入口",
+               'onclick="openAppModal()"' in src and "添加 / 管理自定义软件…" in src)
+    check_true("自定义软件弹窗 + 桌面选择 / 浏览 / 保存 / 删除 前端函数齐全",
+               'id="capp-modal"' in src and 'id="ca-desktop"' in src and 'id="ca-path"' in src
+               and all(k in src for k in ("function openAppModal()", "function caBrowse()", "async function caSave()",
+                                          "async function caDelete(id)", "async function launchApp(id)", "async function loadApps()")))
+    check_true("后端接口齐全（GET /api/apps + save / delete / launch + pick_app）",
+               'path == "/api/apps"' in src and 'path == "/api/apps/save"' in src
+               and 'path == "/api/apps/delete"' in src and 'path == "/api/apps/launch"' in src
+               and "def api_apps_list()" in src and "def api_app_save(" in src
+               and "def api_app_delete(" in src and "def api_app_launch(" in src
+               and "def pick_app(self)" in src)
+    i_la = src.find("def api_app_launch(body):")
+    body_la = src[i_la:i_la + 1800] if i_la >= 0 else ""
+    check_true("启动只认已保存 id、只走 os.startfile（不接任意路径 / 不拼 shell）",
+               i_la >= 0 and "starter(path" in body_la and "subprocess" not in body_la and "shell=True" not in body_la)
+    # ---- 实际行为：存 / 改 / 校验 / 启动 / 删除 / 持久化（隔离 NR_ACCOUNTS_DIR，不碰真实面板配置） ----
+    tmp = tempfile.mkdtemp(prefix="nr_capp_")
+    old_env = os.environ.get("NR_ACCOUNTS_DIR")
+    os.environ["NR_ACCOUNTS_DIR"] = tmp
+    had_startfile = hasattr(os, "startfile")
+    old_startfile = getattr(os, "startfile", None)
+    old_desk = panel._desktop_dirs
+    try:
+        appdir = os.path.join(tmp, "apps")
+        os.makedirs(appdir)
+        exe = os.path.join(appdir, "Fake Music.exe")
+        with open(exe, "wb") as f:
+            f.write(b"MZ")
+        # 1) 新增（名称留空自动取文件名）
+        r = panel.api_app_save({"name": "", "path": exe})
+        app = r.get("app") or {}
+        aid = app.get("id") or ""
+        check_true("新增自定义软件：id 合法且名称自动取文件名",
+                   bool(panel.APP_ID_RE.match(aid)) and app.get("name") == "Fake Music" and app.get("path") == os.path.abspath(exe))
+        check("保存后 customApps 落盘", [a["id"] for a in panel.load_ui()["customApps"]], [aid])
+        # 2) 校验：相对路径 / 不存在 / 不支持的类型
+        bad = {}
+        for tag, badpath in (("rel", "apps\\Fake Music.exe"), ("missing", os.path.join(tmp, "nope.exe")),
+                             ("txt", os.path.join(tmp, "readme.txt"))):
+            try:
+                panel.api_app_save({"name": "x", "path": badpath})
+                bad[tag] = ""
+            except ValueError as e:
+                bad[tag] = str(e)
+        check_true("拒绝相对路径", "完整路径" in bad["rel"], bad["rel"])
+        check_true("拒绝不存在的文件", "找不到这个文件" in bad["missing"], bad["missing"])
+        check_true("拒绝非程序 / 快捷方式", "只支持本地程序" in bad["txt"], bad["txt"])
+        # 3) 快捷操作引用 app:<id>：保存 / 过滤未知 id
+        ui = panel.save_ui({"quickActions": ["playlists", "app:" + aid]})
+        check_true("快捷操作可引用 app:<id>", ("app:" + aid) in ui["quickActions"])
+        ui2 = panel.save_ui({"quickActions": ["playlists", "app:app_deadbeef"]})
+        check("未知自定义软件 token 被后端过滤", ui2["quickActions"], ["playlists"])
+        panel.save_ui({"quickActions": ["playlists", "app:" + aid]})
+        # 4) 修改（id 不变）
+        r2 = panel.api_app_save({"id": aid, "name": "改名软件", "path": exe})
+        check_true("编辑保留 id 并更新名称", r2["app"]["id"] == aid and r2["app"]["name"] == "改名软件"
+                   and r2["app"]["path"] == os.path.abspath(exe))
+        # 5) 启动：mock os.startfile，只认 id
+        calls = []
+        os.startfile = lambda *a, **k: calls.append((a, k))
+        lr = panel.api_app_launch({"id": aid})
+        check_true("启动成功并把路径交给 os.startfile",
+                   lr.get("ok") is True and lr.get("name") == "改名软件" and len(calls) == 1 and calls[0][0][0] == os.path.abspath(exe))
+        lr_bad = panel.api_app_launch({"id": "app_unknown", "path": exe})
+        check_true("启动只认已保存 id（请求带 path 也没用）", lr_bad.get("ok") is False and len(calls) == 1)
+        # 6) 文件被移走后的启动失败提示人话
+        os.remove(exe)
+        lr_missing = panel.api_app_launch({"id": aid})
+        check_true("文件不存在 → 不抛异常、人话提示", lr_missing.get("ok") is False and "找不到" in (lr_missing.get("error") or "")
+                   and len(calls) == 1)
+        # 7) 删除：同时清掉快捷操作里的引用且不碰其他项
+        with open(exe, "wb") as f:
+            f.write(b"MZ")
+        rd = panel.api_app_delete({"id": aid})
+        check_true("删除应用并把快捷操作里的引用清掉", rd.get("ok") is True and rd.get("apps") == []
+                   and ("app:" + aid) not in rd.get("quickActions", []) and "playlists" in rd.get("quickActions", []))
+        check("删除后落盘为空", panel.load_ui()["customApps"], [])
+        try:
+            panel.api_app_delete({"id": aid})
+            check_true("重复删除给人话错误", False)
+        except ValueError as e:
+            check_true("重复删除给人话错误", "已不存在" in str(e))
+        # 8) 桌面扫描：只收程序 / 快捷方式，排序、绝对路径
+        desk = os.path.join(tmp, "Desktop")
+        os.makedirs(desk)
+        for fn in ("Firefox.lnk", "Tool.exe", "Run.bat", "note.txt"):
+            with open(os.path.join(desk, fn), "wb") as f:
+                f.write(b"x")
+        panel._desktop_dirs = lambda: [desk]
+        dlist = panel._desktop_apps()
+        check("桌面扫描只收 exe/lnk/bat 并按名称排序", [x["name"] for x in dlist], ["Firefox", "Run", "Tool"])
+        check_true("桌面扫描给绝对路径", all(os.path.isabs(x["path"]) for x in dlist))
+        al = panel.api_apps_list()
+        check_true("api_apps_list 返回 apps + desktop", al.get("apps") == [] and len(al.get("desktop") or []) == 3)
+    finally:
+        panel._desktop_dirs = old_desk
+        if had_startfile:
+            os.startfile = old_startfile
+        elif hasattr(os, "startfile"):
+            del os.startfile
+        if old_env is None:
+            os.environ.pop("NR_ACCOUNTS_DIR", None)
+        else:
+            os.environ["NR_ACCOUNTS_DIR"] = old_env
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_quickbar_no_install():
+    """快捷操作移除「一键安装 / 更新」选项；旧 panel_ui.json 残留也过滤（2026-12-22 用户要求）。"""
+    import panel
+    with open(os.path.join(HERE, "panel.py"), "r", encoding="utf-8") as f:
+        src = f.read()
+    i = src.find("const QA_DEFS = [")
+    j = src.find("];", i)
+    block = src[i:j] if i >= 0 and j > i else ""
+    check_true("QA_DEFS 不再有 install 选项",
+               i >= 0 and 'id: "install"' not in block and "一键安装 / 更新" not in block)
+    check_true("QA_SVG 不再有 install 图标", "install: '<svg" not in src)
+    tmp = tempfile.mkdtemp(prefix="nr_qa_")
+    old_env = os.environ.get("NR_ACCOUNTS_DIR")
+    os.environ["NR_ACCOUNTS_DIR"] = tmp
+    try:
+        with open(os.path.join(tmp, "panel_ui.json"), "w", encoding="utf-8") as f:
+            json.dump({"quickActions": ["launch", "install", "music"]}, f)
+        check("load_ui 丢掉旧配置里的 install（保留其它）", panel.load_ui()["quickActions"], ["launch", "music"])
+        u = panel.save_ui({"quickActions": ["install", "tools", "launch"]})
+        check("save_ui 也不接受 install", u["quickActions"], ["tools", "launch"])
+    finally:
+        if old_env is None:
+            os.environ.pop("NR_ACCOUNTS_DIR", None)
+        else:
+            os.environ["NR_ACCOUNTS_DIR"] = old_env
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_clean_leftovers():
     """upgrade.clean_leftovers：只删 MOD_DEV_DIRS 里的开发目录，profiles 永远不碰（面板一键清理用）。"""
     from nr import upgrade as UP
@@ -2184,6 +2428,85 @@ def test_clean_leftovers():
         check("clean_leftovers 二次调用无操作", UP.clean_leftovers(r), ([], []))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_panel_notice_and_brand():
+    """概览公告入口 + 公告详情弹窗 + 品牌名统一「云电台」（面板 / 首页 / 玩家文档）。"""
+    import panel
+    ppath = os.path.join(HERE, "panel.py")
+    with open(ppath, "r", encoding="utf-8") as f:
+        src = f.read()
+    i_ov = src.find('id="tab-overview"')
+    i_ov_end = src.find('id="tab-pool"', i_ov)
+    ov = src[i_ov:i_ov_end] if 0 <= i_ov < i_ov_end else ""
+    check_true("概览页有公告入口卡（notice-entry → openNotice）",
+               'class="notice-entry"' in ov and 'onclick="openNotice()"' in ov
+               and "公告" in ov and "开源与免费声明" in ov)
+    check_true("公告详情弹窗齐全（渐变横幅 + 标题 + 公告标签 + 正文 + 打开/关闭）",
+               'id="notice-modal"' in src and 'class="n-banner"' in src
+               and 'class="n-title">开源与免费声明' in src and 'class="n-tag">公告' in src
+               and "function openNotice()" in src and "function closeNotice()" in src
+               and 'm.id === "notice-modal") closeNotice()' in src
+               and "openExt('github')" in src and "openExt('support')" in src)
+    # 公告弹窗：「打开」跳支持作者页；去掉「支持作者（爱发电）」按钮与爱发电支持句
+    i_nm = src.find('id="notice-modal"')
+    i_nm_end = src.find('id="capp-modal"', i_nm)
+    nm = src[i_nm:i_nm_end] if 0 <= i_nm < i_nm_end else ""
+    check_true("公告弹窗只留「打开」(→support) +「关闭」，无「支持作者」按钮与爱发电支持句",
+               'onclick="openExt(\'support\')"' in nm and 'onclick="closeNotice()">关闭' in nm
+               and "支持作者（爱发电）" not in nm and "作者靠爱发电接受自愿支持" not in nm)
+    check_true("概览页概览区只放公告横条（无补完歌提示卡）",
+               "class=\"notice-entry\"" in ov and "开源与免费声明" in ov
+               and "class=\"card tipcard\"" not in ov and "补完歌不用退游戏" not in ov)
+    # 帮助与说明弹窗已删除「支持作者」条目
+    i_h = src.find('id="help-modal"')
+    i_h_end = src.find('id="logs-modal"', i_h)
+    hm = src[i_h:i_h_end] if 0 <= i_h < i_h_end else ""
+    check_true("帮助与说明弹窗不含「支持作者」条目",
+               "<b>支持作者</b>" not in hm and "<b>补完歌不用退游戏</b>" in hm)
+    # 缺歌词警示小标签放在「歌词」页「有歌词」统计卡右上角（主题紫蓝胶囊），不在概览主页
+    i_ovcard = src.find('id="ov-lyrics-card"')
+    ovcard = src[i_ovcard:i_ovcard + 420] if i_ovcard >= 0 else ""
+    check_true("缺歌词警示小标签只放歌词页「有歌词」统计卡、概览主页不显示",
+               'id="lyr-missing-btn"' in src and 'class="lyr-warn-tag hide"' in src
+               and 'id="lyr-missing-title"' in src and 'stat-lyr' in src
+               and 'id="lyr-ok-val"' in src and 'id="lyr-missing-btn"' not in ovcard
+               and 'id="missing-modal"' in src and "function openMissingLyrics()" in src
+               and "function loadMissingLyrics()" in src and 'loadMissingLyrics();' in src
+               and 'm.id === "missing-modal") closeMissing()' in src
+               and 'if path == "/api/lyrics-missing":' in src
+               and 'class="lyr-missing' not in src
+               and "def _is_inherently_nolyric(" in src and "_INHERENT_NOLYRIC_RE" in src)
+    check_true("缺歌词小标签适配电台主题（primary-soft 紫蓝胶囊，不用 amber 黄）",
+               'background:var(--primary-soft)' in src and 'color:var(--on-primary-soft)' in src
+               and '.lyr-warn-tag svg{width:12px;height:12px;flex:none;color:var(--primary)}' in src
+               and 'background:var(--amber)' not in src.split('.lyr-warn-tag{')[1].split('}')[0])
+    check_true("「有歌词」数字口径 = 池子 - 真正缺歌词数（245/246 与 1 首自洽）",
+               'function _okLyrics(pool, li)' in src and 'pool - MISSING_LYRICS.length' in src
+               and 'function _refreshLyricsOk()' in src and 'MISSING_LOADED = true;' in src)
+    check_true("缺歌词清单弹窗不提示重跑、说明纯音乐已排除",
+               'id="missing-modal"' in src and "按现有歌曲预生成" not in src.split('id="missing-modal"')[1].split("</div>\n<!--")[0]
+               and "纯音乐、伴奏等本身无歌词的曲目已自动排除" in src)
+    check_true("缺歌词判定与歌词库口径一致（scan_pool / make_keys / nol）",
+               "def _lyrics_missing():" in src and "LP.scan_pool(" in src
+               and "LP.make_keys(" in src and '"nol = true" in ln' in src
+               and 'btn.classList.toggle("hide", n === 0)' in src)
+    # 概览页整页一屏显示（不滚动、不留大片空白）+ 只留一个最近任务、去掉 music 目录行
+    check_true("概览页整页一屏锁定（ov-lock，空间均匀铺满）+ 最近动态只留单个最近任务",
+               'class="main ov-lock"' in src and '.main.ov-lock{overflow:hidden' in src
+               and 'justify-content:space-between' in src
+               and 'mn.classList.toggle("ov-lock", tab === "overview")' in src
+               and 'id="ov-job-t"' in src and 'id="ov-music-dir"' not in src
+               and 'id="ov-lyrics-card"' in src)
+    check_true("品牌描述不再出现「网易云电台」，统一「云电台」",
+               "游戏里的云电台" in src and "游戏里的网易云电台" not in src)
+    # GitHub 首页与玩家文档里作为电台名的「网易云电台」已清理（文件名 .bat 保留）
+    root = os.path.dirname(HERE)
+    for rel in ("docs/README.md", "README_必读.txt"):
+        t = open(os.path.join(root, rel), encoding="utf-8").read()
+        check_true("%s 电台名统一「云电台」（保留 网易云电台.bat 文件名）" % rel,
+                   "网易云电台" not in t.replace("网易云电台.bat", ""))
+    check("外链 sponsor 仍指向爱发电", panel.EXT_URLS.get("support"), "https://afdian.com/a/yixiaowang196")
 
 
 def _kind_of(fn):
@@ -2224,7 +2547,11 @@ def main():
     test_lyrics_summary()
     test_cross_fallback()
     test_panel_update_and_hardening_src()
+    test_panel_about_changelog()
+    test_panel_custom_apps()
+    test_quickbar_no_install()
     test_clean_leftovers()
+    test_panel_notice_and_brand()
     print()
     if FAILS:
         print("%d 项失败：" % len(FAILS))

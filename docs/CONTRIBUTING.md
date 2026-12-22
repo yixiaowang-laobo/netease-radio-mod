@@ -22,9 +22,9 @@
 | Python | 3.8+ | `python -c "import sys;assert sys.version_info>=(3,8)"` 判断，**别用 `where python`**（微软商店占位符会误判） |
 | Git | 任意近期版 | |
 | GTA6 | build 1.0.2.1 | 经 **VODKA** 兼容层在 Windows 跑 |
-| 网易云音乐 PC 客户端 | 已登录且在运行 | 脚本读它的 cookie，不碰你的密码 |
+| 音源账号 | 网易云 / QQ 音乐 / 酷狗音乐 任选其一登录 | 网易云可复用本机 PC 客户端登录态；QQ / 酷狗扫码。不碰你的密码 |
 
-Python 库（面板「工具 → 修复 Python 依赖」或 `python tools\panel.py` 里的一键安装就是干这个的）：
+Python 库（面板「设置 › 工具 → 一键安装 / 更新」或 `python tools\panel.py` 里的一键安装就是干这个的）：
 
 ```bat
 python -m pip install requests mutagen cryptography pillow qrcode
@@ -160,7 +160,8 @@ git status -sb
 
 | 文件 | 里面有什么 |
 |---|---|
-| `tools/config.json` | 你的网易云 cookie |
+| `tools/config.json` | 本机配置 / 路径 |
+| `%APPDATA%\NetEaseRadio\accounts.json` | 三家音源登录态（cookie / token），不在仓库里，贴日志前也要删 |
 | `tools/sync_state.json` | 本机歌曲池状态 |
 | `tools/runner_paths.json` | 本机路径 |
 | `tools/*.log` | 运行日志 |
