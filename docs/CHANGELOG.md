@@ -9,6 +9,25 @@
 
 ---
 
+## v2.4 · 2026-12-24
+
+### 新增
+
+- **缺歌词歌曲可直接手动补歌词**（2026-12-23）：设置 › 歌词页右上角「⚠ N 首」弹窗每行新增「补歌词…」按钮 —— 选这首歌的 `.lrc` 文件（UTF-8 / GBK 都认，需带 `[00:12.34]` 时间标签），校验后存到 `tools/lyrics_manual/歌名 - 歌手.lrc` 并自动重建歌词库，命中优先于缓存和联网；成功后该歌自动从缺词清单消失。后端新增 `POST /api/lyrics/manual`（base64 上传、编码识别、时间轴校验、路径安全）与 `lyrics_pregen.save_manual_lyrics / load_manual_lyrics / match_manual_lyrics`；`tools/lyrics_manual/` 不进 git、不进纯净包。
+- **网易云扫码被风控 8821 → 新增「用浏览器登录」**（2026-12-23）：新增 `tools/nr/browser_login.py`（独立临时用户目录拉起本机 Edge / Chrome，自带极简 WebSocket 走 CDP 读浏览器 Cookie 取 `MUSIC_U`，不碰日常浏览器配置、不引第三方依赖）：在真实浏览器里正常扫码 / 手机号 / 密码登录后自动校验账号、保存并关窗清理临时目录。扫码失败弹窗主按钮改为「用浏览器登录」，「复用本机客户端登录」保留为兜底，8821 文案同步引导。
+- **控制面板「播放/暂停」行改为「开关歌词」**（2026-12-23）：插件标签 `"Play / pause"` → 「开关歌词」（`radio.ini` `key_pause=INSERT` / `pad_pause=Y`），新增补丁 17 禁用插件播放暂停键响应（键盘 / 手柄共用判断块 `je` → `jmp`），Y / Insert 交给歌词脚本、仅在轮盘打开且云电台时开关歌词；`radio_pc.luau` / `gen_radio_pc_config.py` 移除 pause 键提示与配置；撤掉第一版轮盘上方额外提示条 `wheel_tip.png`（索引字段一并去掉）。
+
+### 改进
+
+- **歌词预生成并发提速 + 实时进度**（2026-12-23）：`lyrics_pregen.py` 改 `ThreadPoolExecutor` 并发抓取（默认 6 线程，`--workers` / `NR_LYRICS_WORKERS` 可调；每线程独立音源实例，缓存读写加锁）；`sync_radio._run_lyrics_pregen` 改 `Popen` 逐行读 + 子进程 `-u`，任务输出实时滚动每首结果、不再长时间停在「开始」（缓存命中 534 首实测 8.6 秒）。
+- **同步歌单并发提速 + 崩溃修复**（2026-12-23）：`sync_radio.py` 新增 `run_sync_pipeline()`（默认 `SYNC_WORKERS = 4`，`--workers` / `NR_SYNC_WORKERS` 可调）：工作线程各自独立音源实例并行取流 + 下载，主线程串行落账（tracks / seen / state / 跨源兜底 / 日志），失败自动补位、达标停止提交；修复同步每首 `save_state()` 原子替换与面板 1.5 秒轮询读取撞车导致 `PermissionError: [WinError 5] .radio_state.json.tmp → .radio_state.json` 中断同步：临时文件名带 pid + 线程号、`os.replace` 退避重试、`load_state` 遇占用重试；`download_track` 文件名判定与池子登记加锁、在途同名歌用 `inflight_stems` 拦截。
+- **面板精简 16 处多余说明文案**（2026-12-23）：歌单来源副标题 / 挑歌规则 / 保存提示、歌词页预生成说明与按钮 tooltip、缓存长句后半句、账号页「不用装客户端」「扫码自动刷新」等、空态指引、重复的任务空态与帮助条目等全部删掉，并加回归断言防回潮。
+- **歌词默认提前量 0.3 → 0.25 秒**（2026-12-23）：修正新版略偏快一点点；轮盘 RT / LT 每档 ±0.1s 仍在默认提前之上叠加。
+
+### 变更
+
+- **默认关闭响度归一（`radio.ini` `level_songs=0`）**（2026-12-24）：歌曲按自身音量播放，不再启动后后台逐首解码测量全部歌曲（也取消播放未测歌曲时现场测 0.8~2.1s 与实时改增益）；想恢复可在 `radio.ini` 把 `level_songs` 改回 `1`。另记录播放偶发卡顿的日志排查（疑似后台扫描与音频流到期重建撞车），关闭后试听暂未复现，后续继续跟进。
+
 ## v2.3.3 · 2026-12-23
 
 ### 修复

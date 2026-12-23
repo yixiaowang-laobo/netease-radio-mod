@@ -59,7 +59,7 @@ import sync_radio as S  # noqa: E402
 from nr import updater as U  # noqa: E402
 from nr import upgrade as UP  # noqa: E402
 
-VERSION = "2.3.3"
+VERSION = "2.4"
 TOKEN = secrets.token_urlsafe(18)
 ROOT = os.path.dirname(HERE)   # 面板安装目录根（tools 的上一级）：自动更新覆盖的就是这里
 # 面板里允许打开的外链（固定常量，前端只能传 key，不能传任意 URL）
