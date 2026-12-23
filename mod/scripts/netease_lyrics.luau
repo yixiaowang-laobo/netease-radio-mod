@@ -52,6 +52,10 @@ local STORAGE_LABEL_KEY = "lyrics_label_id"   -- 上次识别到的歌曲文字�
 local TOGGLE_KEY = "INSERT"     -- 键盘开关歌词的键（VISE 友好名；"INS" 也行）
 local PROBE_INTERVAL = 0.15     -- 完整歌曲名探测间隔（秒）
 local PAUSE_STALL = 0.5         -- MISC::GET_GAME_TIMER 在墙钟上停走超过这么久 = 游戏暂停（暂停菜单/加载）
+-- 歌词默认提前量（秒）：换歌时插件先开始出声，歌曲标签/probe 稍晚才认到，
+-- state.t 从认到那一刻才归零 → 整首歌会固定偏慢一点。所有歌统一提前 0.2s 抵消这段滞后；
+-- 轮盘打开时的 RT/LT（cfg.offset，±0.1s/档）仍是在这个基础上再微调。
+local LYRIC_LEAD = 0.3
 local LABEL_BUF_SIZE = 256      -- VISE::_GET_TEXT_LABEL 输出缓冲（最大 255 字节）
 local MAX_DT = 5.0              -- 单帧最多按这么多秒累加（防挂起后一次跳太远；卡顿不再吞时间）
 local KEY_REPEAT = 0.22         -- 按住 LT/RT 时每 0.22s 再调一档
@@ -1082,7 +1086,8 @@ local function draw_lyrics()
     end
 
     local nol = ent.nol == true
-    local t = state.t + (tonumber(cfg.offset) or 0.0)   -- 歌词速度偏移：正=提前/加快，负=延后/减慢
+    -- 绘制时间 = 已播秒数 + 默认提前量（抵消换歌识别滞后）+ 单曲微调偏移（正=提前/加快，负=延后/减慢）
+    local t = state.t + LYRIC_LEAD + (tonumber(cfg.offset) or 0.0)
 
     -- 每条行数据是 { 时间秒, 行号, 宽度像素, 句尾秒 }（数组下标 1/2/3/4，模块最小化；第 4 个 0=没有）
     local idx = 0

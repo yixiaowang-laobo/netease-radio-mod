@@ -1726,6 +1726,9 @@ def test_luau_oplog_src():
                                      'log_op("adjust"', 'log_op("next"', 'log_op("song"',
                                      'log_op("station"', 'log_op("time"')))
     check_true("lyrics 调整模式各退出分支都 flush 最终档", ly.count('flush_cfg_step("adjust")') >= 5)
+    check_true("lyrics 所有歌曲统一默认提前量（LYRIC_LEAD）叠加在绘制时间上",
+               "local LYRIC_LEAD = 0.3" in ly
+               and "local t = state.t + LYRIC_LEAD + (tonumber(cfg.offset) or 0.0)" in ly)
     check_true("luau 行尾都是 LF（.gitattributes * -text，不改换行）",
                b"\r\n" not in pc_raw and b"\r\n" not in pad_raw and b"\r\n" not in pl_raw and b"\r\n" not in ly_raw)
 
