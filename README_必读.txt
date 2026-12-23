@@ -1,4 +1,4 @@
-GTA6云电台 Mod v2.3.1
+GTA6云电台 Mod v2.3.2
 ===================
 
 效果图：docs\install-steps.png（安装流程）、docs\preview.png（游戏内效果）
