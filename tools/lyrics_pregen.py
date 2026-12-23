@@ -983,7 +983,7 @@ def read_song_duration(path):
 # 以前这里和 sync_radio.py 各拷一份、靠注释提醒「必须逐字一致」；现在两边都 import 它，
 # 回归测试 tools/test_split_song_name.py 进 CI —— 不会再漂移。
 # 这里拆错会导致 sync_radio 登记的歌名和歌词库的查表键对不上（「歌在池里但没歌词」）。
-from nr.song_name import split_song_name  # noqa: E402
+from nr.song_name import split_song_name, strip_audio_ext  # noqa: E402
 
 
 def read_song_meta(path, fname):
@@ -992,11 +992,13 @@ def read_song_meta(path, fname):
     文件名规则：sync_radio.track_filename 产出 `歌名 - 歌手.ext`；
     但玩家自己放的文件可能是任意命名，交给 split_song_name 兜。
     标签优先 —— 玩家自己加的歌通常带完整 ID3 标签，那比文件名准得多。
+    2026-12-23：存量歌名 / 标签尾部带音频扩展名（酷狗云歌单行 name 自带 .mp3 的历史错误写法，
+    ID3 TIT2 = 「白日梦醒.mp3」）→ 读出来统一 strip_audio_ext，歌词按干净歌名去搜。
     """
     stem = os.path.splitext(fname)[0]
     ft, fa = split_song_name(stem)
     tt, ta = read_song_tags(path)
-    return tt, ta, ft, fa
+    return strip_audio_ext(tt), ta, strip_audio_ext(ft), fa
 
 
 def make_keys(title, artist, cut_n):

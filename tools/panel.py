@@ -59,7 +59,7 @@ import sync_radio as S  # noqa: E402
 from nr import updater as U  # noqa: E402
 from nr import upgrade as UP  # noqa: E402
 
-VERSION = "2.3"
+VERSION = "2.3.1"
 TOKEN = secrets.token_urlsafe(18)
 ROOT = os.path.dirname(HERE)   # 面板安装目录根（tools 的上一级）：自动更新覆盖的就是这里
 # 面板里允许打开的外链（固定常量，前端只能传 key，不能传任意 URL）
@@ -587,42 +587,15 @@ _INHERENT_NOLYRIC_RE = re.compile(
 )
 
 
-def _load_empty_lyric_cache():
-    """读 lyrics_cache.json 里「接口通、但平台确认无词」的空歌词缓存键集合。
+def _is_inherently_nolyric(title, artist):
+    """判断一首歌是否「本身就没有歌词」——只看标题 / 歌手特征（纯音乐 / 伴奏 / instrumental…）。
 
-    缓存值 rows 为空且带 src 字段 = tried_ok=True（平台确实收录了这首歌但就是没歌词），
-    可作为「本身无歌词」的证据，避免把纯音乐误报成缺歌词。
+    2026-12-23 修：以前还会把 lyrics_cache.json 里 rows 为空的歌都当成「平台确认无词 → 本身无词」
+    而排除，结果「方大同 - 哪怕 [Live 08]」这种平台搜到歌、只是没收录歌词的也一起被排除 →
+    歌词页显示 52 / 52 全就绪，日志里却写着「未找到歌词 2 首」。空缓存只能说明「没搜到歌词」，
+    不是「这首歌本身没词」；要不要列进缺歌词清单，以标题特征为准，与 lyrics_pregen 的 missing 对齐。
     """
-    keys = set()
-    try:
-        import lyrics_pregen as LP
-        _norm = LP._norm  # 与 cache_key 同一套归一化
-    except Exception:
-        _norm = None
-    p = os.path.join(HERE, "lyrics_cache.json")
-    try:
-        with open(p, encoding="utf-8") as f:
-            d = json.load(f)
-        for k, v in d.items():
-            if isinstance(v, dict) and v.get("rows") == [] and v.get("src"):
-                # k 形如 "kugou|pianoboy高至豪|thetruththatyouleave你离开的事实"
-                parts = str(k).split("|")
-                if len(parts) >= 3:
-                    keys.add((parts[1], parts[2]))
-    except Exception:
-        pass
-    return keys, _norm
-
-
-def _is_inherently_nolyric(title, artist, empty_keys, norm_fn):
-    """判断一首歌是否「本身就没有歌词」（纯音乐 / 平台确认无词）。"""
-    if _INHERENT_NOLYRIC_RE.search(title or "") or _INHERENT_NOLYRIC_RE.search(artist or ""):
-        return True
-    if norm_fn and empty_keys:
-        na, nt = norm_fn(artist or ""), norm_fn(title or "")
-        if (na, nt) in empty_keys:
-            return True
-    return False
+    return bool(_INHERENT_NOLYRIC_RE.search(title or "") or _INHERENT_NOLYRIC_RE.search(artist or ""))
 
 
 def _lyrics_missing():
@@ -630,7 +603,7 @@ def _lyrics_missing():
 
     口径与 lyrics_pregen.py 完全一致：scan_pool 扫 music 目录 → make_keys 生成查表键 →
     歌词库 index 定位分片条目 → 分片 nol 标记判断有/无歌词。
-    另外排除「本身无歌词」的纯音乐（标题特征 / 平台确认空词缓存），避免误报。
+    另外排除「本身无歌词」的纯音乐（只看标题 / 歌手特征，不拿空缓存猜），避免误报。
     返回 {"songs", "count"}。
     """
     out = {"songs": [], "count": 0}
@@ -638,7 +611,6 @@ def _lyrics_missing():
         import lyrics_pregen as LP
     except Exception:
         return out
-    empty_keys, norm_fn = _load_empty_lyric_cache()
     seen = set()
     for rd in _runners():
         lib_dir = os.path.join(rd, "scripts", "lib")
@@ -678,7 +650,7 @@ def _lyrics_missing():
                 if sig in seen:
                     continue
                 seen.add(sig)
-                if _is_inherently_nolyric(s["title"], s["artist"], empty_keys, norm_fn):
+                if _is_inherently_nolyric(s["title"], s["artist"]):
                     continue
                 out["songs"].append({"title": s["title"], "artist": s["artist"], "why": why})
         except Exception:
@@ -1762,8 +1734,8 @@ def _build_job(action, params):
     if action == "sync":
         return "同步歌单（补满歌曲池）", [("同步歌单 + 预生成歌词", _py("sync_radio.py", "--yes"), False)]
     if action == "sync-all":
-        return "把所选歌单的歌加入歌曲池（自动扩容）", [
-            ("把所选歌单的歌加入歌曲池（超上限自动扩容）",
+        return "把所选歌单的歌加入歌曲池", [
+            ("把所选歌单的歌加入歌曲池（自动扩容）",
              _py("sync_radio.py", "--all", "--yes"), False)]
     if action == "wipe":
         return "清空歌曲池", [("删除 music 里的全部音频文件（不可恢复）",
@@ -3006,7 +2978,7 @@ hr.sep{border:0;border-top:1px solid var(--line);margin:14px 0}
 .mini-chip{font-size:11.5px;font-weight:500;padding:4px 10px;border-radius:999px;background:color-mix(in srgb, currentColor 9%, transparent)}
 .srcbar{display:flex;height:11px;border-radius:999px;overflow:hidden;background:color-mix(in srgb, currentColor 13%, transparent);margin-top:18px}
 .srcbar i{display:block;height:100%;min-width:0}
-.srclegend{display:flex;flex-direction:column;gap:2px;margin-top:auto;padding-top:10px;font-size:11.5px;line-height:1.45}
+.srclegend{display:flex;flex-direction:column;gap:2px;margin-top:10px;padding-top:0;font-size:11.5px;line-height:1.45}
 .srclegend span{display:flex;align-items:center;gap:5px;white-space:nowrap}
 .srclegend b{margin-left:auto;font-weight:600;font-variant-numeric:tabular-nums}
 .srclegend i{width:8px;height:8px;border-radius:50%;display:inline-block;flex:none}
@@ -3218,11 +3190,11 @@ h2 + .mrow{border-top:0;padding-top:10px}
 #tab-overview h2 + .mrow{padding-top:10px}
 #tab-overview .mrow-btn{padding:13px 0 11px}
 #tab-overview .dash2 .tiles{gap:12px}
-#tab-overview .dash2 .tile{flex-direction:row;align-items:center;justify-content:flex-start;text-align:left;gap:13px;padding:13px 14px;min-height:114px;width:100%}
-#tab-overview .dash2 .tile .ico-bubble{width:44px;height:44px;margin-bottom:0}
+#tab-overview .dash2 .tile{flex-direction:row;align-items:center;justify-content:flex-start;text-align:left;gap:11px;padding:13px 12px;min-height:114px;width:100%}
+#tab-overview .dash2 .tile .ico-bubble{width:40px;height:40px;margin-bottom:0;flex:none}
 #tab-overview .dash2 .tile .ico-bubble svg{width:22px;height:22px}
 #tab-overview .dash2 .tile b{font-size:14.5px;line-height:1.35}
-#tab-overview .dash2 .tile small{font-size:12px;line-height:1.4;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+#tab-overview .dash2 .tile small{font-size:12px;line-height:1.4;margin-top:1px;white-space:normal;overflow-wrap:anywhere;max-width:100%}
 #tab-overview .dash2 .tile .tile-tx{flex:1;min-width:0;text-align:left}
 /* ---------- 歌词页「有歌词」统计卡右上角：缺歌词小标签（主题紫蓝胶囊） ---------- */
 .lyr-warn-tag{position:absolute;top:9px;right:10px;display:inline-flex;align-items:center;gap:4px;
@@ -3698,7 +3670,7 @@ body.desktop.maxed .resize-grip{display:none}
                 <span class="hero-badge"><span class="ico-bubble sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V6.5l9-2v11"/><circle cx="6.8" cy="18" r="2.6"/><circle cx="15.8" cy="15.5" r="2.6"/></svg></span><span class="dot-status" id="ov-dot"></span><span id="ov-status">本机</span></span>
               </div>
               <div class="hero-label">歌曲池</div>
-              <div class="hero-num" id="ov-hero-num">— <small>/ — 首</small></div>
+              <div class="hero-num" id="ov-hero-num">— <small>首</small></div>
               <div class="hero-sub" id="ov-hero-sub">正在读取…</div>
               <div class="hero-chips" id="ov-hero-chips"></div>
             </div>
@@ -3871,7 +3843,7 @@ body.desktop.maxed .resize-grip{display:none}
                     <span id="about-upd-t">v__VERSION__ · 检查更新</span>
                   </button>
                 </div>
-                <span class="brand-meta">GTA6 1.0.2.1 · VODKA · MIT</span>
+                <span class="brand-meta">GTA6 1.0.2.1 · VODKA · AGPL-3.0</span>
               </div>
               <svg class="brand-deco" viewBox="0 0 200 200" fill="none" aria-hidden="true">
                 <circle cx="100" cy="100" r="86" stroke="currentColor" stroke-width="1.4"/>
@@ -3975,32 +3947,16 @@ body.desktop.maxed .resize-grip{display:none}
             <div id="sub-accounts" class="subpage">
               <div class="sec-title">音源</div>
               <div class="group" id="prov-list"></div>
-              <div class="sec-title">说明</div>
-              <div class="group">
-                <div class="grow">
-                  <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v10.5"/><circle cx="8.5" cy="16" r="3.2"/><path d="M12 7.5 18 6v8"/><circle cx="15.2" cy="14.2" r="2.8"/></svg></span>
-                  <div class="gmain"><div class="gt">网易云音乐</div><div class="gs">除了扫码，还能自动复用本机「网易云音乐 PC 客户端」已登录的会话（装了客户端并登录即可，不用扫码）。</div></div>
-                </div>
-                <div class="grow">
-                  <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="7" height="7" rx="1.6"/><rect x="13" y="4" width="7" height="7" rx="1.6"/><rect x="4" y="13" width="7" height="7" rx="1.6"/><path d="M13 16.5h7M16.5 13v7"/></svg></span>
-                  <div class="gmain"><div class="gt">QQ 音乐 / 酷狗音乐</div><div class="gs">必须扫码登录一次，登录态保存在本机（换包 / 重装不丢）。</div></div>
-                </div>
-                <div class="grow">
-                  <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><path d="M7 12h10"/></svg></span>
-                  <div class="gmain"><div class="gt">扫码</div><div class="gs">扫码后状态会自动刷新；二维码过期点「扫码登录」重新生成。</div></div>
-                </div>
-                <div class="grow">
-                  <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10" width="14" height="10" rx="2.5"/><path d="M8 10V7.5a4 4 0 0 1 8 0V10"/><circle cx="12" cy="15" r="1.3" fill="currentColor" stroke="none"/></svg></span>
-                  <div class="gmain"><div class="gt">登录用来做什么</div><div class="gs">读你的歌单 + 取音频流（下载到本机）。只在本机保存登录信息，不存账号密码；点「退出登录」就删掉这家的登录态。</div></div>
-                </div>
-                <div class="grow">
-                  <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="3" width="12" height="18" rx="3"/><path d="M10.5 18h3"/></svg></span>
-                  <div class="gmain"><div class="gt">不用装客户端</div><div class="gs">三家都只需用手机 App 扫一下二维码，不用安装 / 打开任何音乐客户端（网易云装了 PC 客户端可免扫码）。</div></div>
-                </div>
-                <div class="grow">
-                  <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h13M4 16h13"/><path d="m14 5 3 3-3 3M10 13l-3 3 3 3"/></svg></span>
-                  <div class="gmain"><div class="gt">切换音源之后</div><div class="gs">「歌单来源 / 同步」都按当前音源走，每个音源各自记住自己的歌单来源（在「歌单来源」页也能直接切换音源）；歌曲池里已经下好的歌不受影响（歌曲列表带来源徽标，可按音源筛选）。</div></div>
-                </div>
+              <div class="pnote">
+                <b>说明</b>
+                <ul>
+                  <li><b>网易云音乐</b>：除了扫码，还能自动复用本机「网易云音乐 PC 客户端」已登录的会话（装了客户端并登录即可，不用扫码）。</li>
+                  <li><b>QQ 音乐 / 酷狗音乐</b>：必须扫码登录一次，登录态保存在本机（换包 / 重装不丢）。</li>
+                  <li><b>扫码</b>：扫码后状态会自动刷新；二维码过期点「扫码登录」重新生成。</li>
+                  <li><b>登录用来做什么</b>：读你的歌单 + 取音频流（下载到本机）。只在本机保存登录信息，不存账号密码；点「退出登录」就删掉这家的登录态。</li>
+                  <li><b>不用装客户端</b>：三家都只需用手机 App 扫一下二维码，不用安装 / 打开任何音乐客户端（网易云装了 PC 客户端可免扫码）。</li>
+                  <li><b>切换音源之后</b>：「歌单来源 / 同步」都按当前音源走，每个音源各自记住自己的歌单来源（在「歌单来源」页也能直接切换音源）；歌曲池里已经下好的歌不受影响（歌曲列表带来源徽标，可按音源筛选）。</li>
+                </ul>
               </div>
             </div>
 
@@ -4010,7 +3966,7 @@ body.desktop.maxed .resize-grip{display:none}
                 <div class="group-head">
                   <div>
                     <div class="gt">从哪些歌单里选歌</div>
-                    <div class="gs">勾选歌单（至少保留一个），点「看歌」可看歌单里的歌；上方可切换音源（网易云 / QQ / 酷狗），每个音源各自记住自己的歌单来源；点「保存」会把所选歌单的歌全部加入歌曲池（超上限自动扩容）。</div>
+                    <div class="gs">勾选歌单（至少保留一个），点「看歌」可看歌单里的歌；上方可切换音源（网易云 / QQ / 酷狗），每个音源各自记住自己的歌单来源；点「保存」会把所选歌单的歌全部加入歌曲池。</div>
                   </div>
                   <div class="row">
                     <button class="btn tonal sm" onclick="loadPlaylists(true)">重新读取</button>
@@ -4028,7 +3984,7 @@ body.desktop.maxed .resize-grip{display:none}
                 <b>挑歌规则</b>
                 <ul>
                   <li>点「保存」会把所选歌单的歌全部加入歌曲池（去重合并；VIP / 无版权自动跳过）。</li>
-                  <li>要加的歌超过上限时自动扩容（只增不减）。</li>
+                  <li>歌曲池会自动扩容（只增不减），不用手动调。</li>
                   <li>之前删掉的歌再点「保存」会重新尝试加入；「每日推荐」每天刷新，再点一次「保存」即可加入新推荐。</li>
                   <li>每个音源各自记住自己的歌单来源；切换音源后点「保存」，当前音源会跟着切过去（同步按当前音源走）。</li>
                 </ul>
@@ -4212,7 +4168,7 @@ body.desktop.maxed .resize-grip{display:none}
     <div id="plm-status" class="muted small" style="margin-top:6px"></div>
     <input type="text" id="plm-search" class="pl-search" placeholder="搜索歌单名称（支持模糊）…" oninput="applyPlFilter('plm')">
     <div class="plist" id="plm-list"></div>
-    <p class="plnote">点「保存」会把所选歌单的歌全部加入歌曲池（超上限自动扩容，VIP / 无版权跳过）；如果上面切到了别的音源，保存后当前音源会切过去。</p>
+    <p class="plnote">点「保存」会把所选歌单的歌全部加入歌曲池（自动扩容，VIP / 无版权跳过）；如果上面切到了别的音源，保存后当前音源会切过去。</p>
     <div class="row" style="justify-content:center;margin-top:14px">
       <button class="btn tonal" onclick="closePlModal()">取消</button>
       <button class="btn primary" onclick="savePlaylists('plm', true)">保存</button>
@@ -4275,7 +4231,9 @@ body.desktop.maxed .resize-grip{display:none}
     <div class="n-body">
       <h2 class="n-title">开源与免费声明</h2>
       <span class="n-tag">公告</span>
-      <div class="n-text">GTA6云电台 Mod 是开源、免费的项目（MIT 协议），代码全部公开在 GitHub。本项目未授权任何个人、商家或自媒体账号售卖；如果你是付费购买的，请立即申请退款。
+      <div class="n-text">GTA6云电台 Mod 是开源、免费的项目（AGPL-3.0 协议），代码全部公开在 GitHub。在本协议下，任何人都可以查看、学习和二次开发源码；修改或分发（包括打包成自己的版本）必须同样以 AGPL-3.0 开源、保留原作者署名，不能闭源倒卖或去掉署名。
+
+本项目未授权任何个人、商家或自媒体账号售卖；如果你是付费购买的，请立即申请退款。
 
 欢迎去 GitHub 看源码、提 issue 或点 Star。</div>
       <button class="n-link" onclick="openExt('github')">GitHub</button>
@@ -4626,6 +4584,16 @@ function openNotice() { const m = $("#notice-modal"); if (m) m.classList.add("on
 function closeNotice() { const m = $("#notice-modal"); if (m) m.classList.remove("on"); }
 /* ---- 缺歌词歌曲清单（歌词页警示按钮）---- */
 let MISSING_LYRICS = [], MISSING_LOADED = false;
+/* 最近一次新鲜的歌词统计（/api/overview 的 lyrics 或 /api/lyrics-info，谁后到算谁）。
+   2026-12-23 踩坑：歌词页的「有歌词」被 _refreshLyricsOk 拿旧的 OV / OV_LI 覆写（池子还停在
+   旧歌词库的 30 首）→ 页面显示「当前歌曲池 52 首」却「有歌词 21 / 30 首」。现在口径数字只认这里。 */
+let LYR_INFO = null;
+function _noteLyricsInfo(li) {
+  if (!li) return;
+  // 池子或歌词库变了 → 旧的缺歌词清单作废（等 loadMissingLyrics 拉新的，别拿旧条数凑数）
+  if (LYR_INFO && (li.pool !== LYR_INFO.pool || li.with_lyrics !== LYR_INFO.with_lyrics)) MISSING_LOADED = false;
+  LYR_INFO = li;
+}
 /* 「有歌词」展示口径：歌曲池里排除「本该有歌词却找不到」的曲目后均为就绪
    （纯音乐等本身无词的已排除在 MISSING_LYRICS 外，不算缺歌词）；
    这样 245 / 246 与右上角「⚠ 1 首」完全自洽。加载前先用歌词库真实有词数兜底。 */
@@ -4660,7 +4628,8 @@ async function loadMissingLyrics() {
   _refreshLyricsOk();
 }
 function _refreshLyricsOk() {
-  const li = (OV && OV.lyrics) || OV_LI || {};
+  // 用最新一份歌词统计（LYR_INFO），不要回退到可能过期的 OV / OV_LI（会写出「21 / 30 首」这种旧数）
+  const li = LYR_INFO || (OV && OV.lyrics) || OV_LI || {};
   const pool = li.pool != null ? li.pool : ((ST && ST.pool && ST.pool.disk) || 0);
   const ok = _okLyrics(pool, li);
   const set = (id, txt) => { const e = document.getElementById(id); if (e) e.textContent = txt; };
@@ -4729,7 +4698,7 @@ function _openGuide(kind) {
     $("#gd-steps").innerHTML =
       '<div><span class="im-dot"></span>点下面「去歌曲池」跳到歌曲池页面</div>' +
       '<div><span class="im-dot"></span>点「歌单来源」，勾选歌单后点「保存」</div>' +
-      '<div><span class="im-dot"></span>保存后自动把所选歌单的歌加入歌曲池（超上限自动扩容）</div>';
+      '<div><span class="im-dot"></span>保存后自动把所选歌单的歌加入歌曲池</div>';
     $("#gd-note").textContent = "只提醒这一次；以后在「歌曲池 → 歌单来源」里随时能再加歌。";
     $("#gd-ok").textContent = "去歌曲池";
     $("#gd-later").textContent = "以后再说（不再提示）";
@@ -5180,6 +5149,7 @@ function closeQr() {
 /* ---- 概览 ---- */
 async function loadOverview() {
   try { OV = await api("/api/overview"); } catch (e) { /* 保留上次数据 */ }
+  if (OV && OV.lyrics) _noteLyricsInfo(OV.lyrics);
   renderOverview();
   loadMissingLyrics();
 }
@@ -5192,11 +5162,11 @@ function renderOverview() {
   const dot = el("ov-dot"); if (dot) dot.classList.toggle("warn", !installed);
   set("ov-status", !hasRunner ? "未找到 VODKA" : (installed ? "已部署 · 运行中" : "未部署 Mod"));
   const hn = el("ov-hero-num");
-  if (hn) hn.innerHTML = (p.count != null ? p.count : "—") + ' <small>/ ' + (p.cap != null ? p.cap : "—") + ' 首</small>';
+  if (hn) hn.innerHTML = (p.count != null ? p.count : "—") + ' <small>首</small>';
   set("ov-hero-sub", p.count != null ? ("磁盘 " + p.disk + " 首 · 占用 " + fmtMB(p.mb) + (p.mine ? " · 自己加的 " + p.mine + " 首" : "")) : "还没找到 music 目录");
-  const li = (OV && OV.lyrics) || OV_LI || {};
-  const lpool0 = li.pool != null ? li.pool : (p.disk || 0);
-  const ok0 = _okLyrics(lpool0, li);
+  const li = LYR_INFO || (OV && OV.lyrics) || OV_LI || {};
+  const lpool = li.pool != null ? li.pool : (p.disk || 0);
+  const ok0 = _okLyrics(lpool, li);
   const chips = el("ov-hero-chips");
   if (chips) {
     chips.innerHTML = '<span class="mini-chip">' + esc(ST.provider_name) + '</span>' +
@@ -5218,7 +5188,6 @@ function renderOverview() {
   }
   const pacct = el("ov-prov-acct");
   if (pacct) pacct.textContent = acc ? (acc.nickname || "") : "";
-  const lpool = lpool0;
   set("ov-lyrics", (ok0 != null ? ok0 : "—") + " / " + lpool);
   const _running = !!(((OV && OV.job) || ST.job || {}).running);
   set("ov-lyrics-sub", ok0 != null ? (ok0 >= lpool && lpool ? "全部就绪" : (MISSING_LOADED ? (lpool - ok0) + " 首暂无歌词" : (_running ? "正在处理中…" : "可在歌词页预生成"))) : "正在读取歌词库…");
@@ -5945,9 +5914,15 @@ async function wipePool() {
 async function loadLyricsInfo() {
   let li;
   try { li = await api("/api/lyrics-info"); } catch (e) { return; }
+  _noteLyricsInfo(li);
   const box = $("#lyr-stats"); if (!box) return;
   const lsig = JSON.stringify(li);
-  if (lsig === LYR_SIG) return;   // 数据没变不重绘（避免轮询重播动画）
+  if (lsig === LYR_SIG) {
+    // 2026-12-23：数据没变不重绘，但缺歌词清单 / 「有歌词」口径仍要跟上——
+    // 旧代码这里直接 return，一旦 MISSING_LOADED 被重置或还没加载过就再也不刷新了
+    if (!MISSING_LOADED) loadMissingLyrics();
+    return;
+  }
   LYR_SIG = lsig;
   const ok = _okLyrics(li.pool, li);
   let h = '<div class="stat"><div class="k">当前歌曲池</div><div class="v">' + li.pool + ' <small>首</small></div></div>';
@@ -5962,6 +5937,7 @@ async function loadLyricsInfo() {
   box.innerHTML = h;
   const note = $("#lyr-cache-note");
   if (note) note.textContent = "歌词缓存（历史累计）：" + li.cache + " 首 —— 包含以前下载过、现在已经删掉的歌，不用管；游戏里只看上面的「有歌词」。";
+  _refreshLyricsOk();
   loadMissingLyrics();
 }
 function refetchLyrics() {
@@ -5989,7 +5965,7 @@ function renderEnv() {
         acc ? ('已登录 · ' + esc(acc.nickname || ("UID " + acc.uid))) : '未登录（在设置 › 账号与音源里登录）'],
       [ico('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/></svg>'),
         'music 目录', esc(ST.music_dir || "（未找到）"),
-        pool.count != null ? (pool.count + " / " + (pool.cap != null ? pool.cap : "—") + " 首" + (pool.mb != null ? " · " + pool.mb + " MB" : "")) : '尚未读取歌曲池'],
+        pool.count != null ? (pool.count + " 首" + (pool.mb != null ? " · " + pool.mb + " MB" : "")) : '尚未读取歌曲池'],
       [ico('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16v12H4zM8 10h8M8 14h5"/></svg>'),
         'VODKA 启动器目录', esc((ST.runners || []).join("；") || "（未找到）"), 'GTA6 1.0.2.1 运行环境'],
       [ico('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6 3 12l5 6M16 6l5 6-5 6M13.5 4l-3 16"/></svg>'),
@@ -6054,15 +6030,6 @@ function jobPillGo() { hideJobPill(); go("jobs"); }
 /* ---- 任务 ---- */
 async function job(action, params, opts) {
   opts = opts || {};
-  if (action === "sync" && ST && ST.pool && ST.pool.count > ST.pool.cap) {
-    const ok = await confirmDialog({
-      title: "歌曲池超过上限",
-      name: ST.pool.count + " 首 → 上限 " + ST.pool.cap + " 首",
-      desc: "会先把最旧的 " + (ST.pool.count - ST.pool.cap) + " 首从歌曲池删除（不可恢复）。",
-      okText: "继续同步",
-    });
-    if (!ok) return;
-  }
   try {
     const r = await api("/api/job/start", {method: "POST", body: {action, params: params || {}}});
     JOB_ID = r.id; JOB_OFFSET = 0;

@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/VERSION-v2.3-ff3d9a?style=for-the-badge&labelColor=1b1035" alt="版本 v2.3">
   <img src="https://img.shields.io/badge/PLATFORM-Windows%20%C2%B7%20VODKA-5be7ff?style=for-the-badge&labelColor=1b1035" alt="Windows · VODKA">
   <img src="https://img.shields.io/badge/GTA6-1.0.2.1-ffb347?style=for-the-badge&labelColor=1b1035" alt="GTA6 1.0.2.1">
-  <img src="https://img.shields.io/badge/LICENSE-MIT-7fe0b0?style=for-the-badge&labelColor=1b1035" alt="MIT">
+  <img src="https://img.shields.io/badge/LICENSE-AGPL--3.0-7fe0b0?style=for-the-badge&labelColor=1b1035" alt="AGPL-3.0">
 </p>
 
 <p align="center">
@@ -121,6 +121,17 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 
 包本身**不含任何账号信息**。装好后 `tools\config.json` 与 `%APPDATA%\NetEaseRadio\accounts.json`
 里会有你自己的登录态（cookie / token），**别把这两个文件发给别人**；分享时只发原始压缩包。
+
+## 📜 开源协议 <sub>LICENSE</sub>
+
+本项目原创代码与文档以 **AGPL-3.0** 发布（全文见根目录 [`LICENSE`](../LICENSE)）。
+
+- ✅ 可以：查看、学习、复制、修改、二次开发，也可以 fork 后发布自己的版本；
+- ⚠️ 必须：修改或再分发（包括打包成自己的版本、放到网盘 / 群文件 / 收费下载）**同样以 AGPL-3.0 开源、保留原作者署名与仓库地址**，并附上 `LICENSE` 全文；通过网络提供修改版服务的，也要向用户公开修改后的源码；
+- ❌ 不可以：闭源倒卖、去掉作者署名 / 改成自己的项目、把本项目说成原创。
+- 仓库里随附的第三方组件（VISE / Luau / Barlow 字体 / GTA6 Custom Radio 插件）各自沿用原许可，不受 AGPL-3.0 覆盖，详见 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md)。
+
+未授权任何个人、商家或自媒体账号售卖；如果你是付费购买的，请立即申请退款。
 
 ## ⚠️ 免责声明 <sub>DISCLAIMER</sub>
 

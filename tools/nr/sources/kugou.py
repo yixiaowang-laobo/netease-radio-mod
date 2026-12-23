@@ -31,7 +31,7 @@ from .base import (
     KIND_AUTH, KIND_NETWORK, KIND_NOCOPYRIGHT, KIND_NOTFOUND, KIND_OTHER,
     KIND_RATELIMIT, KIND_RISK, KIND_VIP, Source, SourceError, make_key, strip_prefix,
 )
-from ..song_name import split_song_name
+from ..song_name import split_song_name, strip_audio_ext
 
 UA_WEB = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
@@ -176,6 +176,9 @@ def _row_split_name(fn, artist=""):
         （或左边每一项都在 artist 成员里）→ 判为「歌手 - 歌名」，右边就是歌名；
       · 否则照旧走 split_song_name（「歌名 - 歌手」方向），artist 为空时才用它拆出的歌手。
     返回 (name, artist_or_empty)；name 为空串表示 fn 拆不出东西。
+    2026-12-23：酷狗云歌单行的 name 自带 .mp3（「陈小春 - 白日梦醒.mp3」「一生的所有.mp3 - 赫铭.mp3」），
+    歌名、歌手两侧都去掉尾部音频扩展名（strip_audio_ext）—— 否则歌名成了「白日梦醒.mp3」，
+    歌词按「白日梦醒mp3」搜不到（9 首酷狗歌全部获取失败）。
     """
     fn = str(fn or "").strip()
     if not fn:
@@ -187,16 +190,16 @@ def _row_split_name(fn, artist=""):
         lm = _artist_members(left)
         if am and lm and (lm == am or lm <= am):
             # 左边整串就是歌手（或歌手的一部分）→ 方向是「歌手 - 歌名」
-            return right, artist
+            return strip_audio_ext(right), strip_audio_ext(artist)
         if not artist:
             t, a = split_song_name(fn)
-            return (t or fn), a
+            return strip_audio_ext(t or fn), strip_audio_ext(a)
         # 左边不像歌手：按「歌名 - 歌手」处理（已知 artist 不被拆出的歌手上限覆盖）
-        return left, ""
+        return strip_audio_ext(left), ""
     if not artist:
         t, a = split_song_name(fn)
-        return (t or fn), a
-    return fn, ""
+        return strip_audio_ext(t or fn), strip_audio_ext(a)
+    return strip_audio_ext(fn), ""
 
 
 def _sign_str(v):
@@ -980,7 +983,7 @@ class KugouSource(Source):
             fn = str(s.get("filename") or s.get("file_name") or s.get("name") or "").strip()
             if fn:
                 nm, ar = _row_split_name(fn, artist)
-                name = nm or fn
+                name = nm or strip_audio_ext(fn)
                 if not artist and ar:
                     artist = ar
             elif artist:
@@ -988,6 +991,8 @@ class KugouSource(Source):
                 # （报告里「零一九零贰 / DJ名龙」那首就是：title 被写成歌手，artists 也全是歌手）。
                 # 这种情况歌名确实拿不到：留空让上层走 song_meta / _search_alt 补，别硬把歌手当歌名。
                 pass
+        # 2026-12-23：songname / audio_name 有时也带 .mp3（云歌单行），统一兜底去扩展名
+        name = strip_audio_ext(name)
         return {"id": make_key(PREFIX, str(h).lower()), "name": name, "artists": artist}
 
     def _cache_row_meta(self, s):

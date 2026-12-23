@@ -33,7 +33,7 @@
 - **开发快照 = `python tools\make_release.py`**（完整仓库快照，只排 8 个开发文档 + `.github/`，给开发者/备份用，**不是外发包**）。
 - 玩家文档（`README_必读.txt` / `AI安装指令.md`）引用的文件必须真在纯净版里；新增开发文档/开发脚本要同步加进 `make_clean_pkg.py` 的排除表。
 - **v2.3 自动更新 / 发版**：面板顶栏「检查更新」读 `https://github.com/yixiaowang-laobo/netease-radio-mod/releases/latest/download/update.json`（`tools/nr/updater.py` 只认 GitHub 官方 HTTPS 域名 + 清单/SHA256/zip 双校验 + 隐私文件不覆盖 + 失败回滚）；push main 后 `.github/workflows/release.yml` 发现 `VERSION` 是一个没有 Release 的新版本就自动打纯净版（`make_clean_pkg.py --no-bump`）+ `tools/make_update_manifest.py` 生成 `update.json` + `gh release create` 上传（zip 资产名 `NetEaseRadio_v<版本>_clean.zip`，和 `update.json` 里的 `zip_url` 必须一致，所以手动重发也要保持同名）。改更新器跑 `python tools\test_update.py`（68 项）。
-- **公开仓库安全**（v2.3 · 2026-12-22）：已加 `LICENSE`（MIT）/ `THIRD_PARTY_NOTICES.md`（**不得删**）/ `SECURITY.md`（不进纯净版）；面板只接受本机 Host（防 DNS rebinding）、除 `/ /api/ping /api/show` 外接口都要 `X-NR-Token`、`hmac.compare_digest` 常量时间比较、响应加 `nosniff` / `no-referrer` / `X-Frame-Options: DENY`；外链只走 `EXT_URLS` 固定白名单（`POST /api/open_url` 只收 key）；文档/示例/日志别写真实 UID、本机路径、cookie、token。
+- **公开仓库安全**（v2.3 · 2026-12-22）：已加 `LICENSE`（AGPL-3.0，任意修改/分发衍生作品都须同样以 AGPL-3.0 开源并提供源码）/ `THIRD_PARTY_NOTICES.md`（**不得删**）/ `SECURITY.md`（不进纯净版）；面板只接受本机 Host（防 DNS rebinding）、除 `/ /api/ping /api/show` 外接口都要 `X-NR-Token`、`hmac.compare_digest` 常量时间比较、响应加 `nosniff` / `no-referrer` / `X-Frame-Options: DENY`；外链只走 `EXT_URLS` 固定白名单（`POST /api/open_url` 只收 key）；文档/示例/日志别写真实 UID、本机路径、cookie、token。
 
 ---
 

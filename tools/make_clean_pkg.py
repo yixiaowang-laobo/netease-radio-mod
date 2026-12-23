@@ -17,7 +17,7 @@
     MOD_DEV_DIRS / REPO_DEV_PREFIXES / KEEP_FILES（改规则只改 layout.py）
   文件名全排：见 EXCLUDE_NAME（开发文档、开发/维护脚本、隐私文件、生成物占位、打包脚本自己）
               含 v2.3 新增：SECURITY.md（安全策略，开发侧）/ test_update.py / make_update_manifest.py（开发/发布脚本）；
-              LICENSE 与 THIRD_PARTY_NOTICES.md 会随包（MIT 与第三方许可合规要求，务必保留）
+              LICENSE 与 THIRD_PARTY_NOTICES.md 会随包（AGPL-3.0 与第三方许可合规要求，务必保留）
   扩展名：.pyc/.pyo/.log/.part/.tmp；目录名：__pycache__/music/removed-music/cache
 
 ⚠ 绝对不能排的（排了玩家就用不了，改规则前先看这里）：

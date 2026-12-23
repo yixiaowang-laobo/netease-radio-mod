@@ -59,7 +59,7 @@ from nr import config as C  # noqa: E402
 from nr import prefs as P  # noqa: E402
 from nr.humanerr import human_err as _human  # noqa: E402
 # 文件名拆分（歌名/歌手）只有一份真源，在 nr/song_name.py；lyrics_pregen.py 也 import 它
-from nr.song_name import split_song_name  # noqa: E402,F401
+from nr.song_name import split_song_name, strip_audio_ext  # noqa: E402,F401
 from nr.sources import (  # noqa: E402
     KIND_AUTH, KIND_LABEL, KIND_NETWORK, KIND_NOCOPYRIGHT, KIND_NOTFOUND,
     KIND_OTHER, KIND_RATELIMIT, KIND_RISK, KIND_VIP, PERMANENT_KINDS,
@@ -1209,6 +1209,131 @@ def _is_misnamed(it):
     return len(tm) > 1 and tm == am
 
 
+# 歌名 / 歌手尾部多余的音频扩展名（2026-12-23）：「白日梦醒.mp3」→「白日梦醒」
+_EXT_TAIL_RE = re.compile(
+    r"^(.*?)(?:\.(?:mp3|flac|m4a|ogg|wav|aac|wma|opus|mp4|ape|alac|wv|tak|dsf|dff|aif|aiff|mka))\s*$",
+    re.IGNORECASE,
+)
+
+
+def _clean_ext_name(n):
+    """歌名 / 歌手去尾部音频扩展名；整串只有扩展名时返回空串（调用方当「拿不到干净名字」处理）。
+
+    唯一真源是 nr/song_name.py 的 strip_audio_ext；这里多返回空串的分支是为了
+    「.mp3 这种只有扩展名的脏数据」不要被写成空歌名。
+    """
+    s = str(n or "").strip()
+    if not s:
+        return ""
+    m = _EXT_TAIL_RE.match(s)
+    if not m:
+        return s
+    return m.group(1).strip()
+
+
+def _has_audio_ext_name(it):
+    """state 里这一条的歌名是不是带着音频扩展名（「白日梦醒.mp3」这类历史错误写法）。
+
+    2026-12-23 踩坑：酷狗云歌单行的 name 自带 .mp3（「陈小春 - 白日梦醒.mp3」）→ 旧 _row_preview
+    没剥扩展名 → 歌名 / 文件 / ID3 TIT2 / state title 全带 .mp3 → 歌词按「白日梦醒mp3」搜不到
+    （9 首酷狗歌全部获取失败）。判据只看 title / artists 尾部扩展名。
+    """
+    it = it or {}
+    t = str(it.get("title") or "").strip()
+    a = str(it.get("artists") or "").strip()
+    return (_clean_ext_name(t) != t) or (bool(a) and _clean_ext_name(a) != a)
+
+
+def repair_extname_tracks(state, dirs, log, src=None, dry_run=False):
+    """修正存量「歌名带音频扩展名」的歌（2026-12-23 报告里 9 首酷狗歌歌词全失败）。
+
+    根因（已在 nr/sources/kugou.py 的 _row_preview / _row_split_name 修掉）：酷狗云歌单行
+    name 是「陈小春 - 白日梦醒.mp3」，旧解析没剥 .mp3 → 文件名「白日梦醒.mp3 - 陈小春.mp3」、
+    state title=「白日梦醒.mp3」、ID3 TIT2=「白日梦醒.mp3」→ 歌词搜索用「白日梦醒mp3」匹配不上。
+    只修歌名（或歌手）尾部确实带音频扩展名的存量，不联网、不猜：
+      · 文件名与 state title 去掉尾部扩展名（文件仍按「歌名 - 歌手.ext」命名）；
+      · 改标签让游戏轮盘显示干净歌名；同步副目录；更新 state file/title/artists；
+      · 新文件名撞车加 (sid) 后缀；dry_run 只打日志不动文件 / 不写 state。
+    `src` 保留在签名里只为和 repair_misnamed_tracks 的调用形态一致（本修复不需要联网查歌名）。
+    返回修好的首数。
+    """
+    tracks = state.get("tracks") or {}
+    if not tracks:
+        return 0
+    primary = dirs[0] if dirs else ""
+    extra_dirs = dirs[1:] if len(dirs) > 1 else []
+    cands = []
+    for sid, it in list(tracks.items()):
+        if not isinstance(it, dict):
+            continue
+        old_title = str(it.get("title") or "").strip()
+        old_art = str(it.get("artists") or "").strip()
+        t2 = _clean_ext_name(old_title)
+        a2 = _clean_ext_name(old_art) if old_art else ""
+        if (t2 == old_title or not t2) and (not old_art or a2 == old_art):
+            continue
+        if not t2:
+            log.info("  [跳过] %s：歌名只有扩展名，拿不到干净歌名", it.get("file") or sid)
+            continue
+        fn = str(it.get("file") or "")
+        if not fn or os.path.basename(fn) != fn:
+            continue
+        if not os.path.isfile(os.path.join(primary, fn)):
+            continue
+        cands.append((sid, it, fn, t2, a2))
+    if not cands:
+        return 0
+    log.info("发现 %d 首歌名带着音频扩展名（酷狗云歌单行 name 自带 .mp3 的旧写法），尝试修正：", len(cands))
+    fixed = 0
+    for sid, it, old_fn, t2, a2 in cands:
+        ext = os.path.splitext(old_fn)[1].lstrip(".").lower() or str(it.get("ext") or "mp3")
+        new_fn = track_filename({"id": sid, "name": t2, "artists": a2}, ext)
+        if os.path.normcase(new_fn) != os.path.normcase(old_fn) and os.path.exists(os.path.join(primary, new_fn)):
+            new_fn = "%s (%s).%s" % (os.path.splitext(new_fn)[0][:66], str(sid)[-4:], ext)
+        if os.path.normcase(new_fn) == os.path.normcase(old_fn):
+            # 文件名本来就对（理论上不会：旧文件名带 .mp3），只改 state 里的歌名
+            if not dry_run:
+                it.update({"title": t2})
+                if old_art and a2 != old_art:
+                    it.update({"artists": a2})
+            fixed += 1
+            log.info("  改标签：%s（歌名→%s）", old_fn, t2)
+            continue
+        if dry_run:
+            log.info("  [dry-run] 改名：%s → %s（歌名 %s）", old_fn, new_fn, t2)
+            fixed += 1
+            continue
+        old_path = os.path.join(primary, old_fn)
+        new_path = os.path.join(primary, new_fn)
+        try:
+            os.replace(old_path, new_path)
+        except Exception as e:
+            log.info("  改名失败 %s：%s（保留原文件）", old_fn, _human(e))
+            continue
+        for d in extra_dirs:
+            try:
+                old_extra = os.path.join(d, old_fn)
+                if os.path.exists(old_extra):
+                    os.remove(old_extra)
+            except Exception as e:
+                log.info("  [警告] 副目录旧文件删不掉 %s：%s（请手动删掉）", old_fn, _human(e))
+            try:
+                link_or_copy(new_path, os.path.join(d, new_fn))
+            except Exception as e:
+                log.info("  [警告] 复制到 %s 失败：%s", d, _human(e))
+        write_tags(new_path, ext, {"name": t2, "artists": a2, "album": it.get("album") or ""})
+        upd = {"file": new_fn, "ext": ext, "title": t2}
+        if old_art and a2 != old_art:
+            upd["artists"] = a2
+        it.update(upd)
+        fixed += 1
+        log.info("  改名：%s → %s（歌名：%s）", old_fn, new_fn, t2)
+    if fixed and not dry_run:
+        save_state(state)
+    log.info("扩展名修复完成：%d / %d 首", fixed, len(cands))
+    return fixed
+
+
 def repair_misnamed_tracks(state, dirs, log, src=None, quality="exhigh", dry_run=False):
     """修正存量「歌名被写成歌手名」的歌（2026-12-21 报告里 27 首酷狗双歌手歌的存量迁移）。
 
@@ -2237,6 +2362,11 @@ def main():
             repair_misnamed_tracks(state, dirs, log, src=_ksrc, quality=_q, dry_run=False)
         except Exception as e:
             log.info("错名修复跳过（出错）：%s", _human(e))
+        try:
+            # 2026-12-23：歌名带音频扩展名（酷狗云歌单行 name 自带 .mp3）→ 不联网，直接去后缀改名/改标签/改 state
+            repair_extname_tracks(state, dirs, log, dry_run=False)
+        except Exception as e:
+            log.info("扩展名修复跳过（出错）：%s", _human(e))
 
     if args.show_pool:
         # 给面板的「默认值」：沿用现有池子。

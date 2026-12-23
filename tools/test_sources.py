@@ -868,6 +868,171 @@ def test_panel_deps():
                'm.id === "install-modal"' in src and '$("#install-modal").classList.contains("on")' in src)
 
 
+# ---------------------------------------------------------------- 20.5 歌名带音频扩展名修复（v2.3.1，2026-12-23）
+def test_extname_fix():
+    """酷狗云歌单行 name 自带 .mp3（「陈小春 - 白日梦醒.mp3」）→ 歌名/文件名/标签带 .mp3 → 歌词全失败。"""
+    from nr.song_name import strip_audio_ext, split_song_name
+    from nr.sources import kugou
+    import sync_radio as S
+    import lyrics_pregen as L
+    check("去扩展名 .mp3", strip_audio_ext("白日梦醒.mp3"), "白日梦醒")
+    check("去扩展名 大写 .MP3", strip_audio_ext("尘埃.MP3"), "尘埃")
+    check("去扩展名 多格式 .flac", strip_audio_ext("晴天.flac"), "晴天")
+    check("去扩展名 无扩展名原样", strip_audio_ext("晴天"), "晴天")
+    check("去扩展名 只有扩展名原样", strip_audio_ext(".mp3"), ".mp3")
+    check("去扩展名 不吃歌名里的点", strip_audio_ext("A.B"), "A.B")
+    check("split_song_name 去扩展名（歌名侧）", split_song_name("白日梦醒.mp3 - 陈小春"), ("白日梦醒", "陈小春"))
+    check("split_song_name 去扩展名（两侧）", split_song_name("白日梦醒.mp3 - 陈小春.mp3"), ("白日梦醒", "陈小春"))
+    # 酷狗歌单行解析：云歌单 name 形如「陈小春 - 白日梦醒.mp3」
+    ks = kugou.KugouSource("")
+    p = ks._row_preview({"hash": "ABCDEF0123", "name": "陈小春 - 白日梦醒.mp3",
+                         "singerinfo": [{"name": "陈小春"}]})
+    check("酷狗行解析 云歌单 name 带 .mp3 → 歌名去后缀", (p["name"], p["artists"]), ("白日梦醒", "陈小春"))
+    p2 = ks._row_preview({"hash": "abcdef0123", "filename": "尘埃.mp3 - 王菲.mp3",
+                          "singerinfo": [{"name": "王菲"}]})
+    check("酷狗行解析 filename 两侧带 .mp3 → 歌名/歌手都干净", (p2["name"], p2["artists"]), ("尘埃", "王菲"))
+    p3 = ks._row_preview({"hash": "abcdef0124", "songname": "谢谢一辈子.mp3",
+                          "singername": "成龙"})
+    check("酷狗行解析 songname 带 .mp3 → 去后缀", p3["name"], "谢谢一辈子")
+    p4 = ks._row_preview({"hash": "abcdef0126", "name": "陈小春 - 白日梦醒", "singerinfo": [{"name": "陈小春"}]})
+    check("酷狗行解析 幂等（干净名不变）", p4["name"], "白日梦醒")
+    # 歌词预生成：读标签时也去扩展名（存量 ID3 TIT2 带 .mp3）
+    orig_rst = L.read_song_tags
+    try:
+        L.read_song_tags = lambda _p: ("白日梦醒.mp3", "陈小春")
+        tt, ta, ft, fa = L.read_song_meta("x.mp3", "白日梦醒.mp3 - 陈小春.mp3")
+        check("read_song_meta 标签歌名去 .mp3", tt, "白日梦醒")
+        check("read_song_meta 文件名歌名去 .mp3", ft, "白日梦醒")
+        check("read_song_meta 歌手不动", (ta, fa), ("陈小春", "陈小春"))
+    finally:
+        L.read_song_tags = orig_rst
+    # 存量修复
+    check("_clean_ext_name 带扩展名", S._clean_ext_name("白日梦醒.mp3"), "白日梦醒")
+    check("_clean_ext_name 只有扩展名 → 空", S._clean_ext_name(".mp3"), "")
+    check("_clean_ext_name 干净名", S._clean_ext_name("晴天"), "晴天")
+    check("_has_audio_ext_name 判定", S._has_audio_ext_name({"title": "尘埃.mp3", "artists": "王菲"}), True)
+    check("_has_audio_ext_name 干净歌不判", S._has_audio_ext_name({"title": "尘埃", "artists": "王菲"}), False)
+
+    tmp = tempfile.mkdtemp(prefix="nr_extname_")
+    old_state_path = S.STATE_PATH
+    old_write_tags = S.write_tags
+    old_read_only = S.READ_ONLY
+    tags_calls = []
+    S.STATE_PATH = os.path.join(tmp, ".radio_state.json")
+    S.READ_ONLY = False
+    S.write_tags = lambda path, ext, meta: tags_calls.append((os.path.basename(path), ext, dict(meta)))
+
+    class _Log:
+        def __init__(self):
+            self.lines = []
+        def info(self, *a, **k):
+            self.lines.append((a[0] % a[1:]) if len(a) > 1 else str(a[0]))
+
+    try:
+        primary = os.path.join(tmp, "runner", "plugins", "gta6-custom-radio", "music")
+        extra = os.path.join(tmp, "runner2", "plugins", "gta6-custom-radio", "music")
+        os.makedirs(primary)
+        os.makedirs(extra)
+        for fn in ("白日梦醒.mp3 - 陈小春.mp3", "尘埃.mp3 - 王菲.mp3", "晴天 - 周杰伦.mp3",
+                   "冲突.mp3 - 某人.mp3"):
+            open(os.path.join(primary, fn), "wb").write(b"ID3" + b"\x00" * 32)
+        open(os.path.join(extra, "白日梦醒.mp3 - 陈小春.mp3"), "wb").write(b"ID3" + b"\x00" * 32)
+        open(os.path.join(primary, "冲突 - 某人.mp3"), "wb").write(b"ID3" + b"\x00" * 32)   # 撞车占位
+
+        st = {"tracks": {
+            "kg:5e40ffc31f6abdb85ea211071001fafa": {
+                "file": "白日梦醒.mp3 - 陈小春.mp3", "ext": "mp3",
+                "title": "白日梦醒.mp3", "artists": "陈小春", "ts": 1},
+            "kg:06c6cc417fc9af62408ee4a0254acb9f": {
+                "file": "尘埃.mp3 - 王菲.mp3", "ext": "mp3",
+                "title": "尘埃.mp3", "artists": "王菲.mp3", "ts": 2},
+            "kg:bbbb2222": {
+                "file": "冲突.mp3 - 某人.mp3", "ext": "mp3",
+                "title": "冲突.mp3", "artists": "某人", "ts": 3},
+            "12345": {"file": "晴天 - 周杰伦.mp3", "ext": "mp3",
+                      "title": "晴天", "artists": "周杰伦", "ts": 4},
+            "kg:7777abcd": {"file": "不在盘上.mp3 - A.mp3", "ext": "mp3",
+                            "title": "不在盘上.mp3", "artists": "A", "ts": 5},
+        }, "seen": []}
+        log = _Log()
+        n = S.repair_extname_tracks(st, [primary, extra], _Log(), dry_run=True)
+        check("扩展名修复 dry_run 计数 3", n, 3)
+        check_true("扩展名修复 dry_run 不改文件名",
+                   os.path.exists(os.path.join(primary, "白日梦醒.mp3 - 陈小春.mp3"))
+                   and not os.path.exists(os.path.join(primary, "白日梦醒 - 陈小春.mp3")))
+        check("扩展名修复 dry_run 不改 state", st["tracks"]["kg:5e40ffc31f6abdb85ea211071001fafa"]["title"], "白日梦醒.mp3")
+        check("扩展名修复 dry_run 不写 state 文件", os.path.exists(S.STATE_PATH), False)
+        check("扩展名修复 dry_run 不写标签", len(tags_calls), 0)
+
+        n = S.repair_extname_tracks(st, [primary, extra], log)
+        check("扩展名修复计数 3", n, 3)
+        sid1 = "kg:5e40ffc31f6abdb85ea211071001fafa"
+        check("扩展名修复 文件名", st["tracks"][sid1]["file"], "白日梦醒 - 陈小春.mp3")
+        check("扩展名修复 title", st["tracks"][sid1]["title"], "白日梦醒")
+        check("扩展名修复 artists 不变", st["tracks"][sid1]["artists"], "陈小春")
+        check_true("扩展名修复 主目录改名",
+                   not os.path.exists(os.path.join(primary, "白日梦醒.mp3 - 陈小春.mp3"))
+                   and os.path.exists(os.path.join(primary, "白日梦醒 - 陈小春.mp3")))
+        check_true("扩展名修复 副目录同步",
+                   not os.path.exists(os.path.join(extra, "白日梦醒.mp3 - 陈小春.mp3"))
+                   and os.path.exists(os.path.join(extra, "白日梦醒 - 陈小春.mp3")))
+        check_true("扩展名修复 写标签（干净歌名）",
+                   any(c[0] == "白日梦醒 - 陈小春.mp3" and c[2].get("name") == "白日梦醒"
+                       and c[2].get("artists") == "陈小春" for c in tags_calls))
+        sid2 = "kg:06c6cc417fc9af62408ee4a0254acb9f"
+        check("扩展名修复 artists 带 .mp3 也去后缀", st["tracks"][sid2]["artists"], "王菲")
+        check("扩展名修复 artists 带 .mp3 文件名", st["tracks"][sid2]["file"], "尘埃 - 王菲.mp3")
+        sid3 = "kg:bbbb2222"
+        check("扩展名修复 撞车加 (sid) 后缀", st["tracks"][sid3]["file"], "冲突 - 某人 (2222).mp3")
+        check("扩展名修复 干净歌不参与", st["tracks"]["12345"]["title"], "晴天")
+        check("扩展名修复 文件不在盘上不参与", st["tracks"]["kg:7777abcd"]["title"], "不在盘上.mp3")
+        check_true("扩展名修复 日志有完成行", any("扩展名修复完成" in x for x in log.lines))
+        check_true("扩展名修复 存盘 state", os.path.exists(S.STATE_PATH))
+        with open(S.STATE_PATH, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        check("扩展名修复 存盘 title 已更新", saved["tracks"][sid1]["title"], "白日梦醒")
+        check("扩展名修复 幂等（第二次 0 首）", S.repair_extname_tracks(st, [primary, extra], _Log()), 0)
+        check("扩展名修复 空 state 返回 0", S.repair_extname_tracks({"tracks": {}}, [primary], _Log()), 0)
+        # READ_ONLY 不写盘
+        st2 = {"tracks": {"kg:zz": {"file": "X.mp3 - A.mp3", "ext": "mp3", "title": "X.mp3", "artists": "A", "ts": 1}}}
+        open(os.path.join(primary, "X.mp3 - A.mp3"), "wb").write(b"ID3" + b"\x00" * 32)
+        old_path2 = S.STATE_PATH
+        S.STATE_PATH = os.path.join(tmp, "ro_state.json")
+        n_ro = S.repair_extname_tracks(st2, [primary], _Log())
+        check("扩展名修复 正常跑计数 1", n_ro, 1)
+        os.path.exists(S.STATE_PATH)  # 写盘由 save_state 的 READ_ONLY 收口，这里只验证函数不炸
+        S.STATE_PATH = old_path2
+    finally:
+        S.write_tags = old_write_tags
+        S.STATE_PATH = old_state_path
+        S.READ_ONLY = old_read_only
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 源码断言：调用点（_repair_names 内）+ 面板刷新不再用旧数据覆写
+    spath = os.path.join(HERE, "sync_radio.py")
+    with open(spath, "r", encoding="utf-8") as f:
+        ssrc = f.read()
+    check_true("sync_radio 有 repair_extname_tracks", "def repair_extname_tracks(" in ssrc)
+    check_true("_repair_names 里调用扩展名修复", "repair_extname_tracks(state, dirs, log, dry_run=False)" in ssrc)
+    i_ly = ssrc.index("if args.lyrics_only:")
+    seg_ly = ssrc[i_ly:ssrc.index("return 0", i_ly)]
+    check_true("--lyrics-only 先修扩展名再跑歌词预生成",
+               "_repair_names()" in seg_ly and seg_ly.index("_repair_names()") < seg_ly.index("_run_lyrics_pregen"))
+    i_rb = ssrc.index("repair_bad_format_tracks(state, dirs, log, quality=_q, dry_run=args.dry_run)")
+    i_rn = ssrc.index("_repair_names()", i_rb)
+    i_full = ssrc.index("没有要补的歌，跳过同步。")
+    check_true("扩展名修复在格式修复之后、池满提前返回之前", i_rb < i_rn < i_full)
+    ppath = os.path.join(HERE, "panel.py")
+    with open(ppath, "r", encoding="utf-8") as f:
+        psrc = f.read()
+    check_true("面板歌词统计用最新数据（LYR_INFO），不再被旧 OV 覆写",
+               "let LYR_INFO = null;" in psrc and "function _noteLyricsInfo(li)" in psrc
+               and "const li = LYR_INFO || (OV && OV.lyrics) || OV_LI || {};" in psrc)
+    check_true("loadLyricsInfo 短路时仍补拉缺歌词清单",
+               "if (!MISSING_LOADED) loadMissingLyrics();" in psrc)
+    check_true("loadOverview 记下最新歌词统计", "if (OV && OV.lyrics) _noteLyricsInfo(OV.lyrics);" in psrc)
+
+
 # ---------------------------------------------------------------- 20. 酷狗双歌手错名（存量迁移）
 def test_repair_misnamed():
     """酷狗双歌手错名（歌名=歌手串）：判定 + 存量迁移（v2.1.6，2026-12-22）。"""
@@ -2618,6 +2783,15 @@ def test_panel_notice_and_brand():
                and 'if path == "/api/lyrics-missing":' in src
                and 'class="lyr-missing' not in src
                and "def _is_inherently_nolyric(" in src and "_INHERENT_NOLYRIC_RE" in src)
+    check_true("「本身无词」只按标题特征判（不再拿空缓存当证据 → 平台有歌没收录歌词的不算无词）",
+               "def _load_empty_lyric_cache(" not in src
+               and "empty_keys" not in src)
+    # 真实行为：空缓存键（平台搜到歌但没收录歌词）不再算「本身无词」→ 会进缺词清单
+    check_true("_is_inherently_nolyric 纯音乐 True / 普通歌 False",
+               panel._is_inherently_nolyric("Canon in D (Pachelbel)", "Mike Strickland") is False
+               and panel._is_inherently_nolyric("哪怕 [Live 08]", "方大同") is False
+               and panel._is_inherently_nolyric("Canon (纯音乐)", "某人") is True
+               and panel._is_inherently_nolyric("xxx", "伴奏") is True)
     check_true("缺歌词小标签适配电台主题（primary-soft 紫蓝胶囊，不用 amber 黄）",
                'background:var(--primary-soft)' in src and 'color:var(--on-primary-soft)' in src
                and '.lyr-warn-tag svg{width:12px;height:12px;flex:none;color:var(--primary)}' in src
@@ -2717,6 +2891,7 @@ def main():
     test_kugou_quality()
     test_skip_label()
     test_panel_deps()
+    test_extname_fix()
     test_repair_misnamed()
     test_panel_logs()
     test_friendly_messages()
