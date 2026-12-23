@@ -25,9 +25,12 @@ from .upgrade import is_newer, version_key  # noqa: F401  (version_key 供调用
 
 MANIFEST_URL = "https://github.com/yixiaowang-laobo/netease-radio-mod/releases/latest/download/update.json"
 RELEASE_PAGE = "https://github.com/yixiaowang-laobo/netease-radio-mod/releases/latest"
+# 兜底通道：github.com 连不上时改走 api.github.com 取最新 Release 的资产（国内网络常见）
+API_RELEASE_URL = "https://api.github.com/repos/yixiaowang-laobo/netease-radio-mod/releases/latest"
 # 只允许 GitHub 官方域名（release 资产会 302 到 objects.githubusercontent.com）
 ALLOWED_HOSTS = frozenset({
     "github.com",
+    "api.github.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 })
@@ -135,27 +138,100 @@ def parse_manifest(raw, current):
     }
 
 
+def _is_net_down(e):
+    """是不是「连不上 / 超时」这类换条通道就可能好的错（4xx 业务错误不兜底）。"""
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code >= 500 or e.code == 429
+    return isinstance(e, (urllib.error.URLError, TimeoutError, OSError))
+
+
+def _api_latest_release(op, timeout):
+    """用 GitHub REST API 取最新 Release（api.github.com 比 github.com 稳定）。"""
+    req = urllib.request.Request(API_RELEASE_URL, headers={
+        "User-Agent": "NetEaseRadio-Updater",
+        "Accept": "application/vnd.github+json",
+    })
+    with op.open(req, timeout=timeout) as r:
+        data = r.read(MAX_MANIFEST_BYTES * 8 + 1)
+    if len(data) > MAX_MANIFEST_BYTES * 8:
+        raise UpdateError("GitHub 接口返回过大，已拒绝")
+    try:
+        rel = json.loads(data.decode("utf-8-sig"))
+    except Exception:
+        raise UpdateError("GitHub 接口返回格式不对")
+    if not isinstance(rel, dict) or not isinstance(rel.get("assets"), list):
+        raise UpdateError("GitHub 接口返回格式不对")
+    return rel
+
+
+def _api_asset(rel, name):
+    """从 Release 资产里按文件名找资产（可能没有）。"""
+    for a in rel.get("assets") or []:
+        if isinstance(a, dict) and str(a.get("name") or "") == name:
+            url = _check_url(a.get("url"), "资产地址")
+            return url
+    return ""
+
+
+def _api_asset_bytes(op, url, timeout, limit):
+    """按资产的 API 地址取内容（Accept: application/octet-stream 会 302 到 release-assets）。"""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "NetEaseRadio-Updater",
+        "Accept": "application/octet-stream",
+    })
+    with op.open(req, timeout=timeout) as r:
+        data = r.read(limit + 1)
+    if len(data) > limit:
+        raise UpdateError("下载内容太大，已拒绝")
+    return data
+
+
+def _fetch_manifest_via_api(op, timeout):
+    """兜底：从 API 的最新 Release 里取 update.json，返回解析后的清单对象。"""
+    rel = _api_latest_release(op, timeout)
+    asset_url = _api_asset(rel, "update.json")
+    if not asset_url:
+        raise UpdateError("最新 Release 里没有 update.json")
+    data = _api_asset_bytes(op, asset_url, timeout, MAX_MANIFEST_BYTES)
+    try:
+        raw = json.loads(data.decode("utf-8-sig"))
+    except Exception:
+        raise UpdateError("更新清单格式不对（不是有效 JSON）")
+    return raw
+
+
 def check_update(current, opener=None, timeout=8):
-    """请求更新清单并比较版本。返回 {ok, ...} 或 {ok: False, error: 人话}；不抛异常。"""
+    """请求更新清单并比较版本。github.com 连不上时自动改走 api.github.com 兜底。"""
+    raw = None
+    primary_err = None
     try:
         op = opener or _default_opener()
-        req = urllib.request.Request(MANIFEST_URL, headers={
-            "User-Agent": "NetEaseRadio-Updater/%s" % (current or "?"),
-            "Accept": "application/json",
-        })
-        with op.open(req, timeout=timeout) as r:
-            data = r.read(MAX_MANIFEST_BYTES + 1)
-        if len(data) > MAX_MANIFEST_BYTES:
-            raise UpdateError("更新清单太大，已拒绝")
         try:
-            raw = json.loads(data.decode("utf-8-sig"))
-        except Exception:
-            raise UpdateError("更新清单格式不对（不是有效 JSON）")
+            req = urllib.request.Request(MANIFEST_URL, headers={
+                "User-Agent": "NetEaseRadio-Updater/%s" % (current or "?"),
+                "Accept": "application/json",
+            })
+            # 主通道最多等 5 秒：github.com 在国内经常卡住，超时就尽快换 API 兜底
+            with op.open(req, timeout=min(float(timeout or 8), 5.0)) as r:
+                data = r.read(MAX_MANIFEST_BYTES + 1)
+            if len(data) > MAX_MANIFEST_BYTES:
+                raise UpdateError("更新清单太大，已拒绝")
+            try:
+                raw = json.loads(data.decode("utf-8-sig"))
+            except Exception:
+                raise UpdateError("更新清单格式不对（不是有效 JSON）")
+        except Exception as e1:
+            primary_err = e1
+            if not _is_net_down(e1):
+                raise
+            # github.com 连不上 → 用 api.github.com 再试一次（仍是 GitHub 官方域名）
+            raw = _fetch_manifest_via_api(op, max(float(timeout or 8), 10))
         out = parse_manifest(raw, current)
         out["ok"] = True
         return out
     except Exception as e:
-        return {"ok": False, "error": _friendly(e), "current": current}
+        err = primary_err if primary_err is not None and not isinstance(e, UpdateError) else e
+        return {"ok": False, "error": _friendly(err), "current": current}
 
 
 def sha256_file(path):
@@ -166,37 +242,57 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+def _download_once(op, url, accept, dest_path, expect_sha256, expect_size, timeout, progress):
+    """单次流式下载 + 大小/SHA256 校验；失败抛异常（调用方可换通道重试）。"""
+    h = hashlib.sha256()
+    total = 0
+    headers = {"User-Agent": "NetEaseRadio-Updater"}
+    if accept:
+        headers["Accept"] = accept
+    req = urllib.request.Request(url, headers=headers)
+    with op.open(req, timeout=timeout) as r, open(dest_path, "wb") as f:
+        while True:
+            chunk = r.read(64 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_ZIP_BYTES:
+                raise UpdateError("安装包太大（超过 %d MB），已中止" % (MAX_ZIP_BYTES // 1048576))
+            h.update(chunk)
+            f.write(chunk)
+            if progress:
+                try:
+                    progress(total, expect_size)
+                except Exception:
+                    pass
+    if expect_size and total != int(expect_size):
+        raise UpdateError("安装包没下载完整（应为 %d 字节，实际 %d 字节），请重试" % (int(expect_size), total))
+    if h.hexdigest() != expect_sha256:
+        raise UpdateError("安装包校验失败（SHA256 对不上），已删除，请重试")
+    return dest_path
+
+
 def download_zip(url, dest_path, expect_sha256, expect_size=0, opener=None, timeout=20, progress=None):
-    """下载安装包并校验大小 + SHA256；校验不过删除文件并抛 UpdateError。"""
+    """下载安装包并校验大小 + SHA256；github.com 下不动时改用 api.github.com 资产地址兜底。"""
     url = _check_url(url, "安装包地址")
     expect_sha256 = str(expect_sha256 or "").strip().lower()
     if not SHA256_RE.match(expect_sha256):
         raise UpdateError("安装包的 SHA256 不合法，已取消")
-    h = hashlib.sha256()
-    total = 0
+    op = opener or _default_opener()
     try:
-        op = opener or _default_opener()
-        req = urllib.request.Request(url, headers={"User-Agent": "NetEaseRadio-Updater"})
-        with op.open(req, timeout=timeout) as r, open(dest_path, "wb") as f:
-            while True:
-                chunk = r.read(64 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > MAX_ZIP_BYTES:
-                    raise UpdateError("安装包太大（超过 %d MB），已中止" % (MAX_ZIP_BYTES // 1048576))
-                h.update(chunk)
-                f.write(chunk)
-                if progress:
-                    try:
-                        progress(total, expect_size)
-                    except Exception:
-                        pass
-        if expect_size and total != int(expect_size):
-            raise UpdateError("安装包没下载完整（应为 %d 字节，实际 %d 字节），请重试" % (int(expect_size), total))
-        if h.hexdigest() != expect_sha256:
-            raise UpdateError("安装包校验失败（SHA256 对不上），已删除，请重试")
-        return dest_path
+        try:
+            return _download_once(op, url, "", dest_path, expect_sha256, expect_size, timeout, progress)
+        except Exception as e1:
+            if not _is_net_down(e1):
+                raise
+            # 主通道断/超时 → 走 API 找同名资产，从 release-assets 重新下（校验不变）
+            name = os.path.basename(urlparse(url).path)
+            rel = _api_latest_release(op, max(float(timeout or 20), 10))
+            asset_url = _api_asset(rel, name)
+            if not asset_url:
+                raise e1
+            return _download_once(op, asset_url, "application/octet-stream", dest_path,
+                                  expect_sha256, expect_size, timeout, progress)
     except Exception as e:
         try:
             if os.path.isfile(dest_path):

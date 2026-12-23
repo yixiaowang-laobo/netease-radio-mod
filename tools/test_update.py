@@ -147,6 +147,39 @@ def test_check_update():
     check_true("超时 → 人话", r5.get("ok") is False and "超时" in r5.get("error", ""), r5)
     check("check_update 不会抛异常", isinstance(r5, dict), True)
 
+    # github.com 超时 → 自动走 api.github.com 兜底
+    class RouteOpener:
+        def __init__(self, routes):
+            self.routes = routes
+            self.urls = []
+        def open(self, req, timeout=None):
+            u = req.full_url if hasattr(req, "full_url") else str(req)
+            self.urls.append(u)
+            v = self.routes.get(u)
+            if isinstance(v, Exception):
+                raise v
+            if v is None:
+                raise urllib.error.URLError("timed out")
+            return FakeResp(v)
+
+    asset_url = "https://api.github.com/repos/yixiaowang-laobo/netease-radio-mod/releases/assets/1"
+    rel = {"assets": [{"name": "update.json", "url": asset_url},
+                      {"name": "x.zip", "url": "https://api.github.com/repos/x/assets/2"}]}
+    ro = RouteOpener({
+        U.MANIFEST_URL: urllib.error.URLError("timed out"),
+        U.API_RELEASE_URL: json.dumps(rel).encode("utf-8"),
+        asset_url: json.dumps(good).encode("utf-8"),
+    })
+    r6 = U.check_update("2.2", opener=ro)
+    check_true("github.com 超时 → API 兜底成功", r6.get("ok") and r6.get("newer"), r6)
+    check("兜底先试主站再走 API", len(ro.urls), 3)
+    check_true("兜底请求的是 GitHub API 官方域名", ro.urls[1].startswith("https://api.github.com/"))
+
+    # 404 是业务错误，不触发兜底（避免无效重试）
+    ro2 = RouteOpener({U.MANIFEST_URL: e404})
+    r7 = U.check_update("2.2", opener=ro2)
+    check("404 不兜底", (r7.get("ok"), len(ro2.urls)), (False, 1))
+
 
 def test_download_and_verify():
     tmp = tempfile.mkdtemp(prefix="nr_upd_")

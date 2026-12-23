@@ -2335,6 +2335,10 @@ def test_panel_update_and_hardening_src():
                and "MAX_MANIFEST_BYTES" in usrc and "PROTECT_NAMES = frozenset({" in usrc)
     check_true("更新器有双校验（sha256 + 包内 SHA256SUMS）",
                "def verify_zip(" in usrc and "SUMS_NAME" in usrc and "def parse_manifest(" in usrc)
+    check_true("更新器有 api.github.com 兜底通道（github.com 超时/断连时）",
+               "API_RELEASE_URL = \"https://api.github.com/" in usrc
+               and '"api.github.com",' in usrc and "def _fetch_manifest_via_api(" in usrc
+               and "def _is_net_down(" in usrc and "def _download_once(" in usrc)
     check_true("更新器不写玩家数据（install_tree 有备份参数）",
                "def install_tree(" in usrc and "backup_dir" in usrc)
 
