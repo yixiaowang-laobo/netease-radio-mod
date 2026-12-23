@@ -12,7 +12,6 @@
 --       key_prev_track  = HOME  上一首
 --       key_next_source = PGDN  下一个音源
 --       key_prev_source = PGUP  上一个音源
---       key_pause       = PAUSE 暂停
 --
 -- 所以「动作层」是完整的。缺的只有**可视化**：
 --
@@ -97,7 +96,6 @@ local DEFAULTS = {
         prev_track = "HOME",
         next_source = "PGDN",
         prev_source = "PGUP",
-        pause = "PAUSE",
     },
 }
 
@@ -323,9 +321,6 @@ vise.on_tick(function()
     elseif just_pressed(CFG.keys.prev_source) then
         show_hint(hint_for(CFG.keys.prev_source, "PREV SOURCE"))
         log_op("key", string.format("PREV_SOURCE (%s) on=%s", CFG.keys.prev_source, on_custom and "custom" or "game"))
-    elseif just_pressed(CFG.keys.pause) then
-        show_hint(hint_for(CFG.keys.pause, "PAUSE / RESUME"))
-        log_op("key", string.format("PAUSE_RESUME (%s) on=%s", CFG.keys.pause, on_custom and "custom" or "game"))
     end
 end)
 
@@ -411,7 +406,7 @@ vise.ui.on_hud(function()
 end)
 
 log_op("ready", string.format(
-    "keys: %s/%s=vol %s/%s=prev/next %s/%s=source %s=pause | start Custom %d%% Game %d%% step %d%% (显示由本脚本画，动作全部由插件执行)",
+    "keys: %s/%s=vol %s/%s=prev/next %s/%s=source | start Custom %d%% Game %d%% step %d%% (显示由本脚本画，动作全部由插件执行)",
     CFG.keys.vol_up, CFG.keys.vol_down, CFG.keys.prev_track, CFG.keys.next_track,
-    CFG.keys.next_source, CFG.keys.prev_source, CFG.keys.pause,
+    CFG.keys.next_source, CFG.keys.prev_source,
     math.floor(vol_custom * 100.0 + 0.5), math.floor(vol_game * 100.0 + 0.5), CFG.step))

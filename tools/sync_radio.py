@@ -48,7 +48,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -69,6 +71,13 @@ from nr.sources import (  # noqa: E402
 
 STATE_NAME = ".radio_state.json"
 STATE_SCHEMA = "nr.radio_state.v2"
+
+# 并发同步（2026-12-23）：一首歌 = 取流（1~2 次接口）+ 下载音频（网络 I/O 为主）。
+# 串行实测约 1.1 秒/首（938 首要 ~17 分钟）；多个线程各自独立音源实例并发取流+下载。
+# 主线程仍独占 state / tracks / seen / 跨源兜底 / 日志落账；下载落盘时文件名与池子去重集合加锁。
+# 线程数默认 SYNC_WORKERS（环境变量 NR_SYNC_WORKERS 或命令行 --workers 可调；1 = 老的单线程）。
+SYNC_WORKERS = 4
+_POOL_LOCK = threading.RLock()    # 保护 pool_files / pool_stems 与最终文件名判定（download_track）
 
 # 2026-12-19：removed-music 设定整体取消 —— 删歌 / 清空歌曲池 / 缩池 / 换血都是直接删本地文件。
 
@@ -780,7 +789,7 @@ def _run_lyrics_pregen(dirs, log):
     # 不再加 --quiet：面板「任务输出」要能看到每一首的处理结果（有歌词 / 来自其他版本 /
     # 未找到 / 获取失败），外加「未找到歌词」「歌词来自其他版本」两张清单。
     # 逐行用 log.info 透传（sync_radio.log 也留一份），最后一行仍是「预生成完成：…」汇总。
-    cmd = [sys.executable, script]
+    cmd = [sys.executable, "-u", script]
     for r in roots:
         cmd += ["--runner", r]
     try:
@@ -788,15 +797,41 @@ def _run_lyrics_pregen(dirs, log):
         # 子进程输出固定 UTF-8，避免继承了外层的 PYTHONIOENCODING=gbk:replace 后与这里的 utf-8 解码错位
         env = dict(os.environ)
         env["PYTHONIOENCODING"] = "utf-8"
-        r = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=7200, env=env)
-        out_lines = [ln.rstrip() for ln in (r.stdout or "").splitlines() if ln.strip()]
-        for ln in out_lines:
-            log.info("  %s", ln.strip())
-        if not out_lines:
-            log.info("歌词预生成：退出码 %s", r.returncode)
-        if r.returncode != 0 and (r.stderr or "").strip():
-            log.info("歌词预生成 stderr: %s", r.stderr.strip()[-300:])
+        env["PYTHONUNBUFFERED"] = "1"
+        # 实时透传（2026-12-23）：以前 subprocess.run(capture_output=True) 要等子进程整个跑完
+        # 才一次性吐行，面板「任务输出」几百秒里只停在「开始」；改 Popen 逐行读 + 子进程 -u 无缓冲。
+        proc = subprocess.Popen(cmd, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, encoding="utf-8", errors="replace", bufsize=1, env=env)
+        got = 0
+        tail = []
+        timed_out = False
+        deadline = time.time() + 7200
+        try:
+            for raw in proc.stdout:
+                ln = (raw or "").rstrip()
+                if not ln.strip():
+                    continue
+                got += 1
+                tail.append(ln.strip())
+                if len(tail) > 5:
+                    tail.pop(0)
+                log.info("  %s", ln.strip())
+                if time.time() > deadline and proc.poll() is None:
+                    timed_out = True
+                    proc.kill()
+                    break
+        finally:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+            rc = proc.wait()
+        if timed_out:
+            log.info("歌词预生成：超过 2 小时未完成，已中止")
+        elif got == 0:
+            log.info("歌词预生成：退出码 %s", rc)
+        elif rc != 0:
+            log.info("歌词预生成：退出码 %s；最后输出：%s", rc, tail[-1] if tail else "")
     except Exception as e:
         log.info("歌词预生成失败（不影响电台播放）：%s", _human(e))
 
@@ -1487,7 +1522,9 @@ def set_state_dir(music_dir):
 
 
 def load_state():
-    if os.path.exists(STATE_PATH):
+    for _try in range(8):
+        if not os.path.exists(STATE_PATH):
+            break
         try:
             with open(STATE_PATH, "r", encoding="utf-8") as f:
                 d = json.load(f)
@@ -1503,8 +1540,12 @@ def load_state():
             if not isinstance(d.get(CROSS_PENDING_KEY), dict):
                 d[CROSS_PENDING_KEY] = {}
             return d
+        except PermissionError:
+            # 写入方正在 replace 的瞬间（Windows 文件被占用）→ 稍等再读，别当成「没有 state」返回空池
+            time.sleep(0.05)
+            continue
         except Exception:
-            pass
+            break
     return {"schema": STATE_SCHEMA, "tracks": {}, "seen": [], CROSS_PENDING_KEY: {}}
 
 
@@ -1593,6 +1634,28 @@ def adopt_existing_files(st, music_dir, log=None):
 
 
 
+def _replace_retry(tmp, dst, attempts=30, delay=0.05):
+    """os.replace 占用重试（Windows）。
+
+    2026-12-23 实测：同步每下一首歌 save_state 一次，面板每 1.5 秒轮询读 .radio_state.json；
+    读取方（open 未带 FILE_SHARE_DELETE）还没关文件的几毫秒里 os.replace 会抛
+    PermissionError: [WinError 5] 拒绝访问 → 整个同步崩掉（日志「出错了，同步没有完成」）。
+    读取是瞬时的，退避重试约 2 秒基本必过（WinError 5/32/33 都按被占用处理）。
+    """
+    last = None
+    for i in range(attempts):
+        try:
+            os.replace(tmp, dst)
+            return
+        except OSError as e:
+            if getattr(e, "winerror", None) in (5, 32, 33) or isinstance(e, PermissionError):
+                last = e
+                time.sleep(delay if i < 10 else delay * 2)
+                continue
+            raise
+    raise last
+
+
 def save_state(st):
     """把状态写盘。
 
@@ -1604,10 +1667,19 @@ def save_state(st):
     if READ_ONLY:
         return
     st["schema"] = STATE_SCHEMA
-    tmp = STATE_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(st, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, STATE_PATH)
+    # 临时文件名带 pid + 线程号：同步进程与面板（删歌 / 保存设置）同时 save_state 不会抢同一个 .tmp
+    tmp = "%s.%d.%d.tmp" % (STATE_PATH, os.getpid(), threading.get_ident())
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=1)
+        _replace_retry(tmp, STATE_PATH)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        raise
     write_playlist_lib(st)
 
 
@@ -1927,12 +1999,19 @@ def download_track(src, sid, meta, url, primary, extra_dirs, pool_files, pool_st
         if real_ext != ext:
             log.info("  音源标为 .%s，实际内容是 %s，按 .%s 保存：%s — %s",
                      ext, _sniff_label(kind), real_ext, meta.get("name"), meta.get("artists"))
-        real_fname = track_filename(meta, real_ext)
-        if real_fname in pool_files:
-            real_fname = "%s (%s).%s" % (os.path.splitext(real_fname)[0][:66], sid[-4:], real_ext)
-        dest = os.path.join(primary, real_fname)
-        write_tags(tmp_part, real_ext, meta)
-        os.replace(tmp_part, dest)
+        with _POOL_LOCK:
+            # 并发同步时多首歌同时落盘：最终文件名判定 + replace + 登记池子集合必须原子，
+            # 否则两首同名的都会看到「不在 pool_files」→ 后写的覆盖先写的（丢歌）。
+            real_fname = track_filename(meta, real_ext)
+            if real_fname in pool_files:
+                real_fname = "%s (%s).%s" % (os.path.splitext(real_fname)[0][:66], sid[-4:], real_ext)
+            dest = os.path.join(primary, real_fname)
+            write_tags(tmp_part, real_ext, meta)
+            os.replace(tmp_part, dest)
+            if pool_files is not None:
+                pool_files.add(real_fname)
+            if pool_stems is not None:
+                pool_stems.add(_stem_key(real_fname))
     except Exception:
         try:
             if os.path.exists(tmp_part):
@@ -1940,16 +2019,12 @@ def download_track(src, sid, meta, url, primary, extra_dirs, pool_files, pool_st
         except Exception:
             pass
         raise
-    # 同步到副目录
+    # 同步到副目录（最终文件已就位，读文件复制 / 硬链接互相不冲突）
     for d in extra_dirs:
         try:
             link_or_copy(dest, os.path.join(d, real_fname))
         except Exception as e:
             log.info("  [警告] 复制到 %s 失败：%s", d, _human(e))
-    if pool_files is not None:
-        pool_files.add(real_fname)
-    if pool_stems is not None:
-        pool_stems.add(_stem_key(real_fname))
     return real_fname, real_ext
 
 
@@ -2208,6 +2283,55 @@ def wipe_pool(state, dirs, log, dry_run=False):
     return deleted
 
 
+def run_sync_pipeline(candidates, tried, want, max_attempts, workers, fetch_one, handle):
+    """并发同步调度器（2026-12-23）：按 candidates 顺序提交，最多 workers 首在途，谁先完成谁回调。
+
+    · fetch_one(sid) 在线程池里跑（取流 + 下载落盘：网络 I/O，慢）；
+    · handle(result) 始终在主线程串行跑（改 tracks / seen / state、跨源兜底、写日志）——
+      状态不用加锁；handle 返回 True 表示「够了 / 该停」（added 达标、余额用完、连续未登录…），
+      调度器随即停止提交新歌，已在途的等它们跑完（最多多 workers-1 首，handle 仍会处理）。
+    · 失败 / 跳过也会立刻补提交下一首；attempts（实际提交首数）到 max_attempts 后不再提交。
+    · tried 集合在主线程里维护（提交前记入，和原串行循环「先 tried.add 再取流」一致）。
+    返回 attempts（本次提交了多少首）。
+    """
+    workers = max(1, int(workers or 1))
+    attempts = 0
+    added_ok = 0          # 本次已成功（added / dry）的个数（只用于控制提交窗口，不替代 handle 的统计）
+    stop = False
+    it = iter(candidates)
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="sync") as ex:
+        fut2sid = {}
+
+        def fill():
+            nonlocal attempts
+            while (not stop and len(fut2sid) < workers and attempts < max_attempts
+                   and added_ok + len(fut2sid) < want):
+                sid = next(it, None)
+                if sid is None:
+                    return
+                if sid in tried:
+                    continue
+                tried.add(sid)
+                attempts += 1
+                fut2sid[ex.submit(fetch_one, sid)] = sid
+
+        fill()
+        while fut2sid:
+            done, _ = wait(list(fut2sid), return_when=FIRST_COMPLETED)
+            for fut in done:
+                sid = fut2sid.pop(fut)
+                try:
+                    r = fut.result()
+                except Exception as e:
+                    r = {"sid": sid, "outcome": "other_error", "err": e}
+                if r.get("outcome") in ("added", "dry"):
+                    added_ok += 1
+                if handle(r):
+                    stop = True
+                fill()
+    return attempts
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="同步账号歌单到游戏内「网易云电台」（支持 网易云音乐 / QQ 音乐 / 酷狗音乐）")
@@ -2215,6 +2339,8 @@ def main():
     ap.add_argument("--all", action="store_true",
                     help="把所选歌单里的歌全部加入歌曲池（不随机；现有上限装不下时自动扩容）")
     ap.add_argument("--quiet", action="store_true", help="不往控制台输出")
+    ap.add_argument("--workers", type=int, default=0, metavar="N",
+                    help="并发同步线程数（取流 + 下载并发；默认 %d，1 = 单线程）" % SYNC_WORKERS)
     ap.add_argument("--dry-run", action="store_true", help="只看会下载什么，不写文件")
     ap.add_argument("--list", action="store_true", help="列出当前歌曲池")
     ap.add_argument("--summary", action="store_true",
@@ -2896,31 +3022,96 @@ def main():
             log.info("  已批量预取 %d 首歌曲元数据", got)
     except Exception as e:
         log.info("  元数据批量预取失败（将逐首查询）：%s", _human(e))
-    for sid in candidates:
-        if added >= want or attempts >= max_attempts:
-            break
-        if sid in tried:
-            continue
-        tried.add(sid)
-        attempts += 1
+    # ---- 并发取流 + 下载（2026-12-23）：工作线程各自独立音源实例；主线程串行落账 ----
+    # 老版本串行 938 首约 17 分钟（约 1.1 秒/首），瓶颈是每首的取流接口 + 音频下载网络 I/O。
+    try:
+        n_workers = int(args.workers or 0) or int(os.environ.get("NR_SYNC_WORKERS", "") or SYNC_WORKERS)
+    except (TypeError, ValueError):
+        n_workers = SYNC_WORKERS
+    n_workers = max(1, min(n_workers, 8))
+    if args.dry_run:
+        n_workers = 1                         # dry-run 只打日志：保持顺序输出
+    _tls = threading.local()
+    inflight_stems = set()                    # 在途下载的「歌名-歌手」指纹（防同批重复下同一首）
+
+    def _worker_src():
+        """工作线程用的音源实例：1 线程直接复用 src；多线程每个线程一个（requests.Session
+        不能跨线程共用）。网易云的元数据缓存（prefetch_metas 预取的那批）共享给工作实例，
+        避免每首再单独查一次 song/detail 触发限流。"""
+        if n_workers <= 1:
+            return src
+        s = getattr(_tls, "src", None)
+        if s is None:
+            s = get_source(provider, getattr(src, "cookie", "") or "")
+            try:
+                if hasattr(src, "api") and hasattr(s, "api") and hasattr(src.api, "_meta_cache"):
+                    s.api._meta_cache = src.api._meta_cache
+            except Exception:
+                pass
+            _tls.src = s
+        return s
+
+    def _fetch_download(sid):
+        """工作线程里跑一首：取流 → 判重 → 下载落盘（只读共享状态；池子集合用 _POOL_LOCK 保护）。"""
+        s = _worker_src()
         try:
-            meta, url = src.song_url(sid, quality, play_trial=False)
+            meta, url = s.song_url(sid, quality, play_trial=False)
         except SourceError as e:
+            return {"sid": sid, "outcome": "source_error", "kind": e.kind,
+                    "permanent": bool(getattr(e, "permanent", False)), "err": e}
+        except Exception as e:
+            return {"sid": sid, "outcome": "other_error", "err": e}
+        time.sleep(0.12)  # 轻微节流，降低取流接口被限流的概率（每线程各自计）
+        # 2026-12-21：音源给的 ext 不可信（酷狗曾把 Ogg 流标成 m4a）。先按音源 ext 预判文件名
+        # 做「已存在」去重；真实格式等下载完 sniff_audio_file(part) 嗅探文件头再定。
+        ext = (meta.get("ext") or "mp3").lower().lstrip(".")
+        fname = track_filename(meta, ext)
+        stem = _stem_key(fname)
+        with _POOL_LOCK:
+            dup = stem in pool_stems or stem in inflight_stems
+            if not dup:
+                inflight_stems.add(stem)
+        if dup:
+            return {"sid": sid, "outcome": "exists", "meta": meta, "ext": ext}
+        try:
+            if args.dry_run:
+                return {"sid": sid, "outcome": "dry", "meta": meta, "ext": ext}
+            # 下载落盘（临时文件 → 按文件头嗅探真实格式 → 定文件名 → 写标签 → 同步副目录）走 download_track，
+            # 和跨源兜底共用同一份逻辑（2026-12-22 抽出）。
+            fname, ext = download_track(s, sid, meta, url, primary, extra_dirs,
+                                        pool_files, pool_stems, log)
+        except _UnplayableAudio as e:
+            return {"sid": sid, "outcome": "unplayable", "meta": meta, "ext": ext, "err": e}
+        except Exception as e:
+            return {"sid": sid, "outcome": "dl_error", "meta": meta, "ext": ext, "err": e}
+        finally:
+            with _POOL_LOCK:
+                inflight_stems.discard(stem)
+        return {"sid": sid, "outcome": "added", "meta": meta, "fname": fname, "ext": ext}
+
+    def _handle_sync_result(r):
+        """主线程串行处理一首的结果（和原串行循环逐条等价）；返回 True = 停止再提交新歌。"""
+        nonlocal added, failed, auth_streak
+        sid = r.get("sid")
+        oc = r.get("outcome")
+        if oc == "source_error":
             failed += 1
-            k = e.kind
+            e = r.get("err")
+            k = r.get("kind") or getattr(e, "kind", KIND_OTHER)
             skip_counts[k] = skip_counts.get(k, 0) + 1
             label = KIND_LABEL.get(k, "不可播放")
-            detail = str(e)
+            detail = str(e) if e is not None else ""
             log.info("  跳过 %s（%s%s）", _skip_label(src, sid), label,
                      ("：" + detail) if detail and detail != label else "")
             # 只有永久不可用（VIP / 无版权 / 不存在）才记进 seen；限流/网络/风控/未登录不能拉黑
-            if e.permanent and sid not in seen:
+            permanent = bool(r.get("permanent"))
+            if permanent and sid not in seen:
                 seen.add(sid)
                 state["seen"].append(sid)
             # 2026-12-22 跨源兜底：当前音源永久取不到（VIP / 无版权 / 不存在）→
             # 先跳过并提示（上面那行），再检查「已登录的其他平台」自动跨源兜底一次（成功/失败都告知）；
             # 没登录其他平台就停在这一步并明确告知（记进 cross_pending，下次同步再自动试）。
-            if e.permanent and not args.dry_run:
+            if permanent and not args.dry_run:
                 info = _song_info(src, sid)
                 res = fb.handle_failure(sid, provider, info, k)
                 if res and res.get("outcome") == "added":
@@ -2928,57 +3119,48 @@ def main():
                     failed -= 1      # 跨源兜底补回来了，不算「跳过/失败」
                     if added >= want:
                         # 本次要加的都齐了，不再继续抽本源候选（pending 的等下次或结尾 retry）
-                        break
+                        return True
             if k == KIND_RATELIMIT:
                 time.sleep(1.5)
             if k == KIND_AUTH:
                 auth_streak += 1
                 if auth_streak >= 3:
                     log.info("  连续 %d 首都提示未登录/登录失效，停止本轮（重新登录后再同步）", auth_streak)
-                    break
+                    return True
             else:
                 auth_streak = 0
-            continue
-        except Exception as e:
+            return False
+        if oc == "other_error":
             failed += 1
             skip_counts[KIND_OTHER] = skip_counts.get(KIND_OTHER, 0) + 1
-            log.info("  跳过 %s（取流失败：%s）", _skip_label(src, sid), _human(e))
-            continue
+            log.info("  跳过 %s（取流失败：%s）", _skip_label(src, sid), _human(r.get("err")))
+            return False
         auth_streak = 0
-        time.sleep(0.12)  # 轻微节流，降低取流接口被限流的概率
-        # 2026-12-21：音源给的 ext 不可信（酷狗曾把 Ogg 流标成 m4a）。先按音源 ext 预判文件名
-        # 做「已存在」去重；真实格式等下载完 sniff_audio_file(part) 嗅探文件头再定。
-        ext = (meta.get("ext") or "mp3").lower().lstrip(".")
-        fname = track_filename(meta, ext)
-
-        # 兜底去重：磁盘上已有同一首歌（归一化「歌名 - 歌手」相同）就不再下一遍。
-        # 否则 fname 冲突时会被改名成 "xxx (sid).ext" 存成第二份，池子悄悄膨胀。
-        if _stem_key(fname) in pool_stems:
+        meta = r.get("meta") or {}
+        ext = r.get("ext") or (meta.get("ext") or "mp3").lower().lstrip(".")
+        if oc == "exists":
+            # 兜底去重：磁盘上已有同一首歌（归一化「歌名 - 歌手」相同）就不再下一遍。
             log.info("  已存在，跳过：%s — %s", meta.get("name"), meta.get("artists"))
             if sid not in seen:
                 seen.add(sid)
                 state["seen"].append(sid)
-            continue
-
-        if args.dry_run:
+            return False
+        if oc == "dry":
             log.info("  [dry-run] %s — %s  (%s, %s)", meta.get("name"), meta.get("artists"), ext, meta.get("br"))
             added += 1
-            continue
-        # 下载落盘（临时文件 → 按文件头嗅探真实格式 → 定文件名 → 写标签 → 同步副目录）走 download_track，
-        # 和跨源兜底共用同一份逻辑（2026-12-22 抽出）。
-        try:
-            fname, ext = download_track(src, sid, meta, url, primary, extra_dirs,
-                                        pool_files, pool_stems, log)
-        except Exception as e:
-            if isinstance(e, _UnplayableAudio):
-                # 下载成功但内容是游戏播不了的格式（如 Ogg Opus）：不是网络/限流错，
-                # 别记进 seen（下次还能重试到别的档位），在跳过原因里单独计数提示
-                skip_counts[KIND_OTHER] = skip_counts.get(KIND_OTHER, 0) + 1
-                log.info("  跳过 %s — %s：%s（换一首）", meta.get("name"), meta.get("artists"), e)
-            else:
-                failed += 1
-                log.info("  下载失败 %s — %s：%s", meta.get("name"), meta.get("artists"), _human(e))
-            continue
+            return added >= want
+        if oc == "unplayable":
+            # 下载成功但内容是游戏播不了的格式（如 Ogg Opus）：不是网络/限流错，
+            # 别记进 seen（下次还能重试到别的档位），在跳过原因里单独计数提示
+            skip_counts[KIND_OTHER] = skip_counts.get(KIND_OTHER, 0) + 1
+            log.info("  跳过 %s — %s：%s（换一首）", meta.get("name"), meta.get("artists"), r.get("err"))
+            return False
+        if oc == "dl_error":
+            failed += 1
+            log.info("  下载失败 %s — %s：%s", meta.get("name"), meta.get("artists"), _human(r.get("err")))
+            return False
+        # oc == "added"
+        fname = r.get("fname") or ""
         added += 1
         tracks[sid] = {"file": fname, "title": meta.get("name", ""), "artists": meta.get("artists", ""),
                        "ext": ext, "br": meta.get("br", 0), "ts": time.time()}
@@ -2987,6 +3169,10 @@ def main():
             state["seen"].append(sid)
         save_state(state)
         log.info("  + %s  (%s, %d kbps)", fname, ext, int((meta.get("br") or 0) / 1000))
+        return added >= want
+
+    attempts = run_sync_pipeline(candidates, tried, want, max_attempts, n_workers,
+                                 _fetch_download, _handle_sync_result)
 
     # ---- 跨源兜底：上次没取到、记在 state["cross_pending"] 里的歌，这次再自动兜一次
     #（玩家登录了新平台 / 删了歌腾出位置后再次点同步 → 走这里；成功失败都告知）

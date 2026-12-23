@@ -1198,6 +1198,9 @@ def test_repair_misnamed():
     body_lp = ssrc[ssrc.index("def _run_lyrics_pregen("):ssrc.index("# ---------------------------------------------------------------------- 目标目录")]
     check_true("_run_lyrics_pregen 不再给歌词脚本传 --quiet", '"--quiet"' not in body_lp and "'--quiet'" not in body_lp)
     check_true("_run_lyrics_pregen 逐行透传歌词输出", 'log.info("  %s", ln.strip())' in body_lp)
+    check_true("_run_lyrics_pregen 实时流式透传（Popen 逐行读，不攒到跑完才输出）",
+               "subprocess.Popen(cmd, cwd=HERE, stdout=subprocess.PIPE" in body_lp
+               and "subprocess.run(cmd" not in body_lp and '"-u"' in body_lp)
 
 
 # ---------------------------------------------------------------- 21. 面板日志 / 导出 / 引导（v2.1.6）
@@ -1285,6 +1288,14 @@ def test_panel_logs():
         check_true("复用客户端失败写 [客户端] 日志", "[客户端] 复用本机网易云客户端失败" in txt)
         ok2, msg2 = panel.login_client_cookie("qq")
         check("复用客户端只支持网易云", (ok2, msg2), (False, "只有网易云音乐支持复用本机客户端登录"))
+        with open(os.path.join(HERE, "panel.py"), "r", encoding="utf-8") as _f:
+            _psrc = _f.read()
+        with open(os.path.join(HERE, "nr", "browser_login.py"), "r", encoding="utf-8") as _f:
+            _bsrc = _f.read()
+        check_true("浏览器登录通道（8821 风控兜底）：browser_login 模块 + 面板 mode=browser + 弹窗按钮 + 扫码提示",
+                   "def browser_login(" in _bsrc and "Storage.getCookies" in _bsrc
+                   and 'if provider == "netease" and mode == "browser":' in _psrc
+                   and 'id="qr-browser"' in _psrc and "用浏览器登录" in _psrc)
 
         # 6) LOG_FILES / log_path / _export_window_lines
         check("LOG_FILES 四类日志", panel.LOG_FILES, ("panel.log", "sync_radio.log", "lyrics_pregen.log", "vise.log"))
@@ -1727,7 +1738,7 @@ def test_luau_oplog_src():
                                      'log_op("station"', 'log_op("time"')))
     check_true("lyrics 调整模式各退出分支都 flush 最终档", ly.count('flush_cfg_step("adjust")') >= 5)
     check_true("lyrics 所有歌曲统一默认提前量（LYRIC_LEAD）叠加在绘制时间上",
-               "local LYRIC_LEAD = 0.3" in ly
+               "local LYRIC_LEAD = 0.25" in ly
                and "local t = state.t + LYRIC_LEAD + (tonumber(cfg.offset) or 0.0)" in ly)
     check_true("luau 行尾都是 LF（.gitattributes * -text，不改换行）",
                b"\r\n" not in pc_raw and b"\r\n" not in pad_raw and b"\r\n" not in pl_raw and b"\r\n" not in ly_raw)
@@ -1755,6 +1766,8 @@ def test_lyrics_summary():
     check_true("pregen 返回 pool（歌曲池总数）", '"pool": n_items,' in lsrc)
     check_true("获取失败不再记进 missing（它是没进库 skipped）", '"why": "歌词接口获取失败（下次预生成会重试）"' not in lsrc)
     check_true("main 用 format_summary 输出最后一行", "tail = format_summary(res, time.time() - t0)" in lsrc)
+    check_true("歌词并发抓取（线程池）+ 手动歌词最高优先", "ThreadPoolExecutor" in lsrc and "LYRICS_WORKERS = 6" in lsrc
+               and "load_manual_lyrics" in lsrc and "manual_map" in lsrc and "save_manual_lyrics" in lsrc)
 
 
 # ---------------------------------------------------------------- 23. 跨源兜底（v2.2，2026-12-22）
@@ -2220,7 +2233,8 @@ def test_cross_fallback():
                all(x in ssrc for x in ("class CrossFallback", "def download_track(",
                                        'CROSS_PENDING_KEY = "cross_pending"')))
     check_true("主循环只在永久错误且非 dry-run 时调用 handle_failure",
-               "if e.permanent and not args.dry_run:" in ssrc
+               "permanent = bool(r.get(\"permanent\"))" in ssrc
+               and "if permanent and not args.dry_run:" in ssrc
                and "fb.handle_failure(sid, provider, info, k)" in ssrc)
     check_true("结尾调用 fb._summarize() 汇总告知",
                "fb._summarize()" in ssrc)
@@ -2775,8 +2789,9 @@ def test_panel_notice_and_brand():
     i_h = src.find('id="help-modal"')
     i_h_end = src.find('id="logs-modal"', i_h)
     hm = src[i_h:i_h_end] if 0 <= i_h < i_h_end else ""
-    check_true("帮助与说明弹窗不含「支持作者」条目",
-               "<b>支持作者</b>" not in hm and "<b>补完歌不用退游戏</b>" in hm)
+    check_true("帮助与说明弹窗不含「支持作者」/ 重复的「补完歌」条目",
+               "<b>支持作者</b>" not in hm and "<b>补完歌不用退游戏</b>" not in hm
+               and "<b>登录态</b>" in hm)
     # 缺歌词警示小标签放在「歌词」页「有歌词」统计卡右上角（主题紫蓝胶囊），不在概览主页
     i_ovcard = src.find('id="ov-lyrics-card"')
     ovcard = src[i_ovcard:i_ovcard + 420] if i_ovcard >= 0 else ""
@@ -2808,7 +2823,7 @@ def test_panel_notice_and_brand():
                and 'function _refreshLyricsOk()' in src and 'MISSING_LOADED = true;' in src)
     check_true("缺歌词清单弹窗不提示重跑、说明纯音乐已排除",
                'id="missing-modal"' in src and "按现有歌曲预生成" not in src.split('id="missing-modal"')[1].split("</div>\n<!--")[0]
-               and "纯音乐、伴奏等本身无歌词的曲目已自动排除" in src)
+               and "纯音乐、伴奏等本身无词的已排除" in src)
     check_true("缺歌词判定与歌词库口径一致（scan_pool / make_keys / nol）",
                "def _lyrics_missing():" in src and "LP.scan_pool(" in src
                and "LP.make_keys(" in src and '"nol = true" in ln' in src
@@ -2868,6 +2883,91 @@ def test_panel_notice_and_brand():
     check("外链 sponsor 仍指向爱发电", panel.EXT_URLS.get("support"), "https://afdian.com/a/yixiaowang196")
 
 
+def test_sync_pipeline():
+    """并发同步（2026-12-23）：调度器按窗口提交 / 失败补位 / handle 停止；源码接线完整。"""
+    import threading
+    import time as _t
+    import sync_radio as S
+    active = {"n": 0, "peak": 0}
+    lk = threading.Lock()
+
+    def fetch(sid):
+        with lk:
+            active["n"] += 1
+            active["peak"] = max(active["peak"], active["n"])
+        _t.sleep(0.06)
+        with lk:
+            active["n"] -= 1
+        if sid.startswith("fail"):
+            return {"sid": sid, "outcome": "source_error", "kind": KIND_OTHER, "err": RuntimeError("x")}
+        if sid.startswith("bad"):
+            return {"sid": sid, "outcome": "dl_error", "meta": {"name": sid}, "err": OSError("x")}
+        return {"sid": sid, "outcome": "added", "meta": {"name": sid}, "fname": sid + ".mp3", "ext": "mp3"}
+
+    seen = []
+
+    def handle(r):
+        seen.append(r["sid"])
+        return False
+
+    tried = set()
+    cands = ["fail1", "fail2", "bad1", "ok1", "ok2", "ok3", "ok4", "ok5", "ok6", "ok7"]
+    t0 = _t.time()
+    att = S.run_sync_pipeline(cands, tried, 4, 20, 3, fetch, handle)
+    el = _t.time() - t0
+    check_true("并发调度：窗口内并发（峰值 >= 2）", active["peak"] >= 2)
+    check_true("并发调度：失败补位直到成功 4 首", len([x for x in seen if x.startswith("ok")]) == 4)
+    check_true("并发调度：tried 记录每个提交过的 sid", att == len(tried) and len(seen) == att and len(set(seen)) == att)
+    check_true("并发调度：真正并发（快于串行）", el < 0.06 * att)
+
+    got = []
+
+    def handle_stop(r):
+        got.append(r["sid"])
+        return len(got) >= 2
+
+    S.run_sync_pipeline(["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8"], set(), 99, 99, 3, fetch, handle_stop)
+    check_true("并发调度：handle 返回 True 后不再提交新歌（只等已提交的收尾）", len(got) <= 5 and len(got) >= 2)
+
+    ssrc = open(os.path.join(HERE, "sync_radio.py"), "r", encoding="utf-8").read()
+    check_true("同步并发接线：默认 4 线程 + --workers / NR_SYNC_WORKERS + 工作线程独立音源实例 + 池子加锁",
+               "SYNC_WORKERS = 4" in ssrc and "def run_sync_pipeline(" in ssrc
+               and 'add_argument("--workers"' in ssrc and "NR_SYNC_WORKERS" in ssrc
+               and "def _worker_src()" in ssrc and "_POOL_LOCK" in ssrc
+               and "run_sync_pipeline(candidates, tried, want, max_attempts, n_workers," in ssrc
+               and "_replace_retry(tmp, STATE_PATH)" in ssrc and "os.getpid(), threading.get_ident()" in ssrc)
+
+
+def test_panel_text_cleanup_and_wheel_tip():
+    """2026-12-23：删掉 16 处多余说明文案；轮盘上方加「按 Y / Insert 开关歌词」提示条；默认提前量 0.25s。"""
+    src = open(os.path.join(HERE, "panel.py"), "r", encoding="utf-8").read()
+    gone = ("点「看歌」看歌单里有哪些歌", "勾选歌单（至少保留一个）", "挑歌规则",
+            "什么时候需要点「按现有歌曲预生成」？", "扫码后状态会自动刷新", "不用装客户端",
+            "包含以前下载过", "或者把歌直接拖进 music 文件夹", "等任务后，进度和结果会显示在这里",
+            "或删歌等操作后，输出会显示在这里", "日常进游戏点这个", "还没登录，点这里切换后点",
+            "点「刷新」或重开面板即可用", "点一下就能启动", "公开接口，不用登录",
+            "点「保存」会把所选歌单的歌全部加入歌曲池", "包含以前下载过、现在已经删掉的歌，不用管")
+    missing = [g for g in gone if g in src]
+    check_true("16 处多余说明文案已清理（含概览任务卡空态）", not missing)
+    ly_p = os.path.join(os.path.dirname(HERE), "mod", "scripts", "netease_lyrics.luau")
+    ly = open(ly_p, "r", encoding="utf-8").read()
+    check_true("歌词默认提前量调到 0.25s（0.3 略偏快）", "local LYRIC_LEAD = 0.25" in ly)
+    lp = open(os.path.join(HERE, "lyrics_pregen.py"), "r", encoding="utf-8").read()
+    loc = open(os.path.join(HERE, "localize_custom_radio.py"), "r", encoding="utf-8").read()
+    ini_p = os.path.join(os.path.dirname(HERE), "mod", "plugins", "gta6-custom-radio", "radio.ini")
+    ini = open(ini_p, "r", encoding="utf-8").read()
+    rpc = open(os.path.join(os.path.dirname(HERE), "mod", "scripts", "radio_pc.luau"), "r", encoding="utf-8").read()
+    check_true("控制面板「播放/暂停」行改为「开关歌词」（Insert / Y）",
+               '"Play / pause": "开关歌词"' in loc and "PAUSE_OFF = 0x6326c" in loc
+               and "pause_key_disabled" in loc
+               and "\nkey_pause=INSERT\n" in ini and "\npad_pause=Y\n" in ini)
+    check_true("暂停键响应已从 radio_pc 移除（不再提示 PAUSE / RESUME）",
+               'pause = "PAUSE"' not in rpc and "PAUSE_RESUME" not in rpc and "=pause" not in rpc)
+    check_true("轮盘上方独立提示条已撤掉（改由面板「开关歌词」行显示）",
+               "wheel_tip_png" not in ly and "strip(tip_path, tip_w)" not in ly
+               and "render_wheel_tip_png" not in lp and "wheel_tip_png" not in lp)
+
+
 def _kind_of(fn):
     """调用 fn，返回它抛出的 SourceError.kind（没抛返回 None）。"""
     from nr.sources.base import err_kind
@@ -2906,6 +3006,8 @@ def main():
     test_luau_oplog_src()
     test_lyrics_summary()
     test_cross_fallback()
+    test_sync_pipeline()
+    test_panel_text_cleanup_and_wheel_tip()
     test_panel_update_and_hardening_src()
     test_panel_about_changelog()
     test_panel_custom_apps()

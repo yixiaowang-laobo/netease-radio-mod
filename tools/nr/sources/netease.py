@@ -180,7 +180,7 @@ class NetEaseSource(Source):
         if code == 8821:
             # 账号级风控：手机确认了但服务端拒绝签发 MUSIC_U（换协议/UA 都绕不过）
             return {"status": "error",
-                    "message": "网易云拦截了扫码登录（风控 8821）：请点「复用本机客户端登录」，或稍后再试"}
+                    "message": "网易云拦截了扫码登录（风控 8821）：请点「用浏览器登录」（推荐，真实浏览器里登录不会被拦），或点「复用本机客户端登录」"}
         return {"status": "error", "message": d.get("message") or "扫码没成功，请刷新二维码重试"}
 
     # ---- 歌单 ----

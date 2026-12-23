@@ -44,7 +44,7 @@ OUT_REL = os.path.join("scripts", "lib", "radio_pc_config.luau")
 WANT_INT = ("volume", "game_radio_volume", "volume_step",
             "vol_bar_seconds", "vol_bar_height")
 WANT_STR = ("key_vol_up", "key_vol_down", "key_next_track", "key_prev_track",
-            "key_next_source", "key_prev_source", "key_pause", "bar_color")
+            "key_next_source", "key_prev_source", "bar_color")
 
 # radio.ini 不在时的兜底默认值（和插件出厂默认一致）
 FALLBACK = {
@@ -59,7 +59,6 @@ FALLBACK = {
     "key_prev_track": "HOME",
     "key_next_source": "PGDN",
     "key_prev_source": "PGUP",
-    "key_pause": "PAUSE",
     "bar_color": "FD8AB4",
 }
 
@@ -147,7 +146,7 @@ def build_luau(ini):
     lines.append("    -- 键盘键位：和插件 radio.ini 的 key_* 完全一致，改 ini 后重跑本工具即可同步")
     lines.append("    keys = {")
     for k in ("key_vol_up", "key_vol_down", "key_next_track", "key_prev_track",
-              "key_next_source", "key_prev_source", "key_pause"):
+              "key_next_source", "key_prev_source"):
         v = ini.get(k, FALLBACK.get(k, ""))
         lines.append("        %s = %s," % (k.replace("key_", ""), lua_str(v)))
     lines.append("    },")
@@ -232,11 +231,10 @@ def main():
         print("       音量: 网易云 %d%% / 游戏电台 %d%% / 步进 %d"
               % (as_int(ini, "volume", 45), as_int(ini, "game_radio_volume", 100),
                  as_int(ini, "volume_step", 5)))
-        print("       键位: %s %s | %s %s | %s %s | %s"
+        print("       键位: %s %s | %s %s | %s %s"
               % (ini.get("key_vol_up", "="), ini.get("key_vol_down", "-"),
                  ini.get("key_prev_track", "HOME"), ini.get("key_next_track", "END"),
-                 ini.get("key_prev_source", "PGUP"), ini.get("key_next_source", "PGDN"),
-                 ini.get("key_pause", "PAUSE")))
+                 ini.get("key_prev_source", "PGUP"), ini.get("key_next_source", "PGDN")))
 
     # 顺手把占位写进仓库（保持和 runner 里的生成物同结构，打包时不会缺文件）
     os.makedirs(repo_mod_lib, exist_ok=True)

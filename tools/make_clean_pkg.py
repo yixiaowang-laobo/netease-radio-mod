@@ -144,7 +144,7 @@ EXCLUDE_NAME = {
 
 # 扩展名排除
 EXCLUDE_EXT = {".pyc", ".pyo", ".log", ".part", ".tmp"}
-EXCLUDE_DIRNAME = {"__pycache__", "music", "removed-music", "cache"}
+EXCLUDE_DIRNAME = {"__pycache__", "music", "removed-music", "cache", "lyrics_manual"}
 
 # 隐私文件名（不带前导点；比较时用 basename.lstrip('.') —— 实际状态文件叫 .radio_state.json）
 PRIVATE_NAMES = {"config.json", "accounts.json", "runner_paths.json", "sync_state.json",

@@ -31,6 +31,8 @@ r"""GTA6 Custom Radio 插件补丁工具：菜单汉化 + 稳定性补丁（原�
  15. 游戏内歌单点歌：worker 主循环钩子读 scripts\.data\netease_playlist.json 的 play_request，
      在 files_/order 里定位目标文件并设 order_pos + station_gen_++ → 播指定曲目（cave 复用 pause_row 函数体）
  16. toggle 键响应禁用（je→jmp）：控制面板「长按调整歌词 View」行借用 toggle 绑定（radio.ini pad_toggle=BACK）
+ 17. 播放/暂停键响应禁用（je→jmp）：控制面板「开关歌词」行借用 pause 绑定（radio.ini key_pause=INSERT / pad_pause=Y；
+     MAPPING "Play / pause" → 「开关歌词」），Y / Insert 交给歌词脚本开关歌词
 """
 import argparse
 import hashlib
@@ -75,7 +77,8 @@ MAPPING = {
     "Cache size (MiB)": "缓存大小(MiB)",
     "Open Spotify if closed": "Spotify未开时打开",
     "Spotify boost": "Spotify增益",
-    "Play / pause": "播放/暂停",
+    # 「开关歌词」行：借用播放/暂停行（radio.ini key_pause=INSERT / pad_pause=Y；插件暂停响应已由补丁 17 禁用）
+    "Play / pause": "开关歌词",
     "Next track": "下一首",
     "Previous track": "上一首",
     "Volume up": "音量加",
@@ -869,6 +872,16 @@ def apply_all(data):
     if bytes(new[TOGGLE_OFF:TOGGLE_OFF + 2]) == b"\x74\x47":
         new[TOGGLE_OFF] = 0xEB
         toggle_disabled = True
+    # 补丁 17：禁用插件播放/暂停键响应（radio.ini key_pause=INSERT / pad_pause=Y 借给控制面板「开关歌词」行显示；
+    #   Y / INSERT 交给 netease_lyrics.luau 开关歌词，不能同时把播放暂停）。
+    #   源码：`if (k_pause && ...) { g_paused = !g_paused; log("paused"/"resumed") }`，键盘和手柄共用：
+    #   编译为 VA 0x63e68 `cmp byte [rbp-0x7e],0`（80 7d 82 00）+ 0x63e6c `je 0x63ea2`（74 34）；
+    #   把 je 改成 jmp（EB 34）整块跳过：按 Pause/INSERT/Y 不再暂停播放（仅歌词脚本响应该轮盘键）。
+    PAUSE_OFF = 0x6326c               # VA 0x180063e6c；.text VA 0x1000 / raw 0x400
+    pause_key_disabled = False
+    if bytes(new[PAUSE_OFF - 4:PAUSE_OFF]) == b"\x80\x7d\x82\x00" and bytes(new[PAUSE_OFF:PAUSE_OFF + 2]) == b"\x74\x34":
+        new[PAUSE_OFF] = 0xEB
+        pause_key_disabled = True
     new = bytes(new)
     print("  HUD 超时补丁: %s" % ("120ms -> 400ms" if timeout_fixed else "未应用（字节不匹配/插件版本可能已变）"))
     print("  轮盘输入门限补丁: %d/2 处 (120ms -> 400ms, cave)" % input_fixed)
@@ -876,6 +889,7 @@ def apply_all(data):
     print("  暂停菜单入口补丁: %s" % ("已禁用 pause_row::install（设置串页修复）" if pause_disabled else "未应用（字节不匹配/插件版本可能已变）"))
     print("  shuffle 键禁用补丁: %s" % ("已禁用（控制面板「打开歌单」行借用 shuffle 绑定）" if shuffle_disabled else "未应用（字节不匹配/插件版本可能已变）"))
     print("  toggle 键禁用补丁: %s" % ("已禁用（控制面板「长按调整歌词」行借用 toggle 绑定）" if toggle_disabled else "未应用（字节不匹配/插件版本可能已变）"))
+    print("  播放/暂停键禁用补丁: %s" % ("已禁用（控制面板「开关歌词」行借用 pause 绑定，Y/INSERT 归歌词脚本）" if pause_key_disabled else "未应用（字节不匹配/插件版本可能已变）"))
     print("  电台时钟续播禁用补丁: %s" % ("已禁用（切回改由补丁 11/13 接管：换新歌从头播）" if clock_disabled else "未应用（字节不匹配/插件版本可能已变）"))
     print("  快进快退禁用补丁: %s" % ("已禁用 seek_by（LT/RT 与键盘 O/U 不再快进快退；LT/RT 改归歌词速度微调）" if seek_disabled else "未应用（字节不匹配/插件版本可能已变）"))
     print("  进度条 LT/RT 提示隐藏: %d/2 处" % trig_disabled)

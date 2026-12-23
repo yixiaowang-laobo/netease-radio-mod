@@ -659,6 +659,58 @@ def _lyrics_missing():
     return out
 
 
+def _decode_lyric_bytes(data):
+    """LRC 文件字节 → 文本：UTF-8（带/不带 BOM）优先，其次 GB18030（Windows 网上下来的老文件常见）。"""
+    if not data:
+        return ""
+    if data.startswith(b"\xff\xfe") or data.startswith(b"\xfe\xff"):
+        try:
+            return data.decode("utf-16")
+        except Exception:
+            pass
+    for enc in ("utf-8-sig", "gb18030"):
+        try:
+            return data.decode(enc)
+        except Exception:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def api_save_manual_lyrics(body):
+    """POST /api/lyrics/manual：保存玩家选的 LRC 到 tools/lyrics_manual（手动补歌词）。
+
+    body: {title, artist, filename, data_b64}（文件原始字节 base64，UTF-8 / GBK 都认）或 {text}
+    返回 {ok, name, lines, path} 或 {error}。
+    """
+    body = body or {}
+    title = str(body.get("title") or "").strip()
+    artist = str(body.get("artist") or "").strip()
+    if not title:
+        return {"error": "缺少歌名，无法保存"}
+    b64 = body.get("data_b64")
+    if isinstance(b64, str) and b64.strip():
+        try:
+            data = base64.b64decode(b64.strip().encode("ascii"), validate=False)
+        except Exception:
+            return {"error": "歌词文件读取失败（内容不是有效的文件数据）"}
+        if len(data) > 512 * 1024:
+            return {"error": "歌词文件太大了（超过 512 KB），请确认选的是歌词文件"}
+        text = _decode_lyric_bytes(data)
+    else:
+        text = str(body.get("text") or "")
+    if not text.strip():
+        return {"error": "歌词文件是空的"}
+    try:
+        import lyrics_pregen as LP
+        r = LP.save_manual_lyrics(title, artist, text)
+    except ValueError as e:
+        return {"error": str(e)}
+    except Exception as e:
+        return {"error": "保存手动歌词失败：%s" % HE.human_err(e)}
+    oplog("手动补歌词：《%s》%s（%d 行）" % (title, (" - " + artist) if artist else "", r["lines"]))
+    return {"ok": True, "name": r["name"], "lines": r["lines"], "path": r["path"]}
+
+
 def _job_brief():
     with JOB_LOCK:
         return {"id": JOB["id"], "name": JOB["name"], "running": JOB["running"],
@@ -1283,7 +1335,57 @@ def _save_settings(provider=None, quality=None, playlists=None, pool_tracks=None
 
 
 # ---------------------------------------------------------------------- 登录（扫码）
+def _browser_login_worker(seq, provider="netease"):
+    """真实浏览器登录：弹独立浏览器窗口让玩家正常登录，CDP 读 MUSIC_U（绕开扫码 8821 风控）。"""
+    def stop():
+        with LOGIN_LOCK:
+            return bool(LOGIN["stop"]) or LOGIN["seq"] != seq
+
+    def on_status(st):
+        last = LOGIN.get("message")
+        with LOGIN_LOCK:
+            if LOGIN["seq"] == seq:
+                LOGIN["status"] = st.get("status") or "waiting"
+                LOGIN["message"] = st.get("message") or ""
+        msg = st.get("message") or ""
+        if msg and msg != last:
+            _plog_write("登录", "%s 浏览器登录：%s" % (provider_name(provider), msg))
+
+    try:
+        from nr import browser_login as BL
+        res = BL.browser_login(on_status=on_status, stop=stop, timeout=300)
+    except Exception as e:
+        human = _dep_err_text(e)
+        res = {"status": "error", "message": human if human else ("浏览器登录失败：%s" % HE.human_err(e)),
+               "account": None, "auth": None}
+    if res.get("status") == "success":
+        acc = res.get("account") or {}
+        ck = (res.get("auth") or {}).get("cookie") or ""
+        try:
+            A.set_account("netease", acc, ck)
+        except Exception as e:
+            res = {"status": "error", "message": "登录成功但保存登录态失败：%s" % HE.human_err(e),
+                   "account": None, "auth": None}
+    with LOGIN_LOCK:
+        if LOGIN["seq"] == seq:
+            LOGIN["result"] = res
+            LOGIN["status"] = res.get("status") or "error"
+            LOGIN["message"] = res.get("message") or ""
+            LOGIN["account"] = res.get("account")
+            LOGIN["running"] = False
+            LOGIN["done"] = True
+    if res.get("status") == "success":
+        acc = res.get("account") or {}
+        oplog("登录成功：%s（%s，浏览器登录）" % (acc.get("nickname") or "已登录", provider_name(provider)))
+    else:
+        _plog_write("登录", "%s 浏览器登录未完成：%s（status=%s）"
+                    % (provider_name(provider), res.get("message") or "", res.get("status") or ""))
+
+
 def _login_worker(seq, provider, mode=""):
+    if provider == "netease" and mode == "browser":
+        _browser_login_worker(seq, provider)
+        return
     try:
         src = get_source(provider, "")
         qr = src.login_qr(mode) if (mode and provider == "qq") else src.login_qr()
@@ -1356,23 +1458,27 @@ def login_start(provider, mode=""):
     if not _ensure_core_deps("获取登录二维码"):
         return False, DEP_ERR_TEXT
     mode = str(mode or "")
-    if p != "qq":
+    if p == "qq":
+        if mode not in ("", "qq", "qqmusic"):
+            mode = "qq"
+    elif p == "netease":
+        mode = "browser" if mode == "browser" else ""
+    else:
         mode = ""
-    elif mode not in ("", "qq", "qqmusic"):
-        mode = "qq"
     with LOGIN_LOCK:
         # 上一次扫码还没结束（换了音源 / 直接关了弹窗 / 二维码过期没关）就直接作废它，
         # 让新登录总能开始：seq + 1 后旧线程的 stop() 会返回 True 自行退出，回调也因
         # seq 不匹配写不进状态。以前这里是报「已有登录流程在进行中」把玩家卡死。
         LOGIN["stop"] = True
         LOGIN.update({"seq": LOGIN["seq"] + 1, "provider": p, "mode": mode, "status": "starting",
-                      "message": "正在获取二维码…", "qr": None, "running": True,
+                      "message": "正在打开浏览器…" if mode == "browser" else "正在获取二维码…",
+                      "qr": None, "running": True,
                       "done": False, "account": None, "result": None, "stop": False})
         seq = LOGIN["seq"]
     t = threading.Thread(target=_login_worker, args=(seq, p, mode), daemon=True)
     t.start()
     LOGIN_THREAD = t
-    oplog("开始扫码登录：%s%s" % (provider_name(p), ("（%s）" % mode) if mode else ""))
+    oplog("开始%s登录：%s" % ("浏览器" if mode == "browser" else "扫码", provider_name(p)))
     return True, ""
 
 
@@ -2560,6 +2666,10 @@ class Handler(BaseHTTPRequestHandler):
                 r = api_log_export(body)
                 self._json(r, 200 if r.get("ok") else 500)
                 return
+            if path == "/api/lyrics/manual":
+                r = api_save_manual_lyrics(body)
+                self._json(r, 200 if r.get("ok") else 400)
+                return
             if path == "/api/dev/cleanup":
                 r = api_dev_cleanup(body)
                 self._json(r, 200 if r.get("ok") else 409)
@@ -3487,6 +3597,7 @@ pre#joblog .jl.dim{color:var(--muted)}
 .missing-row .mr-why{flex:none;font-size:11px;font-weight:600;padding:3px 8px;border-radius:7px;background:var(--amber);color:var(--on-amber)}
 .missing-row .mr-name{flex:1;min-width:0;font-size:13px;color:var(--text);line-height:1.45;overflow-wrap:anywhere}
 .missing-row .mr-name small{display:block;color:var(--muted);font-size:11.5px;margin-top:1px}
+.missing-row .mr-add{flex:none}
 /* ---------- Toast（snackbar） ---------- */
 .toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,16px) scale(.96);background:var(--inverse-surface);color:var(--inverse-on-surface);
   padding:11px 20px;border-radius:16px;font-size:13px;opacity:0;pointer-events:none;z-index:99;max-width:80vw;
@@ -3701,7 +3812,7 @@ body.desktop.maxed .resize-grip{display:none}
               <h2>最近动态</h2>
               <div class="mrow">
                 <span class="ico-bubble sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg></span>
-                <div><div class="gt" id="ov-job-t">还没有运行过任务</div><div class="gs" id="ov-job-s">一键安装 / 更新、保存歌单、歌词预生成都会记在这里</div></div>
+                <div><div class="gt" id="ov-job-t">还没有运行过任务</div><div class="gs" id="ov-job-s"></div></div>
               </div>
               <button class="mrow mrow-btn" onclick="openNotice()" title="查看公告：开源与免费声明">
                 <span class="ico-bubble sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 1.9 2.3 2.9-.8.6 3 2.9.8-1 2.8 1.9 2.3-2.4 1.8.1 3-3 .2-1.4 2.7-2.5-1.6-2.5 1.6-1.4-2.7-3-.2.1-3L2.8 12.4l1.9-2.3-1-2.8 2.9-.8.6-3 2.9.8Z"/><path d="M9.5 14.5v-4l4.5-1.2v4"/><circle cx="8.4" cy="14.6" r="1.5"/><circle cx="12.9" cy="13.4" r="1.5"/></svg></span>
@@ -3804,7 +3915,7 @@ body.desktop.maxed .resize-grip{display:none}
               <span class="jdot" id="job-dot"></span>
               <div>
                 <div class="gt" id="job-title">还没有运行过任务</div>
-                <div class="gs" id="job-sub">点「一键安装 / 更新」「同步歌单」等任务后，进度和结果会显示在这里</div>
+                <div class="gs" id="job-sub"></div>
               </div>
               <div class="job-legend"><span class="lg step">步骤</span><span class="lg ok">成功</span><span class="lg warn">提示</span><span class="lg err">失败 / 异常</span></div>
               <div class="job-tools">
@@ -3952,10 +4063,8 @@ body.desktop.maxed .resize-grip{display:none}
                 <ul>
                   <li><b>网易云音乐</b>：除了扫码，还能自动复用本机「网易云音乐 PC 客户端」已登录的会话（装了客户端并登录即可，不用扫码）。</li>
                   <li><b>QQ 音乐 / 酷狗音乐</b>：必须扫码登录一次，登录态保存在本机（换包 / 重装不丢）。</li>
-                  <li><b>扫码</b>：扫码后状态会自动刷新；二维码过期点「扫码登录」重新生成。</li>
                   <li><b>登录用来做什么</b>：读你的歌单 + 取音频流（下载到本机）。只在本机保存登录信息，不存账号密码；点「退出登录」就删掉这家的登录态。</li>
-                  <li><b>不用装客户端</b>：三家都只需用手机 App 扫一下二维码，不用安装 / 打开任何音乐客户端（网易云装了 PC 客户端可免扫码）。</li>
-                  <li><b>切换音源之后</b>：「歌单来源 / 同步」都按当前音源走，每个音源各自记住自己的歌单来源（在「歌单来源」页也能直接切换音源）；歌曲池里已经下好的歌不受影响（歌曲列表带来源徽标，可按音源筛选）。</li>
+                  <li><b>切换音源之后</b>：「歌单来源 / 同步」都按当前音源走，每个音源各自记住自己的歌单来源；歌曲池里已经下好的歌不受影响（歌曲列表带来源徽标，可按音源筛选）。</li>
                 </ul>
               </div>
             </div>
@@ -3966,7 +4075,6 @@ body.desktop.maxed .resize-grip{display:none}
                 <div class="group-head">
                   <div>
                     <div class="gt">从哪些歌单里选歌</div>
-                    <div class="gs">勾选歌单（至少保留一个），点「看歌」可看歌单里的歌；上方可切换音源（网易云 / QQ / 酷狗），每个音源各自记住自己的歌单来源；点「保存」会把所选歌单的歌全部加入歌曲池。</div>
                   </div>
                   <div class="row">
                     <button class="btn tonal sm" onclick="loadPlaylists(true)">重新读取</button>
@@ -3980,15 +4088,6 @@ body.desktop.maxed .resize-grip{display:none}
                   <div class="plist" id="pl-list"></div>
                 </div>
               </div>
-              <div class="pnote">
-                <b>挑歌规则</b>
-                <ul>
-                  <li>点「保存」会把所选歌单的歌全部加入歌曲池（去重合并；VIP / 无版权自动跳过）。</li>
-                  <li>歌曲池会自动扩容（只增不减），不用手动调。</li>
-                  <li>之前删掉的歌再点「保存」会重新尝试加入；「每日推荐」每天刷新，再点一次「保存」即可加入新推荐。</li>
-                  <li>每个音源各自记住自己的歌单来源；切换音源后点「保存」，当前音源会跟着切过去（同步按当前音源走）。</li>
-                </ul>
-              </div>
             </div>
 
             <!-- 歌词 -->
@@ -3997,18 +4096,10 @@ body.desktop.maxed .resize-grip{display:none}
               <p class="muted small" id="lyr-cache-note" style="margin:-4px 2px 12px"></p>
               <div class="card">
                 <h2>歌词预生成</h2>
-                <p class="sub">按「歌名 + 歌手」匹配，优先用歌曲来源音源、其余兜底；核对歌手和时长，过滤版权 / 标题行（公开接口，不用登录）。</p>
+                <p class="sub">按「歌名 + 歌手」匹配，优先用歌曲来源音源、其余兜底；核对歌手和时长，过滤版权 / 标题行。</p>
                 <div class="row">
-                  <button class="btn primary" onclick="job('lyrics')" title="只在往 music 里自己加歌 / 歌词库缺失时点；同步结束会自动跑">按现有歌曲预生成</button>
+                  <button class="btn primary" onclick="job('lyrics')">按现有歌曲预生成</button>
                   <button class="btn tonal" onclick="job('lyrics-refetch-all')">清空缓存并全部重抓</button>
-                </div>
-                <div class="pnote">
-                  <b>什么时候需要点「按现有歌曲预生成」？</b>
-                  <ul>
-                    <li>你往 <code>music</code> 文件夹里自己拖了歌（没走同步）</li>
-                    <li>歌词库没生成 / 和歌曲池对不上，或同步时选了「不抓歌词」</li>
-                  </ul>
-                  <span class="muted">平时不用点：清空歌曲池 / 同步结束会自动跑（约半分钟）。</span>
                 </div>
                 <hr class="sep">
                 <h3 style="margin-top:0">重抓指定歌词</h3>
@@ -4030,7 +4121,7 @@ body.desktop.maxed .resize-grip{display:none}
                 </div>
                 <div class="tile hact blue">
                   <span class="ico-bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 5.5v13l11-6.5-11-6.5Z"/></svg></span>
-                  <b>启动游戏</b><small>拉起 VODKA 启动器（日常进游戏点这个）</small>
+                  <b>启动游戏</b><small>拉起 VODKA 启动器</small>
                   <button class="btn primary sm" onclick="job('launch')">启动游戏</button>
                 </div>
                 <div class="tile hact mint">
@@ -4043,7 +4134,7 @@ body.desktop.maxed .resize-grip{display:none}
                 <b>说明</b>
                 <ul>
                   <li><b>一键安装 / 更新</b>：缺 Python 依赖才装、Mod 文件有变化才复制、<code>radio.ini</code> 改过才重新生成音量条配置；已是最新就跳过。</li>
-                  <li><b>启动游戏</b>：直接拉起 VODKA 启动器（日常进游戏点这个）。</li>
+                  <li><b>启动游戏</b>：直接拉起 VODKA 启动器。</li>
                   <li><b>一键清理</b>：先弹窗列出能清的残留和大小，确认后一次删掉 —— 删歌回收站（<code>removed-music</code>）、旧配置备份（<code>.mod_backup</code>）、更新前旧程序备份、旧版开发目录、Python 缓存 <code>__pycache__</code>、临时文件；<b>不会动</b> music 里的歌、歌词库、profiles、账号、设置和日志。</li>
                 </ul>
               </div>
@@ -4072,6 +4163,7 @@ body.desktop.maxed .resize-grip{display:none}
     </div>
     <div class="row" style="justify-content:center;margin-top:12px">
       <button class="btn tonal" id="qr-refresh" onclick="refreshLogin()" style="display:none">刷新二维码</button>
+      <button class="btn primary" id="qr-browser" onclick="startLogin('netease','browser')" style="display:none" title="扫码被风控 8821 时用：弹真实浏览器窗口正常登录，自动保存登录态">用浏览器登录</button>
       <button class="btn tonal" id="qr-client" onclick="clientLoginFromModal()" style="display:none">复用本机客户端登录</button>
       <button class="btn tonal" onclick="cancelLogin()">取消</button>
       <button class="btn primary" onclick="closeQr()">关闭</button>
@@ -4124,11 +4216,9 @@ body.desktop.maxed .resize-grip{display:none}
   <div class="box hbox">
     <div class="st">帮助与说明</div>
     <div class="help-list">
-      <div class="hrow"><b>补完歌不用退游戏</b><span>把歌放进 music 后几秒内，游戏里的电台就能切到，不用重启游戏。</span></div>
-      <div class="hrow"><b>什么时候点「按现有歌曲预生成」</b><span>自己往 music 拖了歌、或歌词库缺失 / 对不上时点；平时同步结束会自动跑。</span></div>
       <div class="hrow"><b>哪些操作需要联网</b><span>扫码登录、读歌单 / 看歌、抓歌词要联网；其余本地。</span></div>
       <div class="hrow"><b>删掉的歌能找回吗</b><span>不能，都是直接删除本地音频文件（不可恢复）。</span></div>
-      <div class="hrow"><b>登录态</b><span>只在本机保存，不存账号密码；点「退出登录」即删除该音源的登录态，换包 / 重装不丢。</span></div>
+      <div class="hrow"><b>登录态</b><span>只在本机保存，不存账号密码，换包 / 重装不丢。</span></div>
       <div class="hrow"><b>需要联网装东西时</b><span>缺 Python 依赖自动补装（腾讯云 → 清华源）：同步、登录、读歌单时都会先补装；装不上会提示点「一键安装」。缺 Python 由「一键安装」引导下载。</span></div>
     </div>
     <div class="row" style="justify-content:center;margin-top:14px">
@@ -4168,7 +4258,6 @@ body.desktop.maxed .resize-grip{display:none}
     <div id="plm-status" class="muted small" style="margin-top:6px"></div>
     <input type="text" id="plm-search" class="pl-search" placeholder="搜索歌单名称（支持模糊）…" oninput="applyPlFilter('plm')">
     <div class="plist" id="plm-list"></div>
-    <p class="plnote">点「保存」会把所选歌单的歌全部加入歌曲池（自动扩容，VIP / 无版权跳过）；如果上面切到了别的音源，保存后当前音源会切过去。</p>
     <div class="row" style="justify-content:center;margin-top:14px">
       <button class="btn tonal" onclick="closePlModal()">取消</button>
       <button class="btn primary" onclick="savePlaylists('plm', true)">保存</button>
@@ -4249,7 +4338,7 @@ body.desktop.maxed .resize-grip{display:none}
   <div class="box nbox">
     <div class="n-body">
       <h2 class="n-title">暂无歌词的歌曲</h2>
-      <div class="n-text" id="missing-desc">下面这些歌在网易云 / QQ / 酷狗三个平台都没找到匹配歌词，游戏里会显示「暂无歌词」占位；纯音乐、伴奏等本身无歌词的曲目已自动排除。重新抓取也无法获取，可换个版本或手动补歌词。</div>
+      <div class="n-text" id="missing-desc">下面这些歌在三个平台都没找到匹配歌词，游戏里显示「暂无歌词」占位；纯音乐、伴奏等本身无词的已排除。可点右侧「补歌词…」选这首歌的 .lrc 文件（带 [00:12.34] 时间标签），保存后自动重建歌词库。</div>
       <div class="missing-list" id="missing-list"></div>
       <div class="n-actions">
         <button class="btn tonal" onclick="closeMissing()">关闭</button>
@@ -4261,7 +4350,7 @@ body.desktop.maxed .resize-grip{display:none}
 <div class="modal" id="capp-modal">
   <div class="box abox">
     <div class="st" id="ca-title">自定义软件</div>
-    <div class="ca-lead">把本机软件（含桌面快捷方式）加进「快捷操作」，点一下就能启动。只保存路径，不移动 / 修改软件。</div>
+    <div class="ca-lead">把本机软件（含桌面快捷方式）加进「快捷操作」。只保存路径，不移动 / 修改软件。</div>
     <div class="ca-list" id="ca-list"></div>
     <div class="ca-form">
       <label class="ca-lbl" for="ca-desktop">从桌面软件选（可选）</label>
@@ -4601,13 +4690,46 @@ function _okLyrics(pool, li) {
   if (MISSING_LOADED && pool != null) return Math.max(0, pool - MISSING_LYRICS.length);
   return li && li.with_lyrics != null ? li.with_lyrics : null;
 }
+/* 手动补歌词：让玩家选一个 .lrc 文件 → 后端存到 tools\lyrics_manual → 自动重跑歌词预生成 */
+function importManualLyrics(title, artist) {
+  const inp = document.createElement("input");
+  inp.type = "file";
+  inp.accept = ".lrc,.txt,text/plain";
+  inp.style.display = "none";
+  inp.onchange = () => {
+    const f = inp.files && inp.files[0];
+    document.body.removeChild(inp);
+    if (!f) return;
+    if (f.size > 512 * 1024) { toast("歌词文件太大了（超过 512 KB）", 3500); return; }
+    const rd = new FileReader();
+    rd.onload = async () => {
+      try {
+        const bytes = new Uint8Array(rd.result);
+        let bin = "";
+        for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+        const r = await api("/api/lyrics/manual", {method: "POST", body: {title, artist, data_b64: btoa(bin)}});
+        toast("已保存《" + title + "》歌词（" + r.lines + " 行），正在重建歌词库…", 5000);
+        closeMissing();
+        job("lyrics");
+      } catch (e) {
+        _toastErr("补歌词失败：", e, "请确认选的是带 [00:12.34] 时间标签的 .lrc 歌词文件", 6000);
+      }
+    };
+    rd.onerror = () => toast("读取歌词文件失败，请重试", 3500);
+    rd.readAsArrayBuffer(f);
+  };
+  document.body.appendChild(inp);
+  inp.click();
+}
 function openMissingLyrics() {
   const m = $("#missing-modal");
   const list = $("#missing-list");
   if (list) {
     list.innerHTML = (MISSING_LYRICS || []).map(s =>
       '<div class="missing-row"><span class="mr-why">' + esc(s.why || "暂无歌词") + '</span>' +
-      '<span class="mr-name">' + esc(s.title || "未命名") + (s.artist ? '<small>' + esc(s.artist) + '</small>' : '') + '</span></div>'
+      '<span class="mr-name">' + esc(s.title || "未命名") + (s.artist ? '<small>' + esc(s.artist) + '</small>' : '') + '</span>' +
+      '<button class="btn tonal sm mr-add" data-t="' + esc(s.title || "") + '" data-a="' + esc(s.artist || "") + '"' +
+      ' onclick="importManualLyrics(this.dataset.t, this.dataset.a)">补歌词…</button></div>'
     ).join("");
   }
   if (m) m.classList.add("on");
@@ -4975,7 +5097,7 @@ function renderAccounts() {
         const cc = ST.client_cookie || {};
         const ck = cc.found
           ? '复用本机网易云音乐 PC 客户端的登录态（扫码被风控时用）'
-          : '没检测到本机网易云音乐 PC 客户端的数据目录（装好并登录客户端后，点「刷新」或重开面板即可用；也可以直接扫码登录）';
+          : '没检测到本机网易云音乐 PC 客户端';
         h += '<button class="btn tonal sm" onclick="clientLogin(\'netease\')" title="' + esc(ck) + '"' +
              (cc.found === false ? ' style="opacity:.55"' : '') + '>复用本机客户端</button>';
       }
@@ -5056,6 +5178,7 @@ async function startLogin(p, mode) {
     $("#qr-switch").style.display = "none";
     const rf0 = $("#qr-refresh"); if (rf0) rf0.style.display = "none";
     const qc0 = $("#qr-client"); if (qc0) qc0.style.display = "none";
+    const qb0 = $("#qr-browser"); if (qb0) qb0.style.display = "none";
     $("#qr-img").style.display = "none"; $("#qr-noimg").classList.add("hide");
     $("#qr-url").textContent = ""; $("#qr-status").textContent = "选择扫码方式";
     return;
@@ -5066,11 +5189,12 @@ async function startLogin(p, mode) {
   LOGIN = null; LOGIN_MODE = mode || "";
   $("#qr-modal").classList.add("on");
   $("#qr-choose").style.display = "none";
-  $("#qr-title").textContent = "扫码登录 · " + ((ST && ST.providers || []).find(x => x.id === p) || {}).name + (p === "qq" ? "（" + qqModeLabel(mode) + "）" : "");
+  $("#qr-title").textContent = (mode === "browser" ? "浏览器登录 · " : "扫码登录 · ") + ((ST && ST.providers || []).find(x => x.id === p) || {}).name + (p === "qq" ? "（" + qqModeLabel(mode) + "）" : "");
   $("#qr-img").style.display = "none"; $("#qr-noimg").classList.add("hide");
-  $("#qr-url").textContent = ""; $("#qr-status").textContent = "正在获取二维码…";
+  $("#qr-url").textContent = ""; $("#qr-status").textContent = mode === "browser" ? "正在打开浏览器窗口…" : "正在获取二维码…";
   const rf = $("#qr-refresh"); if (rf) rf.style.display = "none";
   const qc = $("#qr-client"); if (qc) qc.style.display = "none";
+  const qb = $("#qr-browser"); if (qb) qb.style.display = "none";
   const sw = $("#qr-switch");
   if (sw) {
     sw.style.display = (p === "qq") ? "flex" : "none";
@@ -5117,6 +5241,8 @@ async function pollLogin() {
   if (rf) rf.style.display = (st.done && st.status !== "success" && st.status !== "stopped") ? "" : "none";
   const qc = $("#qr-client");
   if (qc) qc.style.display = (st.done && st.status !== "success" && st.status !== "stopped" && st.provider === "netease") ? "" : "none";
+  const qb = $("#qr-browser");
+  if (qb) qb.style.display = (st.provider === "netease" && st.status !== "success" && !(st.running && st.mode === "browser")) ? "" : "none";
   if (st.done) {
     clearInterval(LOGIN_POLL); LOGIN_POLL = null;
     if (st.status === "success") {
@@ -5216,7 +5342,7 @@ function renderOverview() {
   if (job.name) {
     if (job.running) { if (jt) jt.textContent = "正在运行：" + job.name; if (js) js.textContent = "进度可在左侧「任务输出」里看，完成后这里会更新"; }
     else { if (jt) jt.textContent = "上次任务：" + job.name + (job.code === 0 ? " · 成功" : " · 失败（退出码 " + job.code + "）"); if (js) js.textContent = "完整输出可在左侧「任务输出」里看"; }
-  } else { if (jt) jt.textContent = "还没有运行过任务"; if (js) js.textContent = "一键安装 / 更新、保存歌单、歌词预生成都会记在这里"; }
+  } else { if (jt) jt.textContent = "还没有运行过任务"; if (js) js.textContent = ""; }
 }
 
 /* ---- 歌单来源 ---- */
@@ -5247,7 +5373,7 @@ function renderPlSources(pfx) {
   for (const p of provs) {
     const acc = accs[p.id];
     h += '<button class="p-' + p.id + (p.id === view ? " on" : "") + '" onclick="switchPlView(\'' + p.id + '\',\'' + pfx + '\')"' +
-         ' title="' + esc(acc ? ("已登录：" + (acc.nickname || ("UID " + acc.uid))) : "还没登录，点这里切换后点「去登录」") + '">' +
+         ' title="' + esc(acc ? ("已登录：" + (acc.nickname || ("UID " + acc.uid))) : "还没登录") + '">' +
          '<span class="dot"></span>' + esc(p.name) +
          (p.id === cur ? '<span class="tagx">当前</span>' : '') +
          (acc ? '' : '<span class="tagx">未登录</span>') +
@@ -5388,7 +5514,7 @@ async function loadPlaylists(force, pfx) {
   applyPlFilter(pfx);
   const staleTip = PL._stale ? '；<span class="warn">另有 ' + PL._stale + ' 个之前选的歌单当前账号找不到（已标黄）</span>' : '';
   const swTip = (PL.provider !== (PL.current || curProv)) ? '；<span class="warn">保存后当前音源会切换为 ' + esc(PL.provider_name) + '</span>' : '';
-  e.status.innerHTML = esc("正在查看：" + PL.provider_name + "；共 " + (PL.playlists || []).length + " 个歌单（点「看歌」看歌单里有哪些歌）") + staleTip + swTip;
+  e.status.innerHTML = esc("正在查看：" + PL.provider_name + "；共 " + (PL.playlists || []).length + " 个歌单") + staleTip + swTip;
 }
 
 async function togglePlSongs(btn) {
@@ -5575,7 +5701,6 @@ function renderPoolSongs() {
     } else {
       box.innerHTML = '<div class="pool-empty">' +
         '<div class="pe-t">歌曲池是空的</div>' +
-        '<div class="pe-s">点「歌单来源」勾选歌单并保存，或者把歌直接拖进 music 文件夹。</div>' +
         '<div class="row"><button class="btn primary sm" onclick="openPlModal()">去歌单来源</button>' +
         '<button class="btn tonal sm" onclick="openDir(\'music\')">打开 music 文件夹</button></div>' +
         '</div>';
@@ -5936,7 +6061,7 @@ async function loadLyricsInfo() {
   }
   box.innerHTML = h;
   const note = $("#lyr-cache-note");
-  if (note) note.textContent = "歌词缓存（历史累计）：" + li.cache + " 首 —— 包含以前下载过、现在已经删掉的歌，不用管；游戏里只看上面的「有歌词」。";
+  if (note) note.textContent = "歌词缓存（历史累计）：" + li.cache + " 首";
   _refreshLyricsOk();
   loadMissingLyrics();
 }
@@ -6170,7 +6295,7 @@ function updateJobUI(j) {
   if (!ti || !sub) return;
   if (!has) {
     ti.textContent = "还没有运行过任务";
-    sub.textContent = "点「一键安装 / 更新」「启动游戏」或删歌等操作后，输出会显示在这里";
+    sub.textContent = "";
   } else if (j.running) {
     ti.textContent = j.name;
     sub.textContent = "运行中…（可以切到别的页面，完成后会提示）";

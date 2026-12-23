@@ -55,7 +55,7 @@ local PAUSE_STALL = 0.5         -- MISC::GET_GAME_TIMER 在墙钟上停走超过
 -- 歌词默认提前量（秒）：换歌时插件先开始出声，歌曲标签/probe 稍晚才认到，
 -- state.t 从认到那一刻才归零 → 整首歌会固定偏慢一点。所有歌统一提前 0.2s 抵消这段滞后；
 -- 轮盘打开时的 RT/LT（cfg.offset，±0.1s/档）仍是在这个基础上再微调。
-local LYRIC_LEAD = 0.3
+local LYRIC_LEAD = 0.25
 local LABEL_BUF_SIZE = 256      -- VISE::_GET_TEXT_LABEL 输出缓冲（最大 255 字节）
 local MAX_DT = 5.0              -- 单帧最多按这么多秒累加（防挂起后一次跳太远；卡顿不再吞时间）
 local KEY_REPEAT = 0.22         -- 按住 LT/RT 时每 0.22s 再调一档

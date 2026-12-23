@@ -30,7 +30,9 @@ import math
 import os
 import re
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 
@@ -453,6 +455,7 @@ def _attach_cross_timed(rows, timed):
 class LyricsCache:
     def __init__(self, path=CACHE_PATH):
         self.path = path
+        self._lock = threading.RLock()
         self.data = {}
         try:
             with open(path, "r", encoding="utf-8") as f:
@@ -507,18 +510,27 @@ class LyricsCache:
             self.save()
         return changed
 
+    def put(self, key, entry):
+        """写入一条缓存并落盘（写 + json.dump 都在锁里：并发线程不会撞到 dict 大小变化）。"""
+        with self._lock:
+            self.data[key] = entry
+            self.save()
+
     def save(self):
-        try:
-            tmp = _tmp_for(self.path)
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.data, f, ensure_ascii=False)
-            _replace_retry(tmp, self.path, attempts=10, delay=0.1)
-        except Exception:
+        # 并发抓歌词时多个线程都会落盘：同一把锁串行写，临时文件仍带 PID（同进程多线程共用，
+        # 写 temp 也在锁里，不会互相踩）
+        with self._lock:
             try:
-                if os.path.exists(tmp):
-                    os.remove(tmp)
+                tmp = _tmp_for(self.path)
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self.data, f, ensure_ascii=False)
+                _replace_retry(tmp, self.path, attempts=10, delay=0.1)
             except Exception:
-                pass
+                try:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                except Exception:
+                    pass
 
 
 def cache_key(artist, title, provider="netease"):
@@ -638,23 +650,31 @@ def _rank_candidates(songs, title, artist, dur=0.0):
     return [s for _, _, _, s in scored]
 
 
-_SOURCE_CACHE = {}
+# 并发抓歌词（2026-12-23）：以前单线程串行 + 全量重抓，533 首要 8 分半。
+# 现在每个工作线程各自持有一组 source 实例（requests.Session 不跨线程共用），
+# 缓存读写用 LyricsCache._lock 保护；线程数默认 6，可用环境变量 NR_LYRICS_WORKERS 覆盖。
+_SOURCE_LOCAL = threading.local()
+LYRICS_WORKERS = 6
 
 
 def _source_for_provider(provider):
-    """按音源拿一个 source 实例（公开接口匿名调用，不用登录；同一音源只建一个 Session）。
+    """按音源拿一个 source 实例（公开接口匿名调用，不用登录；同一线程同一音源只建一个 Session）。
 
     三家的歌词接口匿名都能调（酷狗 krcs/lyrics、QQ fcg_query_lyric、网易云 song/lyric）。
     """
-    if provider in _SOURCE_CACHE:
-        return _SOURCE_CACHE[provider]
+    cache = getattr(_SOURCE_LOCAL, "sources", None)
+    if cache is None:
+        cache = {}
+        _SOURCE_LOCAL.sources = cache
+    if provider in cache:
+        return cache[provider]
     src = None
     try:
         from nr.sources import get_source
         src = get_source(provider, "")
     except Exception:
         src = None
-    _SOURCE_CACHE[provider] = src
+    cache[provider] = src
     return src
 
 
@@ -910,8 +930,7 @@ def get_lyrics_ex(session, cache, title, artist, provider="netease", dur=0.0, al
         }
         if alt:
             entry["alt"] = alt
-        cache.data[key] = entry
-        cache.save()
+        cache.put(key, entry)
         return rows, alt, True
     return [], None, False
 
@@ -920,6 +939,92 @@ def get_lyrics(session, cache, title, artist, provider="netease", dur=0.0):
     """取歌词：命中「同音源 + 同时长 + 当前版本」的缓存直接用，否则按来源音源重新抓并写缓存。"""
     rows, _alt, _known = get_lyrics_ex(session, cache, title, artist, provider, dur, allow_alt=True)
     return rows
+
+
+# ---- 手动补歌词（2026-12-23）----
+# 面板「暂无歌词的歌曲」弹窗里点「补歌词…」导入的 .lrc 存在这里；
+# 也可以自己把 .lrc / .txt 丢进来，文件名用「歌名 - 歌手.lrc」或「歌名.lrc」。
+# 优先级最高：同一首歌有手动歌词时，不再走缓存 / 联网搜索，直接用文件里的时间轴。
+MANUAL_DIR = os.path.join(HERE, "lyrics_manual")
+MANUAL_EXTS = (".lrc", ".txt")
+_MANUAL_BAD = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
+
+
+def manual_filename(title, artist=""):
+    """手动歌词文件名：「歌名 - 歌手.lrc」（去掉 Windows 文件名非法字符）。"""
+    def clean(s):
+        s = _MANUAL_BAD.sub("_", str(s or "")).strip().strip(". ")
+        return s[:80].strip()
+    t = clean(title) or strip_id(title, artist)
+    a = clean(artist)
+    return "%s - %s.lrc" % (t, a) if a else "%s.lrc" % t
+
+
+def save_manual_lyrics(title, artist, text, manual_dir=None):
+    """保存一首歌的手动歌词（UTF-8 LRC 文本，要有 [mm:ss] 时间标签）。
+
+    成功返回 {"path", "name", "lines"}；解析不出时间轴抛 ValueError（人话给面板弹窗）。
+    """
+    title = str(title or "").strip()
+    artist = str(artist or "").strip()
+    if not title:
+        raise ValueError("缺少歌名，无法保存手动歌词")
+    text = str(text or "").replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
+    rows = parse_lrc(text, title, artist)
+    if not rows:
+        raise ValueError("没识别到歌词时间轴：请选带 [00:12.34] 时间标签的 LRC 歌词文件")
+    d = manual_dir or MANUAL_DIR
+    os.makedirs(d, exist_ok=True)
+    name = manual_filename(title, artist)
+    fp = os.path.join(d, name)
+    tmp = _tmp_for(fp)
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text.strip() + "\n")
+    _replace_retry(tmp, fp)
+    return {"path": fp, "name": name, "lines": len(rows)}
+
+
+def load_manual_lyrics(manual_dir=None):
+    """扫描手动歌词目录 → {规范化歌名: [(文件名里的歌手, rows), ...]}。"""
+    out = {}
+    d = manual_dir or MANUAL_DIR
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return out
+    for fn in names:
+        if os.path.splitext(fn)[1].lower() not in MANUAL_EXTS:
+            continue
+        title_f, artist_f = split_song_name(os.path.splitext(fn)[0])
+        try:
+            with open(os.path.join(d, fn), "r", encoding="utf-8-sig", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        rows = parse_lrc(text, title_f, artist_f)
+        if not rows:
+            continue
+        nt = _norm(title_f)
+        if nt:
+            out.setdefault(nt, []).append((artist_f, rows))
+    return out
+
+
+def match_manual_lyrics(index, title, artist):
+    """按歌名 + 歌手在手动歌词索引里找：歌手写了的要能对上（任一歌手相同 / 互相包含），
+    只有歌名（没写歌手）的文件作为兜底。找不到返回 None。"""
+    lst = (index or {}).get(_norm(title))
+    if not lst:
+        return None
+    na = _norm(artist)
+    if na:
+        for af, rows in lst:
+            if (af or "").strip() and _artist_match(artist, af):
+                return rows
+    for af, rows in lst:
+        if not (af or "").strip():
+            return rows
+    return None
 
 
 def make_session():
@@ -1456,9 +1561,12 @@ def render_now_png(script_dir, s):
     return _render_hint_png(script_dir, s, "正在播放：", "now")
 
 
-def pregen(runner_roots, quiet=False, refetch=None):
+def pregen(runner_roots, quiet=False, refetch=None, workers=None):
     """对每个 runner 生成 lyrics PNG + 歌词库索引/分片（netease_lyrics_index.luau + netease_lyrics_sNN.luau）。返回汇总 dict。
 
+    workers: 并发抓歌词的线程数（默认 NR_LYRICS_WORKERS 环境变量，否则 LYRICS_WORKERS=6；1 = 老的单线程）。
+             只有「缓存没命中要联网搜」的歌才耗时，缓存命中的歌并发下几乎瞬间完成；
+             逐首打印行改按「完成顺序」输出，序号仍是 [已完成/总数]。
     quiet=True 不逐首打印进度（但「未找到歌词 / 歌词来自其他版本 / 这次没放进歌词库」三张清单
     和 main 的最后一行汇总照常打印）。
     返回 dict 额外带每首结果：
@@ -1500,10 +1608,26 @@ def pregen(runner_roots, quiet=False, refetch=None):
     results = []
     items = sorted(all_keys.keys())
     n_items = len(items)
-    for i, (title, artist, provider) in enumerate(items, 1):
-        dur = all_keys[(title, artist, provider)]
-        rows, alt, known = get_lyrics_ex(session, cache, title, artist, provider, dur, allow_alt=True)
-        lyrics[(title, artist, provider)] = (rows, known, alt)
+    # 手动补的歌词优先级最高（不读缓存、不联网）
+    manual_idx = load_manual_lyrics()
+    manual_map = {}
+    for it in items:
+        mrows = match_manual_lyrics(manual_idx, it[0], it[1])
+        if mrows:
+            manual_map[it] = mrows
+    try:
+        n_workers = int(workers) if workers else int(os.environ.get("NR_LYRICS_WORKERS", "") or LYRICS_WORKERS)
+    except (TypeError, ValueError):
+        n_workers = LYRICS_WORKERS
+    n_workers = max(1, min(n_workers, 16))
+    done = [0]
+
+    def take(item, rows, alt, known):
+        """记录单首结果 + 打一行进度（只在主线程调用；序号 = 已完成首数/总数）。"""
+        nonlocal found
+        title, artist, provider = item
+        rows = rows or []
+        lyrics[item] = (rows, known, alt)
         if rows:
             found += 1
         if rows and alt:
@@ -1520,9 +1644,12 @@ def pregen(runner_roots, quiet=False, refetch=None):
         neff = _timed_effective(rows) if rows else 0
         results.append({"root": "", "title": title, "artist": artist, "provider": provider,
                         "state": state, "lines": len(rows), "neff": neff, "alt": alt})
+        done[0] += 1
         if not quiet:
             if rows:
                 msg = ("%d 行" % len(rows)) + (("，%d 行带句尾" % neff) if neff else "")
+                if item in manual_map:
+                    msg = "手动补歌词，" + msg
                 if alt:
                     d = alt.get("diff")
                     dtxt = ("时长差 %.0fs" % d) if (d is not None and d >= 0) else "时长未知"
@@ -1532,7 +1659,29 @@ def pregen(runner_roots, quiet=False, refetch=None):
             else:
                 msg = "无歌词（游戏里显示「暂无歌词」）" if known else "获取失败（下次重试）"
             print("[%3d/%d] %s | %s - %s : %s" % (
-                i, n_items, PROVIDER_LABEL.get(provider, provider or "?"), artist or "?", title, msg))
+                done[0], n_items, PROVIDER_LABEL.get(provider, provider or "?"), artist or "?", title, msg),
+                flush=True)
+
+    def work(item):
+        """抓一首（线程池里跑）：网络异常吞掉当「获取失败」，不让单个异常拖垮整批。"""
+        if item in manual_map:
+            return item, manual_map[item], None, True
+        title, artist, provider = item
+        dur = all_keys[item]
+        try:
+            rows, alt, known = get_lyrics_ex(session, cache, title, artist, provider, dur, allow_alt=True)
+        except Exception:
+            rows, alt, known = [], None, False
+        return item, rows, alt, known
+
+    if n_workers > 1 and n_items > 1:
+        with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="lyrics") as ex:
+            futs = [ex.submit(work, it) for it in items]
+            for fut in as_completed(futs):
+                take(*fut.result())
+    else:
+        for it in items:
+            take(*work(it))
 
     total_songs = 0
     with_lyrics = 0
@@ -1720,6 +1869,8 @@ def main():
                     help="不逐首打印；仍会打「未找到 / 其他版本」清单和最后一行汇总（给面板任务输出用）")
     ap.add_argument("--refetch", action="append", default=[], metavar="关键词",
                     help="强制重新抓取：按歌名/歌手关键词清缓存后重抓（可多次）；传 * 清空全部缓存")
+    ap.add_argument("--workers", type=int, default=0, metavar="N",
+                    help="并发抓歌词的线程数（默认 %d，也可用环境变量 NR_LYRICS_WORKERS；1 = 单线程）" % LYRICS_WORKERS)
     args = ap.parse_args()
 
     roots = [os.path.abspath(x.strip('"')) for x in args.runner if x.strip()]
@@ -1734,9 +1885,9 @@ def main():
         print("已有另一个歌词预生成在运行，本次跳过（等它写完歌词库即可）")
         return 0
     t0 = time.time()
-    res = pregen(roots, quiet=args.quiet, refetch=args.refetch)
+    res = pregen(roots, quiet=args.quiet, refetch=args.refetch, workers=args.workers or None)
     tail = format_summary(res, time.time() - t0)
-    print(tail if args.quiet else ("\n" + tail))
+    print(tail if args.quiet else ("\n" + tail), flush=True)
     return 0
 
 
