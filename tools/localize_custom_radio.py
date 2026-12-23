@@ -26,7 +26,7 @@ r"""GTA6 Custom Radio 插件补丁工具：菜单汉化 + 稳定性补丁（原�
  10. 歌曲进度条两端的 LT/RT 提示隐藏（fm::hud::triggers 两个实例化入口 ret）
  11. 恢复块 target 归零（需 radio.ini radio_clock=1；补丁 13 之后恢复块永远走「换下一首」，这条留作 length==0 兜底）
  12. （已撤销）取消恢复块「离开 >= 3 秒」门槛 —— 会导致换歌分支每轮循环重复进入、歌曲不停切换
- 13. 切到网易云电台时换一首新歌从头播：永远走「换下一首」分支（jb → NOP）+ 溢出量清零（shuffle=1 → 随机新歌）
+ 13. 切到云电台时换一首新歌从头播：永远走「换下一首」分支（jb → NOP）+ 溢出量清零（shuffle=1 → 随机新歌）
  14. 自行车/头盔电台兼容：5 处读取 g_custom_live 改为 g_custom_here（轮盘控制面板 / 标题 / B·X 切歌 / 轮盘音量 / 歌名进度条）
  15. 游戏内歌单点歌：worker 主循环钩子读 scripts\.data\netease_playlist.json 的 play_request，
      在 files_/order 里定位目标文件并设 order_pos + station_gen_++ → 播指定曲目（cave 复用 pause_row 函数体）
@@ -64,10 +64,10 @@ MAPPING = {
     "Remove link": "移除链接",
     "Retry link": "重试",
     "Built-in stations": "内置电台",
-    "Custom Radio": "网易云电台",
-    "Custom Radio Settings": "网易云电台设置",
-    "CUSTOM RADIO SETTINGS": "网易云电台设置",
-    "CUSTOM RADIO CONTROLS": "网易云电台控制",
+    "Custom Radio": "云电台",
+    "Custom Radio Settings": "云电台设置",
+    "CUSTOM RADIO SETTINGS": "云电台设置",
+    "CUSTOM RADIO CONTROLS": "云电台控制",
     "RADIO CONTROLS": "电台控制",
     "NOW PLAYING": "正在播放",
     "Now Playing": "正在播放",
@@ -221,13 +221,13 @@ MAPPING = {
     "Removed from Custom: ": "已移出电台: ",
     "Back on Custom: ": "回到电台: ",
     # ---- 说明（选项卡/滑块下的小字）----
-    "Adjust the volume of Custom Radio.": "调整网易云电台的音量。",
+    "Adjust the volume of Custom Radio.": "调整云电台的音量。",
     "Adjust the volume of built-in stations only.": "仅调整内置电台音量。",
     "Play local, YouTube and Plex songs in random order.": "随机播放本地、YouTube 和 Plex 歌曲。",
     "Spotify follows this setting if its player supports shuffle.": "Spotify 播放器支持时也会随机播放。",
     "Let songs continue when you tune away or move out of range.": "切台或离开范围时继续播放。",
     "Does not affect Spotify or live streams.": "不影响 Spotify 或直播流。",
-    "Pause Custom Radio when you switch to another app.": "切到其他应用时暂停网易云电台。",
+    "Pause Custom Radio when you switch to another app.": "切到其他应用时暂停云电台。",
     "Reduce volume differences between songs.": "减小歌曲之间的音量差异。",
     "Applies to local, YouTube and Plex music from the next track. Spotify uses its own volume settings.": "从下一首起对本地、YouTube、Plex 生效；Spotify 用自身设置。",
     "Choose Custom on the wheel, by shortcut, or when Radio Off is selected.": "选择在轮盘选台、快捷键或电台关闭时启用。",
@@ -241,9 +241,9 @@ MAPPING = {
     "Values closer to zero are louder. Takes effect on the next track.": "越接近 0 越响，下一首生效。",
     "Choose how to even out song volume.": "选择均衡歌曲音量的方式。",
     "Starts with the next track.": "从下一首开始生效。",
-    "Choose which cars and places can play Custom Radio.": "选择哪些车辆和场所有机会播放网易云电台。",
+    "Choose which cars and places can play Custom Radio.": "选择哪些车辆和场所有机会播放云电台。",
     "Off: Only you can tune in.": "关闭：仅你自己能收听。",
-    "Set how often cars and places choose Custom Radio.": "设置车辆和场所选择网易云电台的频率。",
+    "Set how often cars and places choose Custom Radio.": "设置车辆和场所选择云电台的频率。",
     "Does not change fixed stations or radios already playing.": "不影响固定电台或正在播放的电台。",
     "Removes stock songs from the copied station in own-player mode.": "自播放模式下屏蔽复制电台的原有歌曲。",
     "Gives Custom its own name and song text on the radio wheel.": "让电台在轮盘显示自己的名称和歌曲信息。",
@@ -256,13 +256,13 @@ MAPPING = {
     "Allows song information in the main label via the wheel text template.": "允许通过轮盘模板在主标签显示歌曲信息。",
     "Formats the main wheel label with station name, song or artist.": "用台名、歌名或歌手格式化轮盘主标签。",
     "Limits wheel track text length. Zero removes the limit.": "限制轮盘歌曲文字长度，0 为不限。",
-    "Turn Custom Radio on or off in a vehicle.": "在车内开关网易云电台。",
-    "Pause or resume playback while tuned to Custom Radio.": "收听网易云电台时暂停或继续。",
-    "Skip to the next song while tuned to Custom Radio.": "收听网易云电台时切到下一首。",
-    "Go back to the previous song while tuned to Custom Radio.": "收听网易云电台时切到上一首。",
-    "Raise the volume of Custom Radio by 5 points.": "将网易云电台音量调高 5。",
+    "Turn Custom Radio on or off in a vehicle.": "在车内开关云电台。",
+    "Pause or resume playback while tuned to Custom Radio.": "收听云电台时暂停或继续。",
+    "Skip to the next song while tuned to Custom Radio.": "收听云电台时切到下一首。",
+    "Go back to the previous song while tuned to Custom Radio.": "收听云电台时切到上一首。",
+    "Raise the volume of Custom Radio by 5 points.": "将云电台音量调高 5。",
     "Built-in stations are not affected.": "不影响内置电台。",
-    "Lower the volume of Custom Radio by 5 points.": "将网易云电台音量调低 5。",
+    "Lower the volume of Custom Radio by 5 points.": "将云电台音量调低 5。",
     "Turn shuffle on or off without changing your saved setting.": "显示或关闭屏幕歌词，不改保存的设置。",
     "Also works with Spotify if the player supports shuffle.": "Spotify 播放器支持时同样有效。",
     "Set how far a full trigger press skips through a song.": "设置一次满行程按键的快进幅度。",
@@ -286,7 +286,7 @@ MAPPING = {
     "Size of the progress bar's time labels, relative to screen height.": "进度条时间文字大小（屏幕高度比例）。",
     "Progress fill color: RRGGBB, or RRGGBBAA to include opacity.": "进度条填充色：RRGGBB 或 RRGGBBAA。",
     "Adjust the volume on the radio wheel or a speaker screen.": "在电台轮盘或扬声器界面调节音量。",
-    "Custom Radio and built-in stations keep separate volume levels.": "网易云电台与内置电台音量相互独立。",
+    "Custom Radio and built-in stations keep separate volume levels.": "云电台与内置电台音量相互独立。",
     "Show shortcuts on the radio wheel and speaker screens.": "在轮盘和扬声器界面显示快捷键。",
     "Only assigned controls are shown.": "仅显示已绑定的控件。",
     "Choose which controller icons to show.": "选择显示哪些手柄图标。",
@@ -310,13 +310,13 @@ MAPPING = {
     "Checks for a newer YouTube downloader when the game starts.": "游戏启动时检查新版 YouTube 下载器。",
     "Set how much disk space YouTube can use to save music.": "设置 YouTube 音乐占用的磁盘上限。",
     "Set to 0 to stop saving new downloads. Existing files are kept and playback continues.": "设为 0 停止保存新下载，已有文件保留。",
-    "Skip to the next song on the Custom Radio wheel or speaker screen.": "在网易云电台轮盘或扬声器界面切到下一首。",
-    "Play the previous song on the Custom Radio wheel or speaker screen.": "在网易云电台轮盘或扬声器界面切到上一首。",
+    "Skip to the next song on the Custom Radio wheel or speaker screen.": "在云电台轮盘或扬声器界面切到下一首。",
+    "Play the previous song on the Custom Radio wheel or speaker screen.": "在云电台轮盘或扬声器界面切到上一首。",
     "Switch to the next music source on the wheel or speaker screen.": "在轮盘或扬声器界面切到下一音源。",
     "Requires at least two sources on Custom Radio.": "需要至少两个音源。",
-    "Switch to the next music source on Custom Radio.": "在网易云电台切到下一音源。",
+    "Switch to the next music source on Custom Radio.": "在云电台切到下一音源。",
     "Requires at least two music sources.": "需要至少两个音源。",
-    "Switch to the previous music source on Custom Radio.": "在网易云电台切到上一音源。",
+    "Switch to the previous music source on Custom Radio.": "在云电台切到上一音源。",
     "Add Spotify to your music sources.": "将 Spotify 添加到音源。",
     "If Spotify is selected, turning it off switches to another source.": "选中 Spotify 时关闭会切到其他音源。",
     "Automatic tries the desktop app first, then an open web player.": "自动模式先试桌面端，再试网页端。",
@@ -352,7 +352,7 @@ MAPPING = {
     'Turn on "Even out song volume" in Playback.': "请在播放页开启“均衡歌曲音量”。",
     "Turn on Spotify in Sources.": "请在音源页开启 Spotify。",
     "Set Player to Automatic or Desktop app.": "将播放器设为自动或桌面端。",
-    "Custom Radio already plays when the car radio is off.": "车内电台关闭时网易云电台已可播放。",
+    "Custom Radio already plays when the car radio is off.": "车内电台关闭时云电台已可播放。",
     "Game audio is starting. Reopen Settings in a moment.": "游戏音频启动中，请稍后重开设置。",
     "Only available when music plays through the game.": "仅当音乐经游戏播放时可用。",
     "Set the genre filter to Any taste first.": "请先将风格过滤设为不限。",
@@ -448,12 +448,12 @@ MAPPING = {
     "Local Music added to Custom": "本地音乐已加入电台",
     "MISSING, hook turned off": "缺失，Hook 已关闭",
     "Custom plays from a radio near you": "由附近电台播放",
-    "Custom Radio idle: incomplete Frontier script host. Repair the runner before using the radio.": "网易云电台待机：脚本宿主不完整，请修复 runner。",
-    "Custom Radio idle: integrated host requires its plugins folder and built-in radio off.": "网易云电台待机：集成宿主需要 plugins 目录并关闭内置电台。",
-    "Pick Custom on the radio wheel in a vehicle.": "在车内电台轮盘选择网易云电台。",
-    "Set the radio wheel to OFF in a vehicle to hear Custom.": "车内将电台轮盘设为 OFF 可听网易云电台。",
+    "Custom Radio idle: incomplete Frontier script host. Repair the runner before using the radio.": "云电台待机：脚本宿主不完整，请修复 runner。",
+    "Custom Radio idle: integrated host requires its plugins folder and built-in radio off.": "云电台待机：集成宿主需要 plugins 目录并关闭内置电台。",
+    "Pick Custom on the radio wheel in a vehicle.": "在车内电台轮盘选择云电台。",
+    "Set the radio wheel to OFF in a vehicle to hear Custom.": "车内将电台轮盘设为 OFF 可听云电台。",
     "In a vehicle use your assigned toggle.": "在车内使用已绑定的开关。",
-    "Hotkey mode: assign Toggle Custom Radio in Settings first.": "热键模式：请先在设置绑定“开关网易云电台”。",
+    "Hotkey mode: assign Toggle Custom Radio in Settings first.": "热键模式：请先在设置绑定“开关云电台”。",
     "This link is no longer in your list.": "该链接已不在列表中。",
     "Only failed links need to be retried.": "只需重试失败的链接。",
     "Remove an unused source and restart the game.": "移除不用的音源并重启游戏。",
@@ -488,7 +488,7 @@ MAPPING.update({
     "Reading the new link in youtube.txt...": "正在读取 youtube.txt 新链接...",
     "Link added. Checking it now.": "已加链接，正在检查。",
     "Music folder not found.": "未找到音乐目录",
-    "Set the radio wheel to OFF in a vehicle to hear Custom.": "车内把电台轮盘设为 OFF可听网易云电台。",
+    "Set the radio wheel to OFF in a vehicle to hear Custom.": "车内把电台轮盘设为 OFF可听云电台。",
     "Hotkey mode: assign Toggle Custom Radio in Settings first.": "热键模式：请先在设置绑定“开关网易电台”。",
     "Updated yt-dlp": "yt-dlp已更新",
     # 多段落长串 + 带前导换行的前缀串（整串匹配）
@@ -511,7 +511,7 @@ MAPPING.update({
     "The clock runs even with the radio off. Pausing stops it.\n\nDoes not affect Spotify or live streams.": "电台关闭时时钟仍会走，暂停则停止。\n\n不影响 Spotify 或直播流。",
     "Per track: Adjust each song separately.\nPer album: Keep the volume differences on an album. If album data is missing, use Per track.\n\nStarts with the next track.": "每首：分别调整每首歌。\n按专辑：保留专辑内音量差异，缺专辑信息时按每首处理。\n\n从下一首开始生效。",
     "Any taste: Set the chance below.\nGenre: Only matching cars and places can tune in.\nOff: Only you can tune in.": "不限：下方设几率。\n风格：仅匹配的车辆场所可听。\n关闭：仅你能听。",
-    "At 10%, about 1 in 10 station choices will be Custom Radio.\n\nDoes not change fixed stations or radios already playing.": "10% 时约每 10 个电台选择中有 1 个网易云电台。\n\n不影响固定电台或正在播放的电台。",
+    "At 10%, about 1 in 10 station choices will be Custom Radio.\n\nDoes not change fixed stations or radios already playing.": "10% 时约每 10 个电台选择中有 1 个云电台。\n\n不影响固定电台或正在播放的电台。",
     "On the radio wheel or speaker screen, release both triggers first. A light press skips one second. Hold to repeat.\n\nNot available for live streams.": "在轮盘或扬声器界面，先松开两个扳机。轻按跳 1 秒，按住连发。\n\n直播流不可用。",
     "On radio changes: When you turn on the radio, switch stations or sources, or skip a song.\nEvery song: Also when a new song starts on Custom Radio.": "换台时：打开电台、换台/换音源或切歌时显示。\n每首歌：新歌开始时也显示。",
     "Lower the limit to clear unused files.\n\nSet to 0 to stop saving new downloads. Existing files are kept and playback continues.": "调低上限以清理未用文件。\n\n设为 0 停止保存新下载，已有文件保留。",
@@ -627,7 +627,7 @@ def apply_all(data):
                 b"\xe9" + ((main_va + 8) - (cave_va + 16)).to_bytes(4, "little", signed=True))
         new[co:co + 16] = body
         fresh_fixed = True
-    # 撤掉暂停菜单里的「网易云电台设置」入口（方案 B）：
+    # 撤掉暂停菜单里的「云电台设置」入口（方案 B）：
     # fm::pause_row::install()（VA 0x7aad0 -> file 0x79ed0，唯一调用点 VA 0x78410）
     # 是插件接管原生设置页 + 向 VISE 暂停菜单注册行的入口。入口直接 ret 后，
     # 插件不再碰游戏设置 UI，「设置」恢复原样；电台参数改用 radio.ini 调整。
@@ -647,7 +647,7 @@ def apply_all(data):
     if bytes(new[SHUF_OFF - 2:SHUF_OFF + 4]) == b"\x84\xdb\x74\x3a\x80\x3d" and new[SHUF_OFF] == 0x74:
         new[SHUF_OFF] = 0xEB
         shuffle_disabled = True
-    # 禁用「电台时钟」续播（切回网易云电台时歌曲从头播，歌词才能从 0 对上）：
+    # 禁用「电台时钟」续播（切回云电台时歌曲从头播，歌词才能从 0 对上）：
     # radio_engine.cpp worker() 里 `if (clock_skip_s > 0 && !is_stream(st)) { ...src->seek(clock_skip_s)... }`
     # 编译为 VA 0x18009063c `comisd xmm9, xmm12` + VA 0x180090641 `0F 86 rel32`(jbe 0x180090825)。
     # 把 jbe 改成 jmp（同目标），该块永不执行 → 首次打开 / 从别的电台切回来都从 0 开始播。
@@ -677,14 +677,14 @@ def apply_all(data):
         if bytes(new[off:off + 3]) == b"\x48\x8b\xc4":
             new[off] = 0xC3
             trig_disabled += 1
-    # 补丁 11：切到网易云电台（含切走再切回）时歌曲从头播。
+    # 补丁 11：切到云电台（含切走再切回）时歌曲从头播。
     #   radio_engine.cpp worker() 的恢复块：
     #     if (!was_playing && away_s >= 3.0 && clock_on_ && src && src->rate && !is_stream(...)) {
     #         const double adv = away_s; away_s = 0;
     #         const uint64_t target = played + (uint64_t)(adv * src->rate);   // ← 改成 0
     #         ... if (src->seek(target)) { played = target; np_pos_ = played; ... } }
     #   编译为 VA 0x180090bf5 `4D 03 F0`(add r14, r8；r14=target)。改成 `45 31 F6`(xor r14d,r14d)
-    #   → target=0 → src->seek(0)、played=0 → 回到网易云电台时歌曲从头播（需 radio.ini radio_clock=1）。
+    #   → target=0 → src->seek(0)、played=0 → 回到云电台时歌曲从头播（需 radio.ini radio_clock=1）。
     #   歌词脚本在 probe 认到歌曲标签 id 变化（换歌）时把 t 归零，两边一起从 0 开始。
     RESUME_OFF = 0x8FFF5   # VA 0x180090bf5
     resume_restart = False
@@ -694,11 +694,11 @@ def apply_all(data):
     # 补丁 12（已撤销）：**必须保留插件原本的「离开 >= 3 秒」门槛**（VA 0x180090b33 的 jb）。
     #   踩过的坑：把这条 jb 改成 NOP 之后，换歌分支（补丁 13）每轮 worker 循环都会被重新进入
     #   —— 换歌路径不会把 was_playing 置 1，只会把 away_s 清零；门槛没了就等于「只要没在播就再换一首」，
-    #   实测切到网易云电台后歌曲不停切换（vise.log 刷 custom-radio: next track）。
+    #   实测切到云电台后歌曲不停切换（vise.log 刷 custom-radio: next track）。
     #   恢复门槛后：换完歌 away_s=0 < 3.0 → 走 0x180090cdb（away_s 清零、was_playing=1）→ 不会重复进入。
     #   代价：切走不足 3 秒再切回来时插件不换歌（歌曲原地继续），符合插件原生行为。
     #
-    # 补丁 13：切到网易云电台时**换一首新歌从头播**（而不是把当前这首歌从头重播）。
+    # 补丁 13：切到云电台时**换一首新歌从头播**（而不是把当前这首歌从头重播）。
     #   恢复块原本：target < length → seek(target)；target >= length（离开期间歌会播完）→ 走「换下一首」
     #   并按溢出秒数 seek 进新歌。补丁 11 把 target 归零后永远走 seek(0)（同一首从头播）。
     #   现在改成永远走「换下一首」分支，并把溢出量清零 → 换歌 + 从 0 开始：
@@ -720,9 +720,9 @@ def apply_all(data):
         new[OVERFLOW_OFF:OVERFLOW_OFF + 4] = b"\x45\x0f\x57\xc9"
         new[OVERFLOW_OFF + 4:OVERFLOW_OFF + 9] = b"\x90" * 5
         next_on_resume = True
-    # 补丁 14：自行车 / 头盔电台也按「网易云电台正在播」处理（面板 / B·X 切歌 / 轮盘音量 / 进度条）。
-    #   现象（2026-12-17 实机）：骑自行车戴上头盔，轮盘选「网易云电台」歌在播、歌词正常，但
-    #     ① 左下控制面板只有「音量加 / 音量减」（标题是「电台控制」而不是「网易云电台控制」）；
+    # 补丁 14：自行车 / 头盔电台也按「云电台正在播」处理（面板 / B·X 切歌 / 轮盘音量 / 进度条）。
+    #   现象（2026-12-17 实机）：骑自行车戴上头盔，轮盘选「云电台」歌在播、歌词正常，但
+    #     ① 左下控制面板只有「音量加 / 音量减」（标题是「电台控制」而不是「云电台控制」）；
     #     ② 轮盘里 B/X 切不了歌；③ 轮盘音量键调的是游戏电台音量（日志 built-in volume）而不是网易云音量；
     #     ④ 歌名下方的进度条不显示。
     #   根因（对照官方 v1.7.3 源码 src/plugin.cpp）：
@@ -733,7 +733,7 @@ def apply_all(data):
     #     （heard = 游戏音频里确实听到 Custom，game_audio_custom_heard）在自行车上是 true（歌照播、歌词照出）。
     #   修法：把 5 处对 g_custom_live 的读取改成读 g_custom_here（只改 RIP 相对位移，指令长度不变）：
     #     VA 0x180066a7c  movzx edx, byte [g_custom_live] → controls_list 的 in_car_custom 参数
-    #     VA 0x180066b8b  movzx eax, byte [g_custom_live] → 面板标题（网易云电台控制 / 电台控制）
+    #     VA 0x180066b8b  movzx eax, byte [g_custom_live] → 面板标题（云电台控制 / 电台控制）
     #     VA 0x180064ea2  cmp   byte [g_custom_live], dl  → 轮盘 B/X 切歌门控 wheel = wheel_open && g_custom_live
     #     VA 0x1800665a5  movzx ecx, byte [g_custom_live] → 轮盘音量调 Custom 还是游戏电台（volume_saves.adjust）
     #     VA 0x180066606  movzx ecx, byte [g_custom_live] → 歌名进度条 show = song_bar && g_custom_live && wheel_visible
@@ -879,7 +879,7 @@ def apply_all(data):
     print("  电台时钟续播禁用补丁: %s" % ("已禁用（切回改由补丁 11/13 接管：换新歌从头播）" if clock_disabled else "未应用（字节不匹配/插件版本可能已变）"))
     print("  快进快退禁用补丁: %s" % ("已禁用 seek_by（LT/RT 与键盘 O/U 不再快进快退；LT/RT 改归歌词速度微调）" if seek_disabled else "未应用（字节不匹配/插件版本可能已变）"))
     print("  进度条 LT/RT 提示隐藏: %d/2 处" % trig_disabled)
-    print("  切到网易云电台从头播补丁: %s" % ("已应用（恢复块 target 归零；需 radio_clock=1）" if resume_restart else "未应用（字节不匹配/插件版本可能已变）"))
+    print("  切到云电台从头播补丁: %s" % ("已应用（恢复块 target 归零；需 radio_clock=1）" if resume_restart else "未应用（字节不匹配/插件版本可能已变）"))
     print("  切到网易云换新歌从头播补丁: %s" % ("已应用（永远走换下一首分支 + 溢出量清零；shuffle=1 → 随机新歌）" if next_on_resume else "未应用（字节不匹配/插件版本可能已变）"))
     print("  自行车/头盔电台兼容补丁: %d/5 处（轮盘面板/B·X 切歌/轮盘音量/进度条 改用 g_custom_here）" % bike_fixed)
     print("  选歌钩子补丁: %s" % ("已应用（钩子A 读 play_request → 钩子B 设 order_pos 播指定曲目；cave=pause_row/triggers 函数体）" if pick_patched else "未应用（字节不匹配/插件版本可能已变）"))

@@ -1,5 +1,5 @@
 --!nonstrict
--- 网易云电台歌词 HUD v3（离线版：不需要后台服务）
+-- 云电台歌词 HUD v3（离线版：不需要后台服务）
 --
 -- 显示：VISE overlay（ImGui）自绘，固定在屏幕右下角：
 --   当前句 = 大字（白字黑边底图，已唱过的部分用 GTA6 粉从左到右扫过，卡拉OK进度），
@@ -12,7 +12,7 @@
 --   按「歌手 - 歌名」查 scripts/lib/netease_lyrics_index.luau（索引）+ netease_lyrics_sNN.luau（分片，按需 require）；
 --   歌名一变就重置计时，用 vise.time.clock()（墙钟/单调时钟，1:1 真实时间）画进度（不依赖任何后台进程）。
 --   进度同步：快进/快退已整体禁用（asi 补丁 seek_by 入口 ret），歌曲不会再被拖动；
---   **切到网易云电台（离开 >= 3 秒）时插件会随机换一首新歌从头播**（asi 补丁 13：恢复块永远走
+--   **切到云电台（离开 >= 3 秒）时插件会随机换一首新歌从头播**（asi 补丁 13：恢复块永远走
 --   「换下一首」分支 + 溢出量清零；radio.ini shuffle=1 时选歌前重新洗牌）。
 --   歌词不靠「切回那一刻」归零，而是靠 probe 认到的歌曲标签 id：id 变了 = 换了新歌 → t 归零；
 --   id 没变 = 切走不足 3 秒、插件没换歌 → 保持 t（⚠ 不能在切回时无条件归零，否则会与歌曲错位）。
@@ -42,7 +42,7 @@
 -- 长度：单行歌词最长不超过屏宽的 MAX_LINE_FRAC（超出的行自动缩小到刚好放下），避免长句铺满屏幕。
 -- 数据：scripts/lib/netease_lyrics_index.luau + netease_lyrics_sNN.luau 由 tools/lyrics_pregen.py 预生成（全部歌曲的时间轴 +
 --   每行宽度 + 分页 + 查表索引），换歌/换歌单后重新运行预生成（05-预生成歌词.bat / 同步歌单时自动跑）。
--- 开关：当前电台是「网易云电台」（hash 0xF60CF1EA）**且电台轮盘打开时**（按住十字键左 / 键盘左方向键）
+-- 开关：当前电台是「云电台」（hash 0xF60CF1EA）**且电台轮盘打开时**（按住十字键左 / 键盘左方向键）
 --       按手柄 Y 或键盘 INSERT 打开/关闭；状态存 vise.storage 的 lyrics_on（默认开，跨会话记住）。
 --       ⚠ 必须要求轮盘打开：手柄 Y 在游戏里是通用键（上下车等），不判轮盘会在正常游玩时误触。
 --       INSERT 走 vise.input.just_pressed（VISE 键盘轮询，支持 "INSERT"/"INS" 友好名）。
@@ -157,7 +157,7 @@ local state = {
     key = nil,          -- 当前歌曲键（"歌手 - 歌名"，没有歌手就是歌名）
     entry = nil,        -- 库里对应的条目（lines / pages / nol）
     entry_idx = 0,
-    t = 0.0,            -- 当前歌曲已播放秒数（换歌 / 切回网易云电台时清零，按真实时间累加）
+    t = 0.0,            -- 当前歌曲已播放秒数（换歌 / 切回云电台时清零，按真实时间累加）
     probe = PROBE_INTERVAL,
     label_id = nil,     -- 当前歌曲文字标签 id（9900000+n）
     label_saved = nil,  -- 上次写进 vise.storage 的标签 id
@@ -167,7 +167,7 @@ local state = {
     gt = nil,           -- 上一帧 MISC::GET_GAME_TIMER（只用来判断暂停）
     gt_at = nil,        -- 游戏时钟最后一次变化时的墙钟时间（vise.time.clock）
     paused = false,     -- 游戏暂停（暂停菜单/加载）：冻结歌词时间
-    away_s = 0.0,       -- 不在网易云电台且游戏未暂停的累计秒数
+    away_s = 0.0,       -- 不在云电台且游戏未暂停的累计秒数
     pending_away = 0.0, -- 切回时还没确认「是不是同一首歌」：离开秒数先挂起，probe 确认后补进 t 或随换歌清零
     font_dir = 0,       -- LT/RT 当前按住方向（-1 减慢 / +1 加快 / 0 无）
     font_at = 0.0,      -- 上次调 LT/RT 的时间（按住时按 KEY_REPEAT 重复）
@@ -593,9 +593,9 @@ local function probe_song()
             state.scan_idx = 0
         end
     end
-    -- 2) 固定先扫 0..SONG_HEAD_SCAN-1：网易云电台刚就绪时插件把歌曲标签设成 9900000+n（n 从 0 起），
+    -- 2) 固定先扫 0..SONG_HEAD_SCAN-1：云电台刚就绪时插件把歌曲标签设成 9900000+n（n 从 0 起），
     --    这样第一次探测就能命中。之前只有线性扫描指针——刚打开电台时标签还没写，指针空扫越过 0，
-    --    等标签创建后要绕一整圈 10000 个 id（≈23 秒）才扫回 0，表现为「刚开网易云电台按 Y 没反应、
+    --    等标签创建后要绕一整圈 10000 个 id（≈23 秒）才扫回 0，表现为「刚开云电台按 Y 没反应、
     --    切好几首歌后才有歌词」。
     if found_id == nil then
         for idx = 0, SONG_HEAD_SCAN - 1 do
@@ -637,7 +637,7 @@ local function probe_song()
     end
     local key = (artist ~= "" and (artist .. " - " .. title)) or title
     if key == state.key then
-        -- 同一首歌：刚切回网易云电台（离开 <3 秒、插件没换歌，歌曲原地继续）→ 把离开秒数补进 t。
+        -- 同一首歌：刚切回云电台（离开 <3 秒、插件没换歌，歌曲原地继续）→ 把离开秒数补进 t。
         -- 插件 radio_clock=1：离开期间歌曲仍在「走」（位置照样前进），脚本切走时冻结了 t
         -- → 不补的话歌词会比歌慢「离开的秒数」（切回越快越明显）。
         local pend = state.pending_away or 0.0
@@ -648,9 +648,9 @@ local function probe_song()
         end
         return
     end
-    -- 换歌判定用「标签 id」（9900000+n）：id 变了 = 插件换了新歌（切到网易云电台时会换一首新歌从头播）→ t 归零；
+    -- 换歌判定用「标签 id」（9900000+n）：id 变了 = 插件换了新歌（切到云电台时会换一首新歌从头播）→ t 归零；
     -- id 没变 = 还是同一首歌（脚本热重载后重新识别、或切走不足 3 秒插件没换歌）→ 保持 t 不动。
-    -- 切回网易云电台时 on_tick 不再动 t，一切以「插件有没有真的换歌」为准。
+    -- 切回云电台时 on_tick 不再动 t，一切以「插件有没有真的换歌」为准。
     local same_song = (state.song_label ~= nil and found_id == state.song_label)
     state.key = key
     state.song_label = found_id
@@ -705,12 +705,12 @@ vise.on_tick(function(dt)
         dt_real = MAX_DT
     end
 
-    -- 电台切换检测：切到网易云电台时插件会换一首新歌从头播（asi 补丁 13；需离开 >= 3 秒才触发，
+    -- 电台切换检测：切到云电台时插件会换一首新歌从头播（asi 补丁 13；需离开 >= 3 秒才触发，
     -- 门槛是插件原生的，不能去掉——去掉后换歌分支每轮循环重复进入，歌曲会不停切换）。
     -- ⚠ 这里**不要**直接把 t 归零：到底换没换歌以 probe 认到的歌曲标签 id 为准
     --   （id 变了 = 新歌从头播 → probe 里归零；id 没变 = 切走不足 3 秒、歌曲原地继续 →
     --     plugin radio_clock=1 期间歌照走，probe 认到同一首后 t += away，否则歌词偏慢）。
-    -- 不在网易云电台时冻结计时并累计 away 秒。
+    -- 不在云电台时冻结计时并累计 away 秒。
     local on_custom_now = station_hash() == CUSTOM_HASH
     if on_custom_now and not state.on_custom then
         local away = state.away_s or 0.0
@@ -746,7 +746,7 @@ vise.on_tick(function(dt)
         end
     end
 
-    -- 开关歌词：手柄 Y 或键盘 INSERT —— **必须电台轮盘打开时**（网易云电台 + 按住十字键左）。
+    -- 开关歌词：手柄 Y 或键盘 INSERT —— **必须电台轮盘打开时**（云电台 + 按住十字键左）。
     --   ⚠ 不能只看 state.on_custom：手柄 Y 在游戏里是通用键（上下车等），不打开电台界面也会按到，
     --     以前不判轮盘 → 开车门/上下车时顺手把歌词关了。现在和 LT/RT 微调一样只在轮盘打开时响应。
     -- 状态交给设置模块，设置页里的「显示歌词」开关同步。
@@ -793,7 +793,7 @@ vise.on_tick(function(dt)
                 state.back_fired = false
             elseif not state.back_fired and (now - (state.back_at or now)) >= ADJUST_HOLD then
                 state.back_fired = true
-                -- 退出随时可以；进入必须「打开电台轮盘」（按住十字键左 / 左方向键）+ 网易云电台
+                -- 退出随时可以；进入必须「打开电台轮盘」（按住十字键左 / 左方向键）+ 云电台
                 local allow = state.adjust_on or (state.on_custom and wheel_open())
                 if allow then
                     state.adjust_on = not state.adjust_on
@@ -841,7 +841,7 @@ vise.on_tick(function(dt)
             log_op("adjust", "off (B)")
             pcall(vise.gameui.notice, "tip", "", "歌词调整结束", nil, 2)
         elseif not state.on_custom then
-            -- 电台关了 / 切走：调整模式自动退出（调节歌词只在网易云电台有效）
+            -- 电台关了 / 切走：调整模式自动退出（调节歌词只在云电台有效）
             state.adjust_on = false
             state.adj_key = nil
             state.adj_stick_s = 0.0
@@ -919,7 +919,7 @@ vise.on_tick(function(dt)
     -- 歌词速度微调：呼出电台轮盘（按住十字键左）时 RT = 加快歌词、LT = 减慢歌词；
     -- 每档 ±cfg.OFFSET_STEP 秒，按住每 KEY_REPEAT 秒再调一档；
     -- 偏移量**只对当前这首歌有效**（不写 storage，换歌时 probe_song 会调 cfg.reset_offset 清零）。
-    -- 只在网易云电台 + 轮盘打开时生效（和左侧控制面板的「加快歌词 RT / 减慢歌词 LT」两行对应）。
+    -- 只在云电台 + 轮盘打开时生效（和左侧控制面板的「加快歌词 RT / 减慢歌词 LT」两行对应）。
     do
         local dir = 0
         if state.on_custom and not state.adjust_on and wheel_open() then
@@ -954,7 +954,7 @@ vise.on_tick(function(dt)
         pcall(cfg.tick)
     end
 
-    -- 只在网易云电台时探测当前歌曲。
+    -- 只在云电台时探测当前歌曲。
     -- ⚠ 每帧先快速看一眼「下一首」的标签（id+1）：换歌时插件会把标签写成 9900000+n+1，
     --   命中就立刻切歌，把识别延迟从「最多 0.15s」压到「最多 1 个 tick」——
     --   原来这 0.15s 就是「歌词整体偏慢」的固定来源（t 在认出歌的那一刻才归零，而音频已经开始放了）。
@@ -984,7 +984,7 @@ vise.on_tick(function(dt)
         state.probe = PROBE_INTERVAL
     end
 
-    -- 只在网易云电台且游戏未暂停时累加歌曲时间（切走时冻结）。
+    -- 只在云电台且游戏未暂停时累加歌曲时间（切走时冻结）。
     if not state.paused and state.on_custom then
         state.t = state.t + dt_real
     end
@@ -1313,7 +1313,7 @@ local function draw_lyrics()
     end
 end
 
--- 插件「网易云电台控制」面板（overlay 的 controls 卡片）几何，镜像 src/radio_hud.hpp 的 layout()：
+-- 插件「云电台控制」面板（overlay 的 controls 卡片）几何，镜像 src/radio_hud.hpp 的 layout()：
 --   ctl_px = max(12, round(0.02*sh))；em ≈ 1.24*ctl_px；pad = 0.75em；head_h ≈ 1.28*ctl_px*1.24；
 --   row = 1.78em；共 9 行（播放/暂停、下一首、上一首、加快歌词、减慢歌词、音量加、音量减、
 --   打开歌单、长按调整歌词）；面板底边 = 0.955*sh → 顶边 = 0.955*sh - panel_h。

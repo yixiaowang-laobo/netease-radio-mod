@@ -1,5 +1,5 @@
 --!nonstrict
--- 网易云电台歌词「位置 / 大小」设置模块（单独一个模块，供 netease_lyrics.luau require）。
+-- 云电台歌词「位置 / 大小」设置模块（单独一个模块，供 netease_lyrics.luau require）。
 --
 -- 负责：
 --   1. 歌词版式参数（字号缩放、右/下边距、显示开关）的读写与持久化（vise.storage）；

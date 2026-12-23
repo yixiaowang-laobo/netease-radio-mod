@@ -2430,6 +2430,145 @@ def test_clean_leftovers():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_tools_cleanup():
+    """工具页「一键清理」（2026-12-23 用户要求「工具里加个一键清理吧」）：扫描 + 清理 + 安全边界 + 前端入口。"""
+    import panel
+    tmp = tempfile.mkdtemp(prefix="nr_cln_")
+    old_env = os.environ.get("NR_ACCOUNTS_DIR")
+    os.environ["NR_ACCOUNTS_DIR"] = os.path.join(tmp, "appdata")
+    old_runners = panel._runners
+    old_tmpdir = panel.tempfile.gettempdir
+    old_here = panel.HERE
+    old_job = dict(panel.JOB)
+    old_job["lines"] = list(panel.JOB.get("lines") or [])
+    old_oplog = list(panel.OPLOG)
+    try:
+        runner = os.path.join(tmp, "runner")
+        rm = os.path.join(runner, "plugins", "gta6-custom-radio", "removed-music")
+        os.makedirs(os.path.join(rm, "tray-1"))
+        with open(os.path.join(rm, "tray-1", "a.mp3"), "wb") as f:
+            f.write(b"x" * 2048)
+        music = os.path.join(runner, "plugins", "gta6-custom-radio", "music")
+        os.makedirs(music)
+        with open(os.path.join(music, "keep.mp3"), "wb") as f:
+            f.write(b"y" * 100)
+        os.makedirs(os.path.join(runner, "profiles"))
+        with open(os.path.join(runner, "profiles", "p.json"), "w") as f:
+            f.write("{}")
+        os.makedirs(os.path.join(runner, ".mod_backup", "20261218-100609"))
+        with open(os.path.join(runner, ".mod_backup", "20261218-100609", "vise.ini"), "w") as f:
+            f.write("x")
+        os.makedirs(os.path.join(runner, "sdk"))
+        with open(os.path.join(runner, "sdk", "a.h"), "w") as f:
+            f.write("x")
+        os.makedirs(os.path.join(runner, "scripts", "examples"))
+        with open(os.path.join(runner, "scripts", "examples", "e.luau"), "w") as f:
+            f.write("x")
+        os.makedirs(os.path.join(tmp, "appdata", "update_backup", "20261220-1"))
+        with open(os.path.join(tmp, "appdata", "update_backup", "20261220-1", "panel.py"), "w") as f:
+            f.write("x")
+        os.makedirs(os.path.join(tmp, "nr_update_cln"))
+        with open(os.path.join(tmp, "nr_update_cln", "z"), "w") as f:
+            f.write("x")
+        fake_tools = os.path.join(tmp, "tools")
+        os.makedirs(os.path.join(fake_tools, "__pycache__"))
+        os.makedirs(os.path.join(fake_tools, "nr", "__pycache__"))
+        with open(os.path.join(fake_tools, "__pycache__", "panel.pyc"), "wb") as f:
+            f.write(b"p" * 300)
+        with open(os.path.join(fake_tools, "nr", "__pycache__", "x.pyc"), "wb") as f:
+            f.write(b"q" * 100)
+        with open(os.path.join(fake_tools, "panel.py"), "w") as f:
+            f.write("# keep")
+        panel._runners = lambda: [runner]
+        panel.tempfile.gettempdir = lambda: tmp
+        panel.HERE = fake_tools
+        py_before = 400
+
+        # 任务运行中 / 正在更新：拒绝清理
+        panel.JOB["running"] = True
+        panel.JOB["name"] = "测试任务"
+        r0 = panel.api_cleanup({})
+        check("任务运行中拒绝一键清理", (r0.get("ok"), "测试任务" in (r0.get("error") or "")), (False, True))
+        panel.JOB["running"] = False
+        panel.JOB["name"] = ""
+
+        sc = panel._cleanup_scan()
+        ids = [x["id"] for x in sc["items"]]
+        check_true("扫描出 6 类残留（removed-music / .mod_backup / update_backup / 开发目录 / __pycache__ / 临时文件）",
+                   all(k in ids for k in ("removed_music", "mod_backup", "update_backup", "dev_leftovers", "pycache", "temp")),
+                   ids)
+        rm_item = next(x for x in sc["items"] if x["id"] == "removed_music")
+        check("扫描 removed-music 文件数 / 字节数", (rm_item["files"], rm_item["bytes"]), (1, 2048))
+        check_true("扫描结果不含内部路径（只给名称 / 说明 / 数量 / 大小）",
+                   all(set(x.keys()) == {"id", "name", "desc", "files", "bytes"} for x in sc["items"]))
+        check("total_bytes 等于各项之和", sc["total_bytes"], sum(x["bytes"] for x in sc["items"]))
+
+        # 路径守卫：越界、根本身、符号链接 / 联接点都拒绝
+        for bad, root in ((os.path.join(tmp, "outside"), runner), (runner, runner)):
+            try:
+                panel._cleanup_guard(bad, root)
+                check("守卫应拒绝 %s" % os.path.basename(bad), "no raise", "ValueError")
+            except ValueError:
+                check("守卫拒绝 %s" % os.path.basename(bad), "ValueError", "ValueError")
+
+        r = panel.api_cleanup({})
+        check("一键清理返回 ok", r.get("ok"), True)
+        check("一键清理无失败项", r.get("failed"), [])
+        check("一键清理释放字节数（6 项之和）", r.get("freed_bytes"), 2048 + 1 + 1 + 2 + 1 + py_before)
+        check_true("removed-music / .mod_backup / update_backup / sdk / scripts/examples / 临时文件都删掉",
+                   not os.path.exists(rm) and not os.path.exists(os.path.join(runner, ".mod_backup"))
+                   and not os.path.exists(os.path.join(tmp, "appdata", "update_backup"))
+                   and not os.path.exists(os.path.join(runner, "sdk"))
+                   and not os.path.exists(os.path.join(runner, "scripts", "examples"))
+                   and not os.path.exists(os.path.join(tmp, "nr_update_cln")))
+        check_true("__pycache__ 删掉但不删 py 源码",
+                   not os.path.exists(os.path.join(fake_tools, "__pycache__"))
+                   and not os.path.exists(os.path.join(fake_tools, "nr", "__pycache__"))
+                   and os.path.isfile(os.path.join(fake_tools, "panel.py")))
+        check_true("不动 music 歌曲与 profiles", os.path.isfile(os.path.join(music, "keep.mp3"))
+                   and os.path.isfile(os.path.join(runner, "profiles", "p.json")))
+        check("清理后再扫描为空", panel._cleanup_scan(), {"items": [], "total_files": 0, "total_bytes": 0})
+        r2 = panel.api_cleanup({})
+        check("二次清理没有可清理的也不报错", (r2.get("ok"), r2.get("removed"), r2.get("failed")), (True, [], []))
+
+        # 源码级：接口 / 弹窗 / 工具页入口 / 关闭方式
+        with open(os.path.join(HERE, "panel.py"), "r", encoding="utf-8") as f:
+            src = f.read()
+        check_true("工具页第三张卡「一键清理」（tile hact mint → openCleanup）",
+                   '<div class="tile hact mint">' in src and "onclick=\"openCleanup()\"" in src
+                   and 'id="tools-cln-sub"' in src and "#sub-tools .tiles{grid-template-columns:repeat(3,minmax(0,1fr))}" in src)
+        check_true("一键清理弹窗 HTML + 函数齐全",
+                   'id="cleanup-modal"' in src and 'id="cl-list"' in src and 'id="cl-ok"' in src
+                   and "function openCleanup()" in src and "function closeCleanup()" in src
+                   and "async function doCleanup()" in src and "function _clRows(" in src
+                   and "function _clRender(" in src and "function _fmtSize(" in src)
+        check_true("一键清理接口 /api/cleanup + api_state 带 cleanup",
+                   'path == "/api/cleanup"' in src and '"cleanup": _cleanup_scan()' in src
+                   and "def api_cleanup(" in src and "def _cleanup_scan()" in src and "def _cleanup_guard(" in src
+                   and "def _cleanup_size(" in src and "def _cleanup_is_link(" in src)
+        check_true("遮罩 / Esc 可关一键清理弹窗",
+                   'm.id === "cleanup-modal"' in src and '$("#cleanup-modal").classList.contains("on")' in src)
+        check_true("工具页副标 / 搜索索引提到一键清理",
+                   "安装、启动、清理" in src and "一键清理 清理 垃圾 缓存 备份" in src
+                   and "一键安装 / 更新、启动游戏、一键清理" in src)
+        plan_src = src[src.find("def _cleanup_plan("):src.find("# ---------------------------------------------------------------------- 自动更新")]
+        check_true("一键清理不碰 music / 歌词库 / 日志 / lyrics_cache（源码无这些删除目标）",
+                   "lyrics_cache" not in plan_src and '"music"' not in plan_src
+                   and "sync_radio.log" not in plan_src and "panel.log" not in plan_src)
+    finally:
+        panel._runners = old_runners
+        panel.tempfile.gettempdir = old_tmpdir
+        panel.HERE = old_here
+        panel.JOB.clear()
+        panel.JOB.update(old_job)
+        panel.OPLOG[:] = old_oplog
+        if old_env is None:
+            os.environ.pop("NR_ACCOUNTS_DIR", None)
+        else:
+            os.environ["NR_ACCOUNTS_DIR"] = old_env
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_panel_notice_and_brand():
     """概览公告入口 + 公告详情弹窗 + 品牌名统一「云电台」（面板 / 首页 / 玩家文档）。"""
     import panel
@@ -2439,9 +2578,10 @@ def test_panel_notice_and_brand():
     i_ov = src.find('id="tab-overview"')
     i_ov_end = src.find('id="tab-pool"', i_ov)
     ov = src[i_ov:i_ov_end] if 0 <= i_ov < i_ov_end else ""
-    check_true("概览页有公告入口卡（notice-entry → openNotice）",
-               'class="notice-entry"' in ov and 'onclick="openNotice()"' in ov
-               and "公告" in ov and "开源与免费声明" in ov)
+    check_true("概览页最近动态第二行是公告入口（mrow-btn → openNotice）",
+               'class="mrow mrow-btn" onclick="openNotice()"' in ov
+               and "公告" in ov and "开源与免费声明" in ov
+               and 'class="notice-entry"' not in src and "notice-entry" not in src)
     check_true("公告详情弹窗齐全（渐变横幅 + 标题 + 公告标签 + 正文 + 打开/关闭）",
                'id="notice-modal"' in src and 'class="n-banner"' in src
                and 'class="n-title">开源与免费声明' in src and 'class="n-tag">公告' in src
@@ -2455,9 +2595,10 @@ def test_panel_notice_and_brand():
     check_true("公告弹窗只留「打开」(→support) +「关闭」，无「支持作者」按钮与爱发电支持句",
                'onclick="openExt(\'support\')"' in nm and 'onclick="closeNotice()">关闭' in nm
                and "支持作者（爱发电）" not in nm and "作者靠爱发电接受自愿支持" not in nm)
-    check_true("概览页概览区只放公告横条（无补完歌提示卡）",
-               "class=\"notice-entry\"" in ov and "开源与免费声明" in ov
-               and "class=\"card tipcard\"" not in ov and "补完歌不用退游戏" not in ov)
+    check_true("概览页公告并入最近动态行（无单独公告条、无补完歌提示卡）",
+               "开源与免费声明" in ov and 'onclick="openNotice()"' in ov
+               and "class=\"card tipcard\"" not in ov and "补完歌不用退游戏" not in ov
+               and "tipcard" not in src and "notice-ico" not in src)
     # 帮助与说明弹窗已删除「支持作者」条目
     i_h = src.find('id="help-modal"')
     i_h_end = src.find('id="logs-modal"', i_h)
@@ -2491,13 +2632,50 @@ def test_panel_notice_and_brand():
                "def _lyrics_missing():" in src and "LP.scan_pool(" in src
                and "LP.make_keys(" in src and '"nol = true" in ln' in src
                and 'btn.classList.toggle("hide", n === 0)' in src)
-    # 概览页整页一屏显示（不滚动、不留大片空白）+ 只留一个最近任务、去掉 music 目录行
-    check_true("概览页整页一屏锁定（ov-lock，空间均匀铺满）+ 最近动态只留单个最近任务",
-               'class="main ov-lock"' in src and '.main.ov-lock{overflow:hidden' in src
-               and 'justify-content:space-between' in src
-               and 'mn.classList.toggle("ov-lock", tab === "overview")' in src
+    # 概览页方案 A：五卡按内容分列宽（不再 12 列等分折行），第二行左最近动态（任务 + 公告行）/ 右 2×2 入口
+    check_true("概览页方案 A：五卡自定义列宽 + 左最近动态 / 右 2×2 入口（无 ov-lock 拉伸）",
+               'class="main ov-lock"' not in src and '.main.ov-lock' not in src
+               and 'ov-lock' not in src
+               and 'grid-template-columns:1.75fr 1.4fr 1fr 1fr 1.15fr' in src
+               and '.dash2{display:grid;grid-template-columns:1.75fr 1fr' in src
+               and '.dash2 .tiles{grid-template-columns:repeat(2,minmax(0,1fr))' in src
+               and '#tab-overview .page-head{padding-bottom:8px}' in src
                and 'id="ov-job-t"' in src and 'id="ov-music-dir"' not in src
+               and 'class="tiles"' in ov and 'class="tile" onclick="go(\'settings\',\'playlists\')"' in ov
+               and 'class="tile" onclick="go(\'settings\',\'lyrics\')"' in ov
+               and 'class="tile" onclick="go(\'settings\',\'tools\')"' in ov
+               and 'class="tile" onclick="openHelp()"' in ov
+               and ov.index('class="tiles"') > ov.index('class="dash2"')
                and 'id="ov-lyrics-card"' in src)
+    # 四张统计卡（当前音源 / 有歌词 / 占用空间 / 来源分布）标题一律顶部对齐：与「来源分布」标题同一条水平线，不再垂直居中
+    check_true("概览四张统计卡标题顶部对齐（与来源分布标题同一水平线，不再 justify-content:center）",
+               '.dcard:not(.hero):not(.blue){justify-content:center}' not in src
+               and '.dcard:not(.hero):not(.blue){justify-content:flex-start}' in src)
+    check_true("概览副标精简：音源状态胶囊 + 占用 N 首音频 + 来源图例固定 4 个音源（含 0）+ 不再回填 music 目录",
+               'class="ov-pills"' in src and 'class="ov-pill ok"' in src and 'class="ov-pill warn"' in src
+               and 'class="ov-plink" onclick="go(\\\'settings\\\',\\\'accounts\\\')"' in src
+               and 'id="ov-prov-acct"' in src and 'esc(acc.vip_label)' in src
+               and 'set("ov-space-sub", (p.count != null ? p.count : (p.disk != null ? p.disk : "—")) + " 首音频");' in src
+               and 'const total = cnt.netease + cnt.qq + cnt.kugou + cnt.local;' in src
+               and 'leg.innerHTML = meta.map(x => \'<span><i style="background:\' + x[2] + \'"></i>\' + x[1] + \'<b>\' + cnt[x[0]] + \'</b></span>\').join("");' in src
+               and 'set("ov-lyrics-sub", ok >= pool ? "全部就绪" : (pool - ok) + " 首暂无歌词");' in src
+               and 'set("ov-music-dir"' not in src)
+    # 账号与音源页：已登录只留「退出登录」（想重登/换账号 = 退出后再扫码）；未登录才显示登录入口
+    i_ra = src.find("function renderAccounts()")
+    ra = src[i_ra:src.find("function toggleProvDrop", i_ra)] if i_ra >= 0 else ""
+    i_racc = ra.find('if (acc) {\n      h += \'<button class="btn danger sm" onclick="logout(')
+    i_relse = ra.find("} else {", i_racc) if i_racc >= 0 else -1
+    logged_in_btns = ra[i_racc:i_relse] if (i_racc >= 0 and i_relse > i_racc) else ""
+    check_true("账号页已登录不再显示「重新扫码登录 / 复用本机客户端」",
+               ra and "重新扫码登录" not in ra
+               and logged_in_btns and "logout(" in logged_in_btns
+               and "startLogin(" not in logged_in_btns and "clientLogin(" not in logged_in_btns
+               and ">退出登录</button>" in logged_in_btns
+               and ">扫码登录</button>" in ra and "复用本机客户端</button>" in ra)
+    check_true("账号页已登录行只显示「已登录 · 昵称 + VIP 标签」（不显示 UID / 更新于时间）",
+               "UID ' + esc(acc.uid)" not in ra and "更新于 " not in ra
+               and "已登录</span> · ' + esc(acc.nickname || \"?\")" in ra
+               and "esc(acc.vip_label)" in ra)
     check_true("品牌描述不再出现「网易云电台」，统一「云电台」",
                "游戏里的云电台" in src and "游戏里的网易云电台" not in src)
     # GitHub 首页与玩家文档里作为电台名的「网易云电台」已清理（文件名 .bat 保留）
@@ -2551,6 +2729,7 @@ def main():
     test_panel_custom_apps()
     test_quickbar_no_install()
     test_clean_leftovers()
+    test_tools_cleanup()
     test_panel_notice_and_brand()
     print()
     if FAILS:

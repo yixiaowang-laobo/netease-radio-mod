@@ -127,8 +127,8 @@ local HINT_SECONDS = 1.2
 local KEY_REPEAT = 0.12        -- 按住不放的连发间隔（与插件轮盘的响应节奏相当）
 local FADE_SECONDS = 0.4
 
--- 网易云电台在电台轮盘里的 station hash（插件日志 "Custom label F60CF1EA"）。
--- 用来判断「现在听的是不是网易云电台」→ 决定音量条该读 custom_volume 还是 game_volume。
+-- 云电台在电台轮盘里的 station hash（插件日志 "Custom label F60CF1EA"）。
+-- 用来判断「现在听的是不是云电台」→ 决定音量条该读 custom_volume 还是 game_volume。
 -- 这两个音量在插件里是**两套独立的值**（radio.ini 第 73 / 150 行），混用会让条显示错值。
 local CUSTOM_STATION_HASH = 0xF60CF1EA
 
@@ -154,7 +154,7 @@ end
 -- ---------------------------------------------------------------------------
 
 -- 两个音量各存一份（0.0-1.0），不要共用一个变量：插件里 custom 和 game 是两套值，
--- 共用一个会让「在网易云电台调到 45，切到原版电台又显示 45」这种错值出现。
+-- 共用一个会让「在云电台调到 45，切到原版电台又显示 45」这种错值出现。
 local vol_custom = CFG.custom_volume / 100.0
 local vol_game = CFG.game_volume / 100.0
 
@@ -162,7 +162,7 @@ local bar_until = 0.0          -- 音量条消失时刻（含淡出）
 local last_key_at = 0.0        -- 连发节流
 local hint_text = nil
 local hint_until = 0.0
-local on_custom = false        -- 当前是否停在网易云电台
+local on_custom = false        -- 当前是否停在云电台
 local logged = {}
 local vol_log_at = -10.0       -- 音量键操作日志的节流（按住连发时最多每 0.6s 记一条）
 local vol_log_last = -1        -- 上次记下的音量档位（没变就不重复记）
@@ -218,7 +218,7 @@ local function show_hint(text)
     hint_until = vise.time.clock() + HINT_SECONDS
 end
 
--- 现在是不是停在网易云电台？
+-- 现在是不是停在云电台？
 -- 只用 _GET_PLAYER_RADIO_STATION_HASH：它在任何地方都能调，不需要玩家在车里；
 -- 而且插件自己也是靠这个 hash 让 Custom 出现在轮盘上（日志里的 F60CF1EA 就是它）。
 --
@@ -238,7 +238,7 @@ local function refresh_station(now)
         local was = on_custom
         on_custom = (hash == CUSTOM_STATION_HASH)
         if on_custom ~= was then
-            -- 切台（进/出网易云电台）也记一条：复盘时能对上「哪一刻在哪个台」
+            -- 切台（进/出云电台）也记一条：复盘时能对上「哪一刻在哪个台」
             vol_log_last = -1
             vol_pending = nil
             log_op("station", string.format("-> %s (hash=0x%08X)",
@@ -386,7 +386,7 @@ vise.ui.on_hud(function()
         pcall(vise.ui.draw_text, x - tw - 10.0 * s, y + bar_h - 12.0 * s, txt,
             1.0, 1.0, 1.0, 0.92 * a)
 
-        -- 标一行小字说明这是哪个音量（Custom = 网易云电台自己的音量，GAME = 原生电台音量）
+        -- 标一行小字说明这是哪个音量（Custom = 云电台自己的音量，GAME = 原生电台音量）
         local tag = on_custom and "CUSTOM" or "GAME"
         local okt, tgw = pcall(vise.ui.measure_text, tag)
         local tgw2 = (okt and type(tgw) == "number") and tgw or 0

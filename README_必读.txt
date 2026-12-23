@@ -69,7 +69,11 @@ GTA6云电台 Mod v2.3
                歌词：按现有歌曲预生成歌词、清空缓存全部重抓、重抓指定歌词
                工具：一键安装 / 更新（缺啥补啥：Python 依赖 → 部署 Mod →
                音量条配置；都已是最新会自动跳过；不同步、不补歌）、
-               启动游戏（直接拉起 VODKA；不同步、不补歌）
+               启动游戏（直接拉起 VODKA；不同步、不补歌）、
+               一键清理（先弹窗列出可清理的残留和大小，确认后一次删掉：删歌回收站
+               removed-music、旧配置备份 .mod_backup、更新前旧程序备份、旧版开发目录、
+               Python 缓存 __pycache__、临时文件；不会动 music 里的歌、歌词库、profiles、
+               账号、设置和日志）
   关于         版本、运行环境（VODKA / music 目录、Python 与依赖）、
                帮助与说明 / 日志与文件夹（弹窗里看 panel.log / sync_radio.log /
                lyrics_pregen.log / vise.log、打开 music 文件夹；lyrics_pregen.log 只有歌词生成出错时才写，
