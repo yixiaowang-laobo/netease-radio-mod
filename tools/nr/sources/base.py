@@ -48,11 +48,20 @@ KIND_LABEL = {
 
 
 class SourceError(Exception):
-    """音源层的统一异常。kind 见上面常量；permanent 由 kind 决定。"""
+    """音源层的统一异常。kind 见上面常量；permanent 由 kind 决定。
 
-    def __init__(self, message="", kind=KIND_OTHER):
+    detail_kind（2026-12-24，可选）：同一 kind 下的细分原因，只用于结尾汇总分列展示，
+    不参与 permanent 判断 / seen / 跨源兜底——现在只有 KIND_VIP 在用：
+      "vip"           普通 VIP/付费限制
+      "digital_album" 数字专辑 / 单独售卖（任何会员都不含）
+      "trial"         只有试听片段（会员也拿不到全曲）
+    读不到就当 "vip"。
+    """
+
+    def __init__(self, message="", kind=KIND_OTHER, detail_kind=""):
         super().__init__(message)
         self.kind = kind
+        self.detail_kind = detail_kind or "vip"
 
     @property
     def permanent(self):

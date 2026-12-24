@@ -416,6 +416,21 @@ class KugouSource(Source):
         except Exception:
             return 0
 
+    def vip_label(self):
+        """酷狗会员档位文案（2026-12-24 细分，解决「我有会员为什么取不了」）。
+
+        vip_type 参考值：0=普通账号；1=普通会员；2=豪华VIP；5=音乐包（不同时期接口
+        数值有出入，这里只做「豪华档 / 普通档 / 音乐包」三档区分，认不出就按普通会员）。
+        """
+        vt = self.vip_type
+        if vt == 2:
+            return "豪华VIP"
+        if vt == 5:
+            return "音乐包"
+        if vt:
+            return "普通会员"
+        return ""
+
     @property
     def vip_token(self):
         return self._cookies.get("vip_token") or ""
@@ -793,14 +808,14 @@ class KugouSource(Source):
             vip = bool(int(d.get("vip_type") or self._cookies.get("vip_type") or 0))
             return {"uid": str(d.get("userid") or self.userid),
                     "nickname": nick or ("酷狗用户 %s" % self.userid),
-                    "vip": vip, "vip_label": "VIP" if vip else ""}
+                    "vip": vip, "vip_label": self.vip_label()}
         except SourceError as e:
             if e.kind == KIND_AUTH:
                 return None
             # 网络/风控：登录态还在，昵称退化为本地信息
             return {"uid": str(self.userid), "nickname": "酷狗用户 %s" % self.userid,
                     "vip": bool(int(self._cookies.get("vip_type") or 0)),
-                    "vip_label": "VIP" if int(self._cookies.get("vip_type") or 0) else ""}
+                    "vip_label": self.vip_label()}
         except Exception:
             return {"uid": str(self.userid), "nickname": "酷狗用户 %s" % self.userid,
                     "vip": False, "vip_label": ""}
@@ -1401,7 +1416,11 @@ class KugouSource(Source):
         return ""
 
     def _raise_url_error(self, meta, info):
-        """取不到播放地址时给玩家说清楚「是什么权益」——别一句「需要 VIP」糊弄已开会员的人。"""
+        """取不到播放地址时给玩家说清楚「是什么权益」——别一句「需要 VIP」糊弄已开会员的人。
+
+        2026-12-24：提示带上当前账号的会员档位（豪华VIP / 普通会员 / 音乐包），
+        并把「付费单曲 / 数字专辑」从普通 VIP 限制里单独拆出来。
+        """
         if not self._logged_in():
             if meta.get("_pay") or (info or {}).get("status") == 2:
                 raise SourceError("酷狗：会员/付费歌曲需要先登录酷狗账号", KIND_VIP)
@@ -1409,11 +1428,15 @@ class KugouSource(Source):
         pay_type = int(meta.get("_pay_type") or 0)
         priv = int(meta.get("_privilege") or 0)
         st = getattr(self, "_v5_status", None)
+        label = self.vip_label()
+        who = ("（当前账号：%s）" % label) if label else "（当前账号未检测到会员）"
         if pay_type >= 3 or priv == 5 or st == 3:
-            raise SourceError("酷狗：付费单曲 / 数字专辑，VIP 会员不含，需在酷狗单独购买", KIND_VIP)
+            raise SourceError("酷狗：付费单曲 / 数字专辑，任何会员都不含，需在酷狗单独购买 %s" % who, KIND_VIP,
+                              detail_kind="digital_album")
         if self.vip_type:
-            raise SourceError("酷狗：当前酷狗 VIP 不含这首歌（版权限制）", KIND_VIP)
-        raise SourceError("酷狗：需要酷狗会员（豪华VIP / 音乐包）才能播放（当前账号未检测到会员）", KIND_VIP)
+            raise SourceError("酷狗：当前 %s 档位不含这首歌（版权方限制，升级豪华VIP 也未必可用） %s"
+                              % (label or "会员", who), KIND_VIP, detail_kind="trial")
+        raise SourceError("酷狗：需要酷狗会员（豪华VIP / 音乐包）才能播放 %s" % who, KIND_VIP)
 
     def song_url(self, sid, quality=None, play_trial=False):
         h = strip_prefix(sid, PREFIX).lower()

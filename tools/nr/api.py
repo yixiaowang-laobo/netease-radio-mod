@@ -166,11 +166,26 @@ class NetEase:
         return m
 
     def song_url(self, sid, quality="exhigh", play_trial=False):
-        """解析一首歌的可播放地址，返回 (meta, url)。不可播时抛 ApiError(原因)。"""
+        """解析一首歌的可播放地址，返回 (meta, url)。不可播时抛 ApiError(原因)。
+
+        2026-12-24 细分跳过原因（解决「我有会员为什么还不行」）：
+          · fee=8 → 数字专辑（单独售卖，任何会员都不含，必须在 App 内单独购买）；
+          · 只有试听片段（freeTrialInfo）→ 明确提示「会员也只给试听」（部分版权方
+            连黑胶会员也不放全曲），不再笼统说「需要黑胶 VIP」；
+        子类型写进异常的 detail_kind（"digital_album" / "trial" / "vip"），
+        同步汇总按它分列计数；kind 仍是 vip，跨源兜底 / seen 行为不变。
+        """
         sid = str(sid)
         meta = self.song_meta(sid)
+        # fee: 0=免费 1=VIP 4=购买专辑 8=数字专辑/单独售卖（8 优先于 1 判断）
+        fee = None
+        try:
+            fee = int(meta.get("fee")) if meta.get("fee") is not None else None
+        except (TypeError, ValueError):
+            fee = None
         levels = [quality] + [q for q in QUALITY_CHAIN if q != quality]
         last_reason = "无可用音源"
+        last_detail = "vip"
         for lv in levels:
             d = self._json("/api/song/enhance/player/url/v1",
                            {"ids": json.dumps([int(sid)]), "level": lv, "encodeType": "mp3",
@@ -182,13 +197,23 @@ class NetEase:
             url = x.get("url")
             trial = x.get("freeTrialInfo")
             if not url:
-                if x.get("fee") == 1 or x.get("code") == -110:
+                if fee == 8:
+                    last_reason = "数字专辑 / 单独售卖（黑胶 VIP 也不含，需在网易云 App 内单独购买）"
+                    last_detail = "digital_album"
+                elif x.get("fee") == 1 or x.get("code") == -110:
                     last_reason = "需要黑胶 VIP"
+                    last_detail = "vip"
                 else:
                     last_reason = x.get("message") or "无版权 / 不可播放"
+                    last_detail = "vip"
                 continue
             if trial and not play_trial:
-                last_reason = "只能试听一小段（需要黑胶 VIP）"
+                if fee == 8:
+                    last_reason = "数字专辑歌曲，会员也只有试听片段（需单独购买后才有全曲）"
+                    last_detail = "digital_album"
+                else:
+                    last_reason = "会员也只有试听片段（版权方未开放全曲，需单独购买）"
+                    last_detail = "trial"
                 continue
             m = dict(meta)
             m["br"] = x.get("br") or 0
@@ -204,4 +229,6 @@ class NetEase:
             if trial:
                 m["trial"] = True
             return m, url
-        raise ApiError(last_reason)
+        e = ApiError(last_reason)
+        e.detail_kind = last_detail
+        raise e

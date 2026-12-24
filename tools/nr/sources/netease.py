@@ -107,6 +107,16 @@ def _kind_from_message(msg):
     return KIND_OTHER
 
 
+def _detail_from_message(msg):
+    """从报错文案里取 VIP 细分子类型（跟 api.song_url 的文案对应；认不出按普通 VIP）。"""
+    m = str(msg or "")
+    if "数字专辑" in m or "单独售卖" in m or "单独购买" in m:
+        return "digital_album"
+    if "试听" in m:
+        return "trial"
+    return "vip"
+
+
 class NetEaseSource(Source):
     id = SOURCE_ID
     name = "网易云音乐"
@@ -270,7 +280,9 @@ class NetEaseSource(Source):
         except RateLimitError as e:
             raise SourceError(human_err(e), KIND_RATELIMIT)
         except ApiError as e:
-            raise SourceError(human_err(e), _kind_from_message(e))
+            # detail_kind：api.song_url 细分的 "digital_album" / "trial" / "vip"（汇总分列用）
+            raise SourceError(human_err(e), _kind_from_message(e),
+                              detail_kind=getattr(e, "detail_kind", "") or _detail_from_message(str(e)))
         m = dict(meta)
         m["id"] = make_key(PREFIX, raw)
         return m, url
