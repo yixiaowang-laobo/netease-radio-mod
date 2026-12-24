@@ -3405,6 +3405,98 @@ def NEApi_IV_LOCAL():
     return NEApi._WEAPI_IV
 
 
+def test_lyrics_line_strips_vram():
+    """2026-12-25 省显存单行歌词小图：尺寸公式、逐像素对齐、复用与旧库弹窗检测的行为测试。"""
+    import math as _m
+    import tempfile as _tf
+    import lyrics_pregen as L
+    from PIL import Image
+
+    # 1. Python 画布宽公式与 Luau line_draw_rect 公式（对 %.1f 解析后的值做 ceil）完全一致
+    for w in [0, 0.04, 0.06, 1.5, 23.96, 23.99, 100.04, 123.45, 1536.0, 1800.0, 5000.0]:
+        w_lua = float("%.1f" % round(w, 1))
+        w_lua_px = min(1560, max(48, int(_m.ceil(w_lua)) + 24))
+        check("line_png_width 与 Luau 公式一致 w=%s" % w, L.line_png_width(w), w_lua_px)
+
+    texts = ["我想就这样牵着你的手不放开", "英文 A Line", "啊", "",
+             "超长歌词测试宽度上限 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ " * 3] * 12  # 60 行跨页
+    rows = [[i * 3.5, t] for i, t in enumerate(texts)]
+    with _tf.TemporaryDirectory(prefix="nr_lstrip_") as td:
+        dp = os.path.join(td, "p")
+        dl = os.path.join(td, "l")
+        info_p = L.build_strip(dp, "歌手", "歌名", rows, layout="page")
+        st_l = {}
+        info_l = L.build_strip(dl, "歌手", "歌名", rows, stats=st_l, layout="line")
+        check("单行模式 pages 只存前缀（无 _p0.png）",
+              len(info_l["pages"]), 1)
+        check_true("单行模式 pages[1] 以 lyrics/ 开头且不以 .png 结尾",
+                   info_l["pages"][0].startswith("lyrics/") and not info_l["pages"][0].endswith(".png"))
+        check("两行索引 lines 的 t/r/w/e 完全相等", info_l["lines"], info_p["lines"])
+        check("单行模式首次渲染了全部 60 张小图", st_l.get("rendered"), 60)
+
+        # 2. 逐像素对拍：新小图摆到屏幕后的 RGBA 结果与旧页图裁剪完全一致
+        W_C, H_R = 4000, L.LINE_H
+        right = 3500.0
+        x0_old = int(right - L.STRIP_W)
+        cur_edge = right - (L.STRIP_W - L.TEXT_RIGHT)
+        pad_r = L.STRIP_W - L.TEXT_RIGHT
+        mismatch = 0
+        nonempty = 0
+        for i in range(len(rows)):
+            pi, ri = divmod(i, L.ROWS_PER_PAGE)
+            old_im = Image.open(os.path.join(dp, info_p["pages"][pi].replace("/", os.sep))).convert("RGBA")
+            lp_path = os.path.join(dl, (info_l["pages"][0] + "_l%d.png" % i).replace("/", os.sep))
+            new_im = Image.open(lp_path).convert("RGBA")
+            check("第 %d 行小图尺寸符合公式" % i, new_im.size, (L.line_png_width(info_l["lines"][i]["w"]), L.LINE_H))
+            if rows[i][1]:
+                nonempty += 1
+                co = Image.new("RGBA", (W_C, H_R), (0, 0, 0, 0))
+                cn = Image.new("RGBA", (W_C, H_R), (0, 0, 0, 0))
+                co.alpha_composite(old_im.crop((0, ri * H_R, L.STRIP_W, (ri + 1) * H_R)), (x0_old, 0))
+                dx_new = int(cur_edge + pad_r - new_im.width)
+                cn.alpha_composite(new_im, (dx_new, 0))
+                lo = min(x0_old, dx_new) - 10
+                if co.crop((lo, 0, int(right) + 20, H_R)).tobytes() != cn.crop((lo, 0, int(right) + 20, H_R)).tobytes():
+                    mismatch += 1
+        check("像素级对拍：%d 个非空行与旧整页图 0 像素差异" % nonempty, mismatch, 0)
+
+        # 3. 复用：第二次跑全部命中缓存不再重画
+        st2 = {}
+        L.build_strip(dl, "歌手", "歌名", rows, stats=st2, layout="line")
+        check("第二次 build_strip 全部复用不重画", (st2.get("rendered", 0), st2.get("reused")), (0, 60))
+
+        # 4. write_library 写出 line_strips = 1 标记与分片
+        lib_dir = os.path.join(dl, "lib")
+        L.write_library(lib_dir, [info_l], {"k1": 1}, {"songs": 1, "with_lyrics": 1})
+        idx_txt = open(os.path.join(lib_dir, "netease_lyrics_index.luau"), encoding="utf-8").read()
+        sh_txt = open(os.path.join(lib_dir, "netease_lyrics_s00.luau"), encoding="utf-8").read()
+        check_true("索引头含 line_strips = 1", "line_strips = 1," in idx_txt)
+        check_true("分片 pages 存前缀", ('pages = { "' + info_l["pages"][0] + '" }') in sh_txt)
+
+    # 5. 面板 _lyrics_info 检测旧库 legacy_layout
+    import panel
+    old_runners = panel._runners
+    try:
+        with _tf.TemporaryDirectory(prefix="nr_leg_") as td:
+            rd_old = os.path.join(td, "old_runner")
+            rd_new = os.path.join(td, "new_runner")
+            for rd in (rd_old, rd_new):
+                os.makedirs(os.path.join(rd, "scripts", "lib"), exist_ok=True)
+            open(os.path.join(rd_old, "scripts", "lib", "netease_lyrics_index.luau"), "w", encoding="utf-8").write(
+                "return {\n  strip_w = 1560, strip_h = 3536,\n  -- 歌曲 1 首（有歌词 1 首）\n  index = {},\n}\n")
+            open(os.path.join(rd_new, "scripts", "lib", "netease_lyrics_index.luau"), "w", encoding="utf-8").write(
+                "return {\n  line_strips = 1, strip_w = 1560, strip_h = 68,\n  -- 歌曲 1 首（有歌词 1 首）\n  index = {},\n}\n")
+            panel._runners = lambda: [rd_old]
+            r_old = panel._lyrics_info()
+            check("旧页图索引 → legacy_layout=True", r_old.get("legacy_layout"), True)
+            panel._runners = lambda: [rd_new]
+            r_new = panel._lyrics_info()
+            check("新单行索引 → legacy_layout=False", (r_new.get("legacy_layout"), r_new["libs"][0]["line_strips"]), (False, 1))
+    finally:
+        panel._runners = old_runners
+    print()
+
+
 def main():
     test_keys()
     test_errors()
@@ -3445,6 +3537,7 @@ def main():
     test_panel_notice_and_brand()
     test_vip_detail_and_auto_lyrics()
     test_vip_stream_and_deps_hardening()
+    test_lyrics_line_strips_vram()
     print()
     if FAILS:
         print("%d 项失败：" % len(FAILS))

@@ -126,7 +126,10 @@ def _replace_retry(src, dst, attempts=60, delay=0.2):
 DEFAULT_SONG_MAX_CHARS = 24   # 和 mod/plugins/gta6-custom-radio/radio.ini 的 song_max_chars 一致
 
 # ---- 歌词长条 PNG 的版式（改这里要同步改 scripts/netease_lyrics.luau 的显示比例）----
-STRIP_W = 1560             # 长条宽度（像素）
+STRIP_W = 1560             # 页面右对齐锚点参考宽（像素）；单行小图模式也用它反推文字右缘屏幕坐标
+STRIP_RIGHT_PAD = 12        # 文字右缘距图片右边缘像素（与旧版 1560-1548 一致）
+LINE_STRIP_MIN_W = 48       # 单行小图最小画布宽（像素）
+LINE_STRIP_PAD_X = 24       # 单行小图宽度余量 = ceil(w)+24（左右各留 12px 含描边空间）
 LINE_H = 68                # 每行高度（像素）
 ROWS_PER_PAGE = 52         # 每张长条最多几行（52*68=3536 高，纹理 1560x3536 < 4096 且 < 16M 像素）
 TEXT_RIGHT = 1548          # 文字右边缘 x（右对齐）
@@ -1160,56 +1163,98 @@ def _pil_font():
     return _PIL_FONT
 
 
-def build_strip(script_dir, artist, title, rows, stats=None):
-    """把一首歌的歌词渲染成 1..N 张长条 PNG（<script_dir>/lyrics/），返回给数据模块用的版式信息。
+def line_png_width(w):
+    """单行小图的画布像素宽（与 netease_lyrics.luau 的 w_px 公式严格一致）。
+
+    注意先按 round(w, 1) 取 1 位小数再 ceil —— 写入 lines 打包字符串的就是 %.1f，
+    Luau 侧用 math.ceil(cur[3]) + 24 能算出完全相同的整数像素宽。
+    """
+    w1 = round(float(w or 0.0), 1)
+    return min(STRIP_W, max(LINE_STRIP_MIN_W, int(math.ceil(w1)) + LINE_STRIP_PAD_X))
+
+
+def build_strip(script_dir, artist, title, rows, stats=None, layout="line"):
+    """把一首歌的歌词渲染成 PNG（<script_dir>/lyrics/），返回给数据模块用的版式信息。
+
+    默认 layout="line"（省显存单行小图，2026-12-25）：
+      · 每行一张 W_i × LINE_H 的透明小图（W_i≈文字宽+24），单张进显存约 0.1~0.3 MB，
+        替代旧版 1560×3536（单张约 21 MB 显存）整页大图，解决长时间听歌 VISE 图片缓存吃显存。
+      · 文字仍按右对齐画在 x = W_i - STRIP_RIGHT_PAD、垂直居中 LINE_H//2 —— 与旧页图完全同一字体/描边/行高，
+        Luau 只需把图片右缘放在原 cur_edge + 12*ds 处即可让文字落在原屏幕坐标。
+      · 返回的 pages = ["lyrics/<sid>"] 存的是「单行文件前缀」，索引头带 line_strips = 1 供脚本识别。
+    layout="page" 保留旧整页画法（用于离线像素对齐测试；旧库由 Luau 双兼容兜底显示）。
 
     rows: [[t, text], ...]（已按时间排序，可能含空串行=间奏）。rows 为空 → 渲染「这首歌暂无歌词」占位行。
-    图片文件名带内容指纹：内容没变且文件已存在时不重画（直接复用）。
+    图片文件名带内容与版式指纹：内容与版式都没变且文件已存在时不重画（直接复用）。
     """
     font = _pil_font()
     nol = not rows
     texts = [MSG_NOLYRIC] if nol else [str(r[1] if len(r) > 1 else "") for r in rows]
-    # 文件名带内容指纹：歌词内容不变就复用同一张图（VISE 的图片缓存按路径命中），变了就换新文件
-    sig = hashlib.sha1(json.dumps(texts, ensure_ascii=False).encode("utf-8")).hexdigest()[:8]
+    tag = "line_strips_v1" if layout == "line" else "page_v1"
+    sig = hashlib.sha1((json.dumps(texts, ensure_ascii=False) + "|" + tag).encode("utf-8")).hexdigest()[:8]
     sid = "%s_%s" % (strip_id(artist, title), sig)
     out_dir = os.path.join(script_dir, "lyrics")
     os.makedirs(out_dir, exist_ok=True)
-    page_count = max(1, (len(texts) + ROWS_PER_PAGE - 1) // ROWS_PER_PAGE)
-    pages = [("lyrics/%s_p%d.png" % (sid, p)) for p in range(page_count)]
-    # 所有页都在 → 只需量宽度，不重画
-    reuse = all(os.path.exists(os.path.join(script_dir, rel.replace("/", os.sep))) for rel in pages)
     measure = ImageDraw.Draw(Image.new("RGBA", (8, 8), (0, 0, 0, 0))) if Image is not None else None
     widths = {}
-    for p in range(page_count):
-        img = None
-        dr = None
-        if not reuse and Image is not None:
-            img = Image.new("RGBA", (STRIP_W, ROWS_PER_PAGE * LINE_H), (0, 0, 0, 0))
-            dr = ImageDraw.Draw(img)
-        for k in range(ROWS_PER_PAGE):
-            i = p * ROWS_PER_PAGE + k
-            if i >= len(texts):
-                break
-            text = texts[i]
-            if not text:
-                continue
+    for i, text in enumerate(texts):
+        if text:
             w = measure.textlength(text, font=font) if (measure is not None and font is not None) else 0.0
             widths[i] = float(w)
-            if dr is not None and font is not None:
-                dr.text((TEXT_RIGHT, k * LINE_H + LINE_H // 2), text, font=font, anchor="rm",
-                        fill=(255, 255, 255, 255), stroke_width=STROKE_W, stroke_fill=(0, 0, 0, 195))
+
+    if layout == "line":
+        pages = ["lyrics/%s" % sid]          # 单行模式下 pages[1] 存前缀，Luau 拼 "_l<row>.png"
+        line_rels = ["lyrics/%s_l%d.png" % (sid, i) for i in range(len(texts))]
+        reuse = all(os.path.exists(os.path.join(script_dir, rel.replace("/", os.sep))) for rel in line_rels)
         if not reuse:
-            fp = os.path.join(script_dir, pages[p].replace("/", os.sep))
-            if img is not None:
-                tmp = _tmp_for(fp)
-                img.save(tmp, "PNG", compress_level=6)
-                _replace_retry(tmp, fp)
-            else:
-                open(fp, "wb").close()
+            for i, text in enumerate(texts):
+                fp = os.path.join(script_dir, line_rels[i].replace("/", os.sep))
+                if Image is not None:
+                    w_img = line_png_width(widths.get(i, 0.0))
+                    img = Image.new("RGBA", (w_img, LINE_H), (0, 0, 0, 0))
+                    dr = ImageDraw.Draw(img)
+                    if text and font is not None:
+                        dr.text((w_img - STRIP_RIGHT_PAD, LINE_H // 2), text, font=font, anchor="rm",
+                                fill=(255, 255, 255, 255), stroke_width=STROKE_W, stroke_fill=(0, 0, 0, 195))
+                    tmp = _tmp_for(fp)
+                    img.save(tmp, "PNG", compress_level=6)
+                    _replace_retry(tmp, fp)
+                else:
+                    open(fp, "wb").close()
             if stats is not None:
-                stats["rendered"] = stats.get("rendered", 0) + 1
-    if reuse and stats is not None:
-        stats["reused"] = stats.get("reused", 0) + page_count
+                stats["rendered"] = stats.get("rendered", 0) + len(texts)
+        elif stats is not None:
+            stats["reused"] = stats.get("reused", 0) + len(texts)
+    else:
+        page_count = max(1, (len(texts) + ROWS_PER_PAGE - 1) // ROWS_PER_PAGE)
+        pages = [("lyrics/%s_p%d.png" % (sid, p)) for p in range(page_count)]
+        reuse = all(os.path.exists(os.path.join(script_dir, rel.replace("/", os.sep))) for rel in pages)
+        for p in range(page_count):
+            img = None
+            dr = None
+            if not reuse and Image is not None:
+                img = Image.new("RGBA", (STRIP_W, ROWS_PER_PAGE * LINE_H), (0, 0, 0, 0))
+                dr = ImageDraw.Draw(img)
+            for k in range(ROWS_PER_PAGE):
+                i = p * ROWS_PER_PAGE + k
+                if i >= len(texts):
+                    break
+                text = texts[i]
+                if dr is not None and font is not None and text:
+                    dr.text((TEXT_RIGHT, k * LINE_H + LINE_H // 2), text, font=font, anchor="rm",
+                            fill=(255, 255, 255, 255), stroke_width=STROKE_W, stroke_fill=(0, 0, 0, 195))
+            if not reuse:
+                fp = os.path.join(script_dir, pages[p].replace("/", os.sep))
+                if img is not None:
+                    tmp = _tmp_for(fp)
+                    img.save(tmp, "PNG", compress_level=6)
+                    _replace_retry(tmp, fp)
+                else:
+                    open(fp, "wb").close()
+                if stats is not None:
+                    stats["rendered"] = stats.get("rendered", 0) + 1
+        if reuse and stats is not None:
+            stats["reused"] = stats.get("reused", 0) + page_count
     if nol:
         info_lines = [{"t": 0.0, "r": 0, "w": round(widths.get(0, 0.0), 1), "e": 0.0}]
     else:
@@ -1305,8 +1350,8 @@ def write_library(lib_dir, entries, index, meta=None):
         "-- 预生成: %s | 歌曲 %d 首（有歌词 %d 首）| 重新生成: 面板 → 歌词 → 按现有歌曲预生成" % (
             stamp, meta.get("songs", 0), meta.get("with_lyrics", 0)),
         "return {",
-        "  strip_w = %d, strip_h = %d, line_h = %d, rows_per_page = %d, text_right = %d," % (
-            STRIP_W, ROWS_PER_PAGE * LINE_H, LINE_H, ROWS_PER_PAGE, TEXT_RIGHT),
+        "  line_strips = 1, strip_w = %d, strip_h = %d, line_h = %d, rows_per_page = %d, text_right = %d," % (
+            STRIP_W, LINE_H, LINE_H, ROWS_PER_PAGE, TEXT_RIGHT),
         "  shard_size = %d, shards = %d, count = %d," % (LIB_SHARD_SIZE, n_shards, len(entries)),
         "  index = {",
     ]

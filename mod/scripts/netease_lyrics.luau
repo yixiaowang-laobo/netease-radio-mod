@@ -1086,7 +1086,7 @@ local function clip_pop()
     pcall(vise.ui.pop_clip_rect)
 end
 
--- 行号 row（0 起）在第几页、页内第几行；路径相对 scripts 目录（lyrics/xxx_p0.png）
+-- 行号 row（0 起）在第几页、页内第几行；路径相对 scripts 目录（lyrics/xxx_p0.png，旧整页库用）
 local function line_page(ent, row)
     local per = math.floor(tonumber(lib.rows_per_page) or 52)
     if per <= 0 then
@@ -1102,6 +1102,42 @@ local function line_page(ent, row)
         return nil, 0
     end
     return path, row - (p - 1) * per
+end
+
+-- 2026-12-25 显存优化：单行小图（line_strips = 1）与旧整页大图库双兼容。
+-- 背景：旧版每张页图 1560×3536（未压缩 RGBA 约 21 MB 显存/张），VISE draw_image 按路径缓存且无释放接口，
+-- 长时间连续切新歌会导致缓存累积吃显存。新库每行一张小图（约 0.15 MB/张），歌词文本坐标与旧版完全一致。
+-- 若玩家刚更新脚本但还没重跑预生成（索引里没有 line_strips），自动走旧页图画法，绝不空白。
+local function is_line_strips()
+    return lib ~= nil and tonumber(lib.line_strips) == 1
+end
+
+-- 返回 path, dx, dy, dw, dh（draw_image 用的屏幕坐标与宽高，与行顶 row_top / 行高 rowH 对齐）。
+-- 参数：row 行号（0 起）、line_w 文字像素宽（cur[3]）、row_top 当前句屏幕顶、rowH 当前句屏幕行高、
+--       ds 缩放、x0 页图模式左缘、stripW 页图模式宽、stripH 页图模式高、cur_edge 文字右缘屏幕 x。
+local function line_draw_rect(ent, row, line_w, row_top, rowH, ds, x0, stripW, stripH, cur_edge)
+    if is_line_strips() then
+        local pages = ent.pages
+        local prefix = (type(pages) == "table") and pages[1] or nil
+        if type(prefix) ~= "string" then
+            return nil
+        end
+        local path = tostring(prefix) .. "_l" .. tostring(row) .. ".png"
+        local w_px = math.max(48, math.ceil(tonumber(line_w) or 0) + 24)
+        local max_w = tonumber(lib.strip_w) or 1560
+        if w_px > max_w then
+            w_px = max_w
+        end
+        local dw = w_px * ds
+        local pad_r = stripW - (tonumber(lib.text_right) or 1548) * ds   -- = 12 * ds（STRIP_W - TEXT_RIGHT）
+        local dx = cur_edge + pad_r - dw
+        return path, dx, row_top, dw, rowH
+    end
+    local path, row_in = line_page(ent, row)
+    if path == nil then
+        return nil
+    end
+    return path, x0, row_top - row_in * rowH, stripW, stripH
 end
 
 -- ---------------------------------------------------------------------------
@@ -1259,11 +1295,12 @@ local function draw_lyrics()
         draw_bar(back_x + 8 * s, cur_top + rowH * 0.10, math.max(3.0, 4.5 * s), rowH * 0.80)
 
         -- 当前句：暗底 + 已唱部分染成 GTA6 粉（从左往右扫）
-        local path, row_in = line_page(ent, cur[2])
+        local path, dx, dy, dw, dh = line_draw_rect(ent, cur[2], cur[3], cur_top, rowH, ds, x0, stripW, stripH, cur_edge)
         if path ~= nil then
-            local y_draw = cur_top - row_in * rowH
-            clip_push(x0, cur_top - 2 * s, stripW, rowH + 4 * s)
-            draw_img(path, x0, y_draw, stripW, stripH, 1, 1, 1, DIM_ALPHA)
+            local clip_x = math.min(dx, cur_edge - curW)
+            local clip_r = math.max(dx + dw, cur_edge)
+            clip_push(clip_x, cur_top - 2 * s, clip_r - clip_x, rowH + 4 * s)
+            draw_img(path, dx, dy, dw, dh, 1, 1, 1, DIM_ALPHA)
 
             local t0 = tonumber(cur[1]) or 0.0
             -- 句尾：优先用预生成带上的逐字句尾 cur[4]（> t0 才有效）；
@@ -1289,7 +1326,7 @@ local function draw_lyrics()
             end
             if frac > 0.002 and curW > 0 then
                 clip_push(cur_edge - curW, cur_top - 2 * s, curW * frac, rowH + 4 * s)
-                draw_img(path, x0, y_draw, stripW, stripH, PINK[1], PINK[2], PINK[3], 1.0)
+                draw_img(path, dx, dy, dw, dh, PINK[1], PINK[2], PINK[3], 1.0)
                 clip_pop()
             end
             clip_pop()
@@ -1297,10 +1334,10 @@ local function draw_lyrics()
 
         -- 下一句：小一号、半透明白
         if has_nxt then
-            local path2, row_in2 = line_page(ent, nxt[2])
+            local path2, dx2, dy2, dw2, dh2 = line_draw_rect(ent, nxt[2], nxt[3], next_top, rowH2, ds2, x02, stripW2, stripH2, nxt_edge)
             if path2 ~= nil then
-                clip_push(x02, next_top - 2 * s, stripW2, rowH2 + 4 * s)
-                draw_img(path2, x02, next_top - row_in2 * rowH2, stripW2, stripH2, 1, 1, 1, NEXT_ALPHA)
+                clip_push(dx2, next_top - 2 * s, dw2, rowH2 + 4 * s)
+                draw_img(path2, dx2, dy2, dw2, dh2, 1, 1, 1, NEXT_ALPHA)
                 clip_pop()
             end
         end
@@ -1328,10 +1365,10 @@ local function draw_lyrics()
     local back_x = edge - w - padL
     draw_rect(back_x, top - padV, w + padL + padR, rowH + padV * 2, 0.02, 0.02, 0.04, 0.38, 12 * s)
 
-    local path, row_in = line_page(ent, nxt[2])
+    local path, dx, dy, dw, dh = line_draw_rect(ent, nxt[2], nxt[3], top, rowH, ds, x0, stripW, stripH, edge)
     if path ~= nil then
-        clip_push(x0, top - 2 * s, stripW, rowH + 4 * s)
-        draw_img(path, x0, top - row_in * rowH, stripW, stripH, 1, 1, 1, alpha)
+        clip_push(dx, top - 2 * s, dw, rowH + 4 * s)
+        draw_img(path, dx, dy, dw, dh, 1, 1, 1, alpha)
         clip_pop()
     end
 

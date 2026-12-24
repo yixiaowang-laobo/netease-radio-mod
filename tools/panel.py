@@ -59,7 +59,7 @@ import sync_radio as S  # noqa: E402
 from nr import updater as U  # noqa: E402
 from nr import upgrade as UP  # noqa: E402
 
-VERSION = "2.5.2"
+VERSION = "2.5.3"
 TOKEN = secrets.token_urlsafe(18)
 ROOT = os.path.dirname(HERE)   # 面板安装目录根（tools 的上一级）：自动更新覆盖的就是这里
 # 面板里允许打开的外链（固定常量，前端只能传 key，不能传任意 URL）
@@ -530,6 +530,7 @@ def _lyrics_info():
         cache_n = 0
     libs = []
     pool = with_lyrics = 0
+    legacy_layout = False
     for rd in _runners():
         lib_dir = os.path.join(rd, "scripts", "lib")
         idx_lib = os.path.join(lib_dir, "netease_lyrics_index.luau")
@@ -556,15 +557,21 @@ def _lyrics_info():
         # 当前歌曲池的真实口径：歌词库头部写着「歌曲 N 首（有歌词 M 首）」；
         # lyrics_cache.json 是历史累计（含已删掉的歌，实测 134 vs 池子 35），不能当「歌词数量」显示
         n_pool = n_lyr = 0
+        is_line_strips = False
         if size:
             try:
                 with open(lib, "r", encoding="utf-8", errors="replace") as f:
-                    head = f.read(400)
+                    head = f.read(600)
                 m = re.search(r"歌曲\s*(\d+)\s*首（有歌词\s*(\d+)\s*首）", head)
                 if m:
                     n_pool, n_lyr = int(m.group(1)), int(m.group(2))
+                is_line_strips = bool(re.search(r"\bline_strips\s*=\s*1\b", head))
             except Exception:
                 pass
+        # 2026-12-25 显存优化：旧整页大图库（无 line_strips = 1）需要重跑一次预生成切到单行小图；
+        # 前端检测到 legacy_layout 会弹一次提示框，点确定直接跳转到「设置 → 歌词」的预生成按钮。
+        if os.path.isfile(idx_lib) and not is_line_strips:
+            legacy_layout = True
         # 当前歌曲池 = music 目录里的真实音频数（库头部的「歌曲 N 首」只反映上次生成歌词时的池子，
         # 歌单来源加入新歌后它不会自己变 —— 所以分母必须数磁盘，不然概览/歌词页会显示 46 / 46 假象）
         n_disk = 0
@@ -575,8 +582,9 @@ def _lyrics_info():
             n_disk = 0
         pool = max(pool, n_disk or n_pool)
         with_lyrics = max(with_lyrics, n_lyr)
-        libs.append({"root": rd, "lib_bytes": size, "png": png})
-    return {"cache": cache_n, "pool": pool, "with_lyrics": with_lyrics, "libs": libs}
+        libs.append({"root": rd, "lib_bytes": size, "png": png, "line_strips": 1 if is_line_strips else 0})
+    return {"cache": cache_n, "pool": pool, "with_lyrics": with_lyrics, "libs": libs,
+            "legacy_layout": legacy_layout}
 
 
 # 纯音乐 / 无歌词标题特征：这些歌本身就没有词，不算「缺歌词」
@@ -4242,7 +4250,7 @@ body.desktop.maxed .resize-grip{display:none}
                 <h2>歌词预生成</h2>
                 <p class="sub">按「歌名 + 歌手」匹配，优先用歌曲来源音源、其余兜底；核对歌手和时长，过滤版权 / 标题行。</p>
                 <div class="row">
-                  <button class="btn primary" onclick="job('lyrics')">按现有歌曲预生成</button>
+                  <button class="btn primary" id="pregen-lyrics-btn" onclick="job('lyrics')">按现有歌曲预生成</button>
                   <button class="btn tonal" onclick="job('lyrics-refetch-all')">清空缓存并全部重抓</button>
                 </div>
                 <hr class="sep">
@@ -6850,6 +6858,42 @@ else if (_h0 === "logs") { go("about"); openLogs(); }
 else if (_h0 === "settings") go("settings");
 else if (SUB_META[_h0]) go("settings", _h0);
 else go("overview");
+/* 旧歌词库（整页大图）省显存升级提示：每次打开面板最多弹一次，避开其他启动弹窗不叠罗汉 */
+let _lyrVramPrompted = false;
+function checkLyrVramPrompt(tries) {
+  if (_lyrVramPrompted) return;
+  tries = tries || 0;
+  if (Array.from(document.querySelectorAll(".modal.on")).length > 0) {
+    if (tries < 12) setTimeout(() => checkLyrVramPrompt(tries + 1), 4000);
+    return;
+  }
+  _lyrVramPrompted = true;
+  api("/api/lyrics-info").then(r => {
+    if (!r || !r.legacy_layout) return;
+    return confirmDialog({
+      title: "省显存歌词图升级提醒",
+      name: "检测到当前还是旧版歌词大图库",
+      desc: "新版已把歌词改成省显存的单行小图（歌词内容与屏幕位置不变，长时间连续听歌更不容易攒显存）。点「去预生成」会直接跳转到「设置 → 歌词」的预生成按钮处；再点一下「按现有歌曲预生成」即可自动转换（歌词文本走本地缓存，不用重新下载歌曲，完成后旧大图自动清理）。转换后重进一次游戏或切歌即可生效。",
+      okText: "去预生成",
+      cancelText: "稍后再说"
+    }).then(ok => {
+      if (!ok) return;
+      go("settings", "lyrics");
+      setTimeout(() => {
+        const b = document.getElementById("pregen-lyrics-btn");
+        if (b) {
+          b.scrollIntoView({behavior: "smooth", block: "center"});
+          b.style.boxShadow = "0 0 0 4px rgba(249, 66, 143, 0.65)";
+          b.focus();
+          setTimeout(() => { b.style.boxShadow = ""; }, 7000);
+        }
+        toast("点一下「按现有歌曲预生成」即可切换为省显存单行小图", 6500);
+      }, 300);
+    });
+  }).catch(() => {});
+}
+setTimeout(() => checkLyrVramPrompt(0), 1800);
+
 applyPoolView();
 renderQuickbar();
 refresh();
