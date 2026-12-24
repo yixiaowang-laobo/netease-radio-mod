@@ -444,19 +444,38 @@ class QQSource(Source):
             cookies["refresh_token"] = data["refresh_token"]
         if data.get("encrypt_uin"):
             cookies["encrypt_uin"] = data["encrypt_uin"]
+        # 2026-12-24：登录响应里带会员信息就记下来（vipType：1=豪华绿钻 2=普通绿钻 3=绿钻豪华版），
+        # fetch_account 的 vip_label 细分要用；没有就不写（保持旧登录态兼容）。
+        vt = data.get("vipType") or data.get("vip_type")
+        if vt is not None:
+            try:
+                cookies["vip_type"] = str(int(vt))
+            except (TypeError, ValueError):
+                pass
+        if data.get("vip") is not None:
+            cookies["is_vip"] = "1" if data.get("vip") else ""
         return cookies
 
     def fetch_account(self):
         """QQ 音乐没有便宜可靠的登录态探测接口（GetLoginUserInfo 对有效会话也返回 500003，
-        见参考实现注释）——这里只做本地判断：有 musickey 就认为已登录，昵称从 cookie 取。"""
+        见参考实现注释）——这里只做本地判断：有 musickey 就认为已登录，昵称从 cookie 取。
+
+        2026-12-24：会员档位细分（vip_type：1=豪华绿钻 2=普通绿钻 3=绿钻豪华版，
+        认不出的非 0 值按「绿钻会员」显示；扫码响应里带 vipType 时自动记录）。
+        """
         a = self._auth()
         if not a:
             return None
         nick = (self._cookies.get("qq_nickname") or self._cookies.get("nick")
                 or self._cookies.get("nickname") or "")
-        vip = bool(self._cookies.get("vip") or self._cookies.get("is_vip"))
+        try:
+            vt = int(self._cookies.get("vip_type") or 0)
+        except (TypeError, ValueError):
+            vt = 0
+        vip = bool(vt) or bool(self._cookies.get("vip") or self._cookies.get("is_vip"))
+        label = {1: "豪华绿钻", 2: "普通绿钻", 3: "绿钻豪华版"}.get(vt, "绿钻会员" if vt else "")
         return {"uid": a["uin"], "nickname": nick or ("QQ " + str(a["uin"]) if a["uin"] else "QQ 用户"),
-                "vip": vip, "vip_label": "VIP" if vip else ""}
+                "vip": vip, "vip_label": label}
 
     # ---------------- 歌单 ----------------
     def user_playlists(self, uid):
@@ -569,13 +588,20 @@ class QQSource(Source):
     def _meta_from_track(ti):
         singers = ti.get("singer") or []
         album = ti.get("album") or {}
+        pay = ti.get("pay") or {}
         return {"id": make_key(PREFIX, ti.get("mid") or ""),
                 "name": ti.get("name") or "?",
                 "artists": " / ".join(s.get("name", "") for s in singers if s.get("name")),
                 "duration": int(ti.get("interval") or 0),
                 "album": album.get("name", ""),
                 "pic": "",
-                "fee": (ti.get("pay") or {}).get("pay_play")}
+                "fee": pay.get("pay_play"),
+                # 2026-12-24 VIP 细分：QQ 的 pay 对象字段（仅内部用，下划线前缀不写进标签）
+                #   pay_play=1 需要付费/会员才能播；pay_track_price=1 单曲付费（数字专辑类）；
+                #   pay_download=1 付费下载。pay_track_price 优先按「数字专辑/单曲购买」提示。
+                "_pay_play": pay.get("pay_play") or 0,
+                "_pay_track_price": pay.get("pay_track_price") or 0,
+                "_pay_download": pay.get("pay_download") or 0}
 
     def song_meta(self, sid):
         mid = strip_prefix(sid, PREFIX)
@@ -584,7 +610,6 @@ class QQSource(Source):
         ti = self._track_info(mid)
         m = self._meta_from_track(ti)
         m["_media_mid"] = (ti.get("file") or {}).get("media_mid") or mid
-        m["_pay_play"] = (ti.get("pay") or {}).get("pay_play") or 0
         self._meta_cache[mid] = m
         return dict(m)
 
@@ -623,9 +648,24 @@ class QQSource(Source):
         if not purl and media_mid != mid:
             purl, ext, pre = self._vkey(mid, chain)
         if not purl:
-            # 取不到流：付费歌（pay_play=1）按 VIP 提示；否则按无版权
+            # 取不到流：细分权益（2026-12-24，回应「有会员还导不进」）——
+            #   单曲付费（pay_track_price=1）= 数字专辑类，任何绿钻都不含，需单独购买；
+            #   pay_play=1 = 绿钻会员歌：登录了会员还取不到就说「当前档位不含（版权方限制）」；
+            #   其余按无版权。
+            try:
+                vt = int(self._cookies.get("vip_type") or 0)
+            except (TypeError, ValueError):
+                vt = 0
+            label = {1: "豪华绿钻", 2: "普通绿钻", 3: "绿钻豪华版"}.get(vt, "绿钻会员" if vt else "")
+            who = ("（当前账号：%s）" % label) if label else "（当前账号未检测到绿钻会员）"
+            if int(meta.get("_pay_track_price") or 0) == 1:
+                raise SourceError("QQ 音乐：单曲付费 / 数字专辑歌曲，任何绿钻会员都不含，需单独购买 %s" % who,
+                                  KIND_VIP, detail_kind="digital_album")
             if int(meta.get("_pay_play") or 0) == 1:
-                raise SourceError("需要 VIP / 付费（QQ 音乐）", KIND_VIP)
+                if vt:
+                    raise SourceError("QQ 音乐：当前 %s 档位取不到这首歌（版权方限制，与会员档位无关） %s"
+                                      % (label or "绿钻会员", who), KIND_VIP, detail_kind="trial")
+                raise SourceError("QQ 音乐：需要绿钻会员（此歌不开会员取不到） %s" % who, KIND_VIP)
             raise SourceError("无版权 / 不可播放（QQ 音乐）", KIND_NOCOPYRIGHT)
         m = {k: v for k, v in meta.items() if not k.startswith("_")}
         m["ext"] = ext

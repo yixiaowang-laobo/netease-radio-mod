@@ -25,6 +25,7 @@ class NetEase:
         self.http = requests.Session()
         self.http.headers.update({"User-Agent": UA, "Referer": BASE + "/", "Accept": "*/*"})
         self._meta_cache = {}
+        self._vip_label = ""    # 当前账号会员档位文案（fetch_account 时更新，取流报错带档位用）
         if cookie:
             self.set_cookie(cookie)
 
@@ -77,8 +78,13 @@ class NetEase:
         prof = d.get("profile") or {}
         if not prof:
             return None
+        # 2026-12-24 会员档位细分（vipType 参考值：0=普通账号 10=普通黑胶 11=学生黑胶
+        # 12=黑胶买一送一 13=黑胶SVIP（含音乐包） 21=听书卡 22=黑胶SVIP·年卡赠听书），
+        # 认不出的非 0 值按「黑胶会员」兜底，不再一律显示「黑胶VIP」。
         vt = prof.get("vipType") or 0
-        label = "黑胶VIP" if vt else ""
+        label = {10: "黑胶VIP", 11: "学生黑胶", 12: "黑胶VIP（买一送一）",
+                 13: "黑胶SVIP", 21: "听书卡", 22: "黑胶SVIP（赠听书）"}.get(vt, "黑胶会员" if vt else "")
+        self._vip_label = label    # 缓存档位：song_url 报错文案要带（「黑胶VIP也不含」时知道是谁的黑胶）
         return {"uid": prof.get("userId"), "nickname": prof.get("nickname", ""),
                 "vip": vt != 0, "vip_label": label}
 
@@ -197,11 +203,12 @@ class NetEase:
             url = x.get("url")
             trial = x.get("freeTrialInfo")
             if not url:
+                who = ("（当前账号：%s）" % self._vip_label) if self._vip_label else "（当前账号未检测到黑胶会员）"
                 if fee == 8:
-                    last_reason = "数字专辑 / 单独售卖（黑胶 VIP 也不含，需在网易云 App 内单独购买）"
+                    last_reason = "数字专辑 / 单独售卖，任何黑胶会员都不含，需在网易云 App 内单独购买 %s" % who
                     last_detail = "digital_album"
                 elif x.get("fee") == 1 or x.get("code") == -110:
-                    last_reason = "需要黑胶 VIP"
+                    last_reason = "需要黑胶 VIP %s" % who
                     last_detail = "vip"
                 else:
                     last_reason = x.get("message") or "无版权 / 不可播放"
@@ -209,10 +216,12 @@ class NetEase:
                 continue
             if trial and not play_trial:
                 if fee == 8:
-                    last_reason = "数字专辑歌曲，会员也只有试听片段（需单独购买后才有全曲）"
+                    last_reason = "数字专辑歌曲，会员也只有试听片段（需单独购买后才有全曲） %s" % (
+                        ("（当前账号：%s）" % self._vip_label) if self._vip_label else "")
                     last_detail = "digital_album"
                 else:
-                    last_reason = "会员也只有试听片段（版权方未开放全曲，需单独购买）"
+                    last_reason = "会员也只有试听片段（版权方未开放全曲，需单独购买） %s" % (
+                        ("（当前账号：%s）" % self._vip_label) if self._vip_label else "")
                     last_detail = "trial"
                 continue
             m = dict(meta)
