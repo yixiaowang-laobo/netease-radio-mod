@@ -59,7 +59,7 @@ import sync_radio as S  # noqa: E402
 from nr import updater as U  # noqa: E402
 from nr import upgrade as UP  # noqa: E402
 
-VERSION = "2.4"
+VERSION = "2.5"
 TOKEN = secrets.token_urlsafe(18)
 ROOT = os.path.dirname(HERE)   # 面板安装目录根（tools 的上一级）：自动更新覆盖的就是这里
 # 面板里允许打开的外链（固定常量，前端只能传 key，不能传任意 URL）
@@ -1073,10 +1073,16 @@ def _changelog_text():
 
 
 def api_update_status():
-    """更新小部件轮询用：当前版本 + 最近一次检查结果 + 安装进度（不含任何敏感信息）。"""
+    """更新小部件轮询用：当前版本 + 最近一次检查结果 + 安装进度（不含任何敏感信息）。
+
+    files（每个文件的 sha256 清单）只留在后端给安装线程用，不回给前端（每 0.5s 轮询一次，没必要传）。
+    """
     with UPDATE_LOCK:
+        ck = UPDATE["check"]
+        if isinstance(ck, dict) and "files" in ck:
+            ck = {k: v for k, v in ck.items() if k != "files"}
         return {"current": VERSION, "checking": UPDATE["checking"],
-                "check": UPDATE["check"], "installing": UPDATE["installing"],
+                "check": ck, "installing": UPDATE["installing"],
                 "install": UPDATE["install"], "notes": _ext_notes_text(VERSION)}
 
 
@@ -1142,39 +1148,94 @@ def _update_set(**kw):
         UPDATE["install"] = d
 
 
+def _update_backup_dir(tmp):
+    """更新前旧文件的备份目录：%APPDATA%\\NetEaseRadio\\update_backup\\<时间戳>（拿不到就退回临时目录）。"""
+    try:
+        d = os.path.join(os.path.dirname(A.accounts_path()), "update_backup",
+                         time.strftime("%Y%m%d-%H%M%S"))
+        os.makedirs(d, exist_ok=True)
+        return d
+    except Exception:
+        d = os.path.join(tmp, "backup")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+
+def _try_delta_install(ck, tmp, backup_dir):
+    """优先走增量更新：按清单 files 对比本地哈希，只下真正变化的文件。
+
+    返回 install_tree 的结果；任何不适合增量的情况一律抛异常，由调用方回退完整包。
+    全程只写临时目录，最后一步 install_tree 才写安装目录（带备份与回滚）。
+    """
+    _update_set(state="download", text="正在对比本地文件，准备增量更新…", pct=0)
+    plan = U.plan_delta(ck.get("files"), ROOT)
+    _plog_write("更新", "增量对比：共 %d 个文件，一致 %d 个，需更新 %d 个"
+                % (ck.get("file_count") or len(ck.get("files") or {}), plan.get("same", 0),
+                   len(plan.get("needed") or [])))
+    if not plan.get("needed"):
+        # 本地文件已经和最新清单一致：不用再下也不用重装
+        _plog_write("更新", "增量检查：本地文件已与 v%s 清单一致，无需覆盖" % ck.get("version"))
+        return {"installed": 0, "backed_up": 0}
+    patch_mb = float((ck.get("patch") or {}).get("size") or 0) / 1048576.0
+
+    def _dprog(done, total):
+        total = total or (ck.get("patch") or {}).get("size") or 0
+        pct = min(100, int(done * 100 / total)) if total else 0
+        _update_set(pct=pct, text="正在下载更新文件（%d%%，增量包约 %.1f MB）…" % (pct, patch_mb))
+
+    _update_set(state="download", pct=0,
+                text="正在下载增量更新（约 %.1f MB）…" % patch_mb)
+    dres = U.download_delta(ck, plan["needed"], os.path.join(tmp, "delta"),
+                            os.path.join(tmp, "delta.zip"), progress=_dprog)
+    top = dres["top"]
+    pkg_ver = U.read_package_version(top)
+    if not pkg_ver:
+        raise U.UpdateError("增量更新里读不到版本号")
+    if pkg_ver != ck.get("version"):
+        raise U.UpdateError("安装包里的版本（v%s）和更新清单（v%s）对不上，已取消" % (pkg_ver, ck.get("version")))
+    _update_set(state="install", text="正在写入 %d 个变动文件…" % dres.get("count", 0), pct=100)
+    res = U.install_tree(top, ROOT, backup_dir)
+    _plog_write("更新", "增量完成：覆盖 %d 个文件（Range 补 %d 个），本地一致跳过 %d 个，增量包 %.2f MB"
+                % (res.get("installed", 0), dres.get("range_files", 0), plan.get("same", 0),
+                   (dres.get("patch_size") or 0) / 1048576.0))
+    return res
+
+
 def _update_install_worker(ck):
     tmp = ""
     try:
         tmp = tempfile.mkdtemp(prefix="nr_update_")
-        zpath = os.path.join(tmp, "pkg.zip")
-        _update_set(state="download", text="正在下载安装包（%.1f MB）…" % float(ck.get("size_mb") or 0), pct=0)
+        backup_dir = _update_backup_dir(tmp)
+        res = None
+        if ck.get("files") and ck.get("patch"):
+            try:
+                res = _try_delta_install(ck, tmp, backup_dir)
+            except Exception as ed:
+                msg_d = str(ed) if isinstance(ed, U.UpdateError) else U._friendly(ed)
+                _plog_write("更新", "增量更新未走通（%s），自动改用完整安装包" % msg_d)
+                res = None
+        if res is None:
+            zpath = os.path.join(tmp, "pkg.zip")
+            _update_set(state="download", text="正在下载安装包（%.1f MB）…" % float(ck.get("size_mb") or 0), pct=0)
 
-        def _prog(done, total):
-            total = total or ck.get("size") or 0
-            if total:
-                pct = min(100, int(done * 100 / total))
-                _update_set(pct=pct, text="正在下载安装包（%d%%）…" % pct)
+            def _prog(done, total):
+                total = total or ck.get("size") or 0
+                if total:
+                    pct = min(100, int(done * 100 / total))
+                    _update_set(pct=pct, text="正在下载安装包（%d%%）…" % pct)
 
-        U.download_zip(ck["zip_url"], zpath, ck["sha256"], ck.get("size") or 0, progress=_prog)
-        _update_set(state="verify", text="正在校验安装包…", pct=100)
-        U.verify_zip(zpath, ck["sha256"])
-        _update_set(state="extract", text="正在解压…")
-        top = U.extract_zip(zpath, os.path.join(tmp, "ex"))
-        pkg_ver = U.read_package_version(top)
-        if not pkg_ver:
-            raise U.UpdateError("安装包里读不到版本号，已取消")
-        if pkg_ver != ck.get("version"):
-            raise U.UpdateError("安装包里的版本（v%s）和更新清单（v%s）对不上，已取消" % (pkg_ver, ck.get("version")))
-        _update_set(state="install", text="正在写入新版本文件…")
-        backup_dir = ""
-        try:
-            backup_dir = os.path.join(os.path.dirname(A.accounts_path()), "update_backup",
-                                      time.strftime("%Y%m%d-%H%M%S"))
-            os.makedirs(backup_dir, exist_ok=True)
-        except Exception:
-            backup_dir = os.path.join(tmp, "backup")
-            os.makedirs(backup_dir, exist_ok=True)
-        res = U.install_tree(top, ROOT, backup_dir)
+            U.download_zip(ck["zip_url"], zpath, ck["sha256"], ck.get("size") or 0, progress=_prog)
+            _update_set(state="verify", text="正在校验安装包…", pct=100)
+            U.verify_zip(zpath, ck["sha256"])
+            _update_set(state="extract", text="正在解压…")
+            top = U.extract_zip(zpath, os.path.join(tmp, "ex"))
+            pkg_ver = U.read_package_version(top)
+            if not pkg_ver:
+                raise U.UpdateError("安装包里读不到版本号，已取消")
+            if pkg_ver != ck.get("version"):
+                raise U.UpdateError("安装包里的版本（v%s）和更新清单（v%s）对不上，已取消" % (pkg_ver, ck.get("version")))
+            _update_set(state="install", text="正在写入新版本文件…")
+            res = U.install_tree(top, ROOT, backup_dir)
         _plog_write("更新", "已写入 v%s：覆盖 %d 个文件（备份 %d 个）→ %s"
                     % (ck.get("version"), res.get("installed", 0), res.get("backed_up", 0), backup_dir))
         _update_set(state="done", text="更新完成，正在重新打开面板…", pct=100)
@@ -4995,7 +5056,7 @@ async function updInstall(ver) {
   const ok = await confirmDialog({
     title: "更新到 v" + ver + "？",
     name: "当前 v" + ((ST && ST.version) || "") + " → v" + ver,
-    desc: "会从 GitHub 下载安装包并校验（SHA256），只覆盖程序文件；账号、设置、歌曲池、歌词都不会动。更新完面板会自动重新打开。",
+    desc: "会优先增量更新（只下变化的文件，通常只要几 MB，失败自动改用完整安装包），逐个校验 SHA256 后再覆盖程序文件；账号、设置、歌曲池、歌词都不会动。更新完面板会自动重新打开。",
     okText: "立即更新",
   });
   if (!ok) return;
@@ -5025,7 +5086,7 @@ function renderUpdDrop() {
     h += '<div class="ud-t">正在检查更新…</div><div class="ud-s">正在从 GitHub 读取最新版本信息</div>';
   } else if (UPD.check && ck.ok && ck.newer) {
     h += '<div class="ud-t">发现新版本 v' + esc(ck.version) + '</div>';
-    h += '<div class="ud-s">当前 v' + esc(cur) + ' → v' + esc(ck.version) + (ck.size_mb ? ' · 安装包 ' + ck.size_mb + ' MB' : '') + '</div>';
+    h += '<div class="ud-s">当前 v' + esc(cur) + ' → v' + esc(ck.version) + (ck.patch_size_mb ? ' · 增量更新约 ' + ck.patch_size_mb + ' MB（整包 ' + ck.size_mb + ' MB）' : (ck.size_mb ? ' · 安装包 ' + ck.size_mb + ' MB' : '')) + '</div>';
     if (ck.notes) h += '<div class="ud-s">' + esc(ck.notes.slice(0, 600)) + '</div>';
     h += '<div class="ud-row"><button class="btn tonal sm" onclick="updClose()">稍后</button>' +
          '<button class="btn primary sm" onclick="updInstall(\'' + esc(ck.version) + '\')">立即更新</button></div>';

@@ -9,6 +9,20 @@
 
 ---
 
+## v2.5 · 2026-12-24
+
+### 新增
+
+- **一键增量更新（只下差异文件）**（2026-12-24，用户反馈「每次更新包 30.8MB 太大、更新老失败」并选定方案 B）：`tools/make_update_manifest.py` 额外生成增量包资产 `NetEaseRadio_v<ver>_delta.zip`（把压缩后 ≤256KB 的小文件按平铺相对路径打包，约 2.2 MB，跨版本通用）并在 `update.json` 增加 `files`（`{rel: [sha256, size, csize]}`）与 `patch`（`{url, sha256, size}`）两字段；`.github/workflows/release.yml` 同步产出并上传 `_delta.zip`。`tools/nr/updater.py` 新增 `plan_delta`（对比本地 sha256 得出真正需更新的文件，`PROTECT_NAMES` 永远跳过）与 `download_delta`（下载增量包抽出所需小文件；增量包没覆盖的大文件用 `_RemoteZipStream` 走 HTTP Range 从完整 zip 的远端流里按字节区间只读对应压缩数据再解压，逐文件校验 sha256+size 到临时目录）+ `panel.py` `_try_delta_install` 接入 `_update_install_worker`（先对比本地、只写变动文件；任一步失败自动回退完整包 `verify_zip`/`extract_zip`/`install_tree`；本地已与清单一致则直接完成）。只从增量 zip 抽文件写进临时树、再统一走 `install_tree`（备份 + 回滚 + 隐私文件保护不变）；校验包内版本与清单一致。
+
+### 改进
+
+- **下载断点续传 + 自动重试**（2026-12-24）：`download_zip` 改为写入 `<dest>.part` 临时文件，网络错误 / 超时 / 断流（`HTTPException`、`TimeoutError` 等）自动重试（默认 `tries=3`，退避间隔上限 3 秒），续传请求带 `Range: bytes=<已下>-`；只有收到 `206`（且 `Content-Range` 起始一致）才追加写入，收到 `200` 说明服务器忽略 Range 则从头重写，避免拼坏文件；每次下载完成后统一按整文件算 SHA256 再 `os.replace` 落盘；全部失败才清理 `dest` 与 `.part`。默认读超时 20s → 30s。
+
+### 修复
+
+- **GitHub 匿名限额 403 不再误判/误报**（2026-12-24）：新增 `_is_rate_limited`（识别 `X-RateLimit-Remaining: 0` 或响应体含 `rate limit` 的 403 / 429），`_is_net_down` 对限流 403 也允许换通道兜底；`_friendly` 对限流单独给出「匿名查询次数暂时用完了（每小时限 60 次），等十几分钟再试」的人话；`check_update` 主站超时但 API 撞限流时优先报限额原因。普通 403 仍保持原「限制了访问」提示。
+
 ## v2.4 · 2026-12-24
 
 ### 新增

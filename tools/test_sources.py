@@ -2355,6 +2355,28 @@ def test_panel_update_and_hardening_src():
                and "def _is_net_down(" in usrc and "def _download_once(" in usrc)
     check_true("更新器不写玩家数据（install_tree 有备份参数）",
                "def install_tree(" in usrc and "backup_dir" in usrc)
+    # ---- 增量更新 + 断点续传 + 限额识别（v2.5） ----
+    check_true("更新器有增量函数（plan_delta / download_delta）",
+               "def plan_delta(" in usrc and "def download_delta(" in usrc)
+    check_true("增量仍走域名白名单与清单 sha 校验（_check_url + sha256）",
+               usrc.count("def _check_url(") == 1 and "URL 不用" not in usrc
+               and "hashlib.sha256(data).hexdigest() != sha" in usrc)
+    check_true("下载有断点续传（Range / .part）与重试（_download_with_retries）",
+               '".part"' in usrc and '"Range"' in usrc and "def _download_with_retries(" in usrc)
+    check_true("匿名限额 403 单独识别（_is_rate_limited）",
+               "def _is_rate_limited(" in usrc and "X-RateLimit-Remaining" in usrc)
+    check_true("清单解析校验 files / patch（_parse_files_index / _parse_patch）",
+               "def _parse_files_index(" in usrc and "def _parse_patch(" in usrc)
+    with open(os.path.join(HERE, "make_update_manifest.py"), "r", encoding="utf-8") as f:
+        msrc = f.read()
+    check_true("清单工具生成增量包与文件索引（build_patch_zip / files / patch）",
+               "def build_patch_zip(" in msrc and '"files": files' in msrc and '"patch": patch_info' in msrc)
+    check_true("面板优先增量、失败回退完整包（_try_delta_install + 回退日志）",
+               "def _try_delta_install(" in src and "U.download_delta(" in src
+               and "增量更新未走通" in src and "自动改用完整安装包" in src)
+    check_true("面板 status 接口不把 files 大清单回给前端", 'k != "files"' in src)
+    check_true("增量与完整包共用 install_tree（备份 + 回滚 + PROTECT_NAMES）",
+               src.count("U.install_tree(top, ROOT, backup_dir)") >= 2)
 
 
 def test_panel_about_changelog():
@@ -2978,6 +3000,13 @@ def _kind_of(fn):
     return None
 
 
+def _pkg_version_in(path):
+    import re
+    t = open(path, "r", encoding="utf-8").read()
+    m = re.search(r'VERSION\s*=\s*"([^"]+)"', t)
+    return m.group(1) if m else ""
+
+
 def main():
     test_keys()
     test_errors()
@@ -3009,6 +3038,7 @@ def main():
     test_sync_pipeline()
     test_panel_text_cleanup_and_wheel_tip()
     test_panel_update_and_hardening_src()
+    test_panel_delta_update_flow()
     test_panel_about_changelog()
     test_panel_custom_apps()
     test_quickbar_no_install()
@@ -3023,6 +3053,128 @@ def main():
         return 1
     print("全部通过")
     return 0
+
+
+
+def test_panel_delta_update_flow():
+    """面板增量更新 worker 行为（v2.5）：增量成功只写差异、增量失败自动回退完整包、status 不带 files。"""
+    import hashlib
+    import zipfile
+    import panel
+
+    tmp = tempfile.mkdtemp(prefix="nr_pdelta_")
+    old_root = panel.ROOT
+    old_upd = json.loads(json.dumps(panel.UPDATE))
+    old_relaunch = panel._relaunch_panel
+    old_dl_zip = panel.U.download_zip
+    old_dl_delta = panel.U.download_delta
+    old_nr_dir = os.environ.get("NR_ACCOUNTS_DIR")
+    try:
+        root = os.path.join(tmp, "app")
+        os.makedirs(os.path.join(root, "tools"))
+        with open(os.path.join(root, "tools", "panel.py"), "w", encoding="utf-8") as f:
+            f.write("old-panel")
+        with open(os.path.join(root, "tools", "install_mod.py"), "w", encoding="utf-8") as f:
+            f.write('VERSION = "2.4"\n')
+        with open(os.path.join(root, "config.json"), "w", encoding="utf-8") as f:
+            f.write('{"cookie":"KEEP"}')
+        os.environ["NR_ACCOUNTS_DIR"] = os.path.join(tmp, "appdata")
+        os.makedirs(os.environ["NR_ACCOUNTS_DIR"], exist_ok=True)
+        panel.ROOT = root
+        panel._relaunch_panel = lambda: False
+
+        # 造真实 v2.5 完整包（带 SHA256SUMS 与隐私 config.json）
+        top_name = "网易云电台Mod_v2.5"
+        pkg_files = {"tools/panel.py": b"new-panel", "tools/install_mod.py": b'VERSION = "2.5"\n',
+                     "README_必读.txt": b"readme-new"}
+        zpath = os.path.join(tmp, "pkg.zip")
+        sums = []
+        with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as zf:
+            for rel, data in pkg_files.items():
+                zf.writestr(top_name + "/" + rel, data)
+                sums.append("%s  %s\n" % (hashlib.sha256(data).hexdigest(), rel))
+            zf.writestr(top_name + "/SHA256SUMS.txt", "".join(sorted(sums)).encode("utf-8"))
+        zdata = open(zpath, "rb").read()
+        zsha = hashlib.sha256(zdata).hexdigest()
+
+        # files 索引（sha/size 真实对应上面的包）
+        files_idx = {}
+        for rel, data in pkg_files.items():
+            files_idx[rel] = (hashlib.sha256(data).hexdigest(), len(data), len(data))
+        patch = {"url": "https://github.com/o/r/releases/download/v2.5/x_delta.zip",
+                 "sha256": "a" * 64, "size": 1000}
+        ck = {"ok": True, "newer": True, "version": "2.5", "zip_url": "https://github.com/o/r/releases/download/v2.5/x.zip",
+              "sha256": zsha, "size": len(zdata), "size_mb": round(len(zdata) / 1048576.0, 1),
+              "files": files_idx, "patch": patch, "file_count": len(files_idx)}
+
+        # 1) api_update_status 去掉 files 但不改后端存的那份
+        panel.UPDATE["check"] = ck
+        st = panel.api_update_status()
+        check("api_update_status 不带 files", "files" in st["check"], False)
+        check("api_update_status 不破坏后端 UPDATE.check.files", "files" in panel.UPDATE["check"], True)
+
+        # 2) 增量成功路径：假 download_delta 把文件写进临时目录 → 真 install_tree 落盘
+        def fake_dl_delta(m, needed, dest_dir, zdest, opener=None, timeout=30, progress=None):
+            assert not os.path.abspath(dest_dir).startswith(os.path.abspath(root)), "不应直接写安装目录"
+            for rel in needed:
+                p2 = os.path.join(dest_dir, *rel.split("/"))
+                os.makedirs(os.path.dirname(p2), exist_ok=True)
+                with open(p2, "wb") as f:
+                    f.write(pkg_files[rel])
+            return {"top": dest_dir, "count": len(needed), "patch_size": 1000, "range_files": 0, "names": needed}
+        panel.U.download_delta = fake_dl_delta
+        panel.U.download_zip = lambda *a, **k: (_ for _ in ()).throw(AssertionError("增量成功不该下载完整包"))
+        with panel.UPDATE_LOCK:
+            panel.UPDATE["installing"] = True
+            panel.UPDATE["install"] = {"state": "download", "text": "", "pct": 0, "version": "2.5"}
+        panel._update_install_worker(dict(ck))
+        check("增量成功后状态为 done 且结束 installing", (panel.UPDATE["install"].get("state"), panel.UPDATE["installing"]), ("done", False))
+        check("增量成功写入 panel.py", open(os.path.join(root, "tools", "panel.py"), "rb").read(), b"new-panel")
+        check("增量成功也装了 tools/install_mod.py（若在 needed）", _pkg_version_in(os.path.join(root, "tools", "install_mod.py")), "2.5")
+        check("增量成功不动 config.json", open(os.path.join(root, "config.json"), "rb").read(), b'{"cookie":"KEEP"}')
+
+        # 3) 增量失败 → 自动回退完整包（走真的 verify_zip/extract_zip/install_tree）
+        with open(os.path.join(root, "tools", "panel.py"), "w", encoding="utf-8") as f:
+            f.write("still-old")
+        panel.U.download_delta = lambda *a, **k: (_ for _ in ()).throw(panel.U.UpdateError("模拟增量包拉取失败"))
+        def fake_dl_zip(url, zp, sha, size, progress=None):
+            with open(zp, "wb") as f:
+                f.write(zdata)
+            return zp
+        panel.U.download_zip = fake_dl_zip
+        with panel.UPDATE_LOCK:
+            panel.UPDATE["installing"] = True
+            panel.UPDATE["install"] = {"state": "download", "text": "", "pct": 0, "version": "2.5"}
+        panel._update_install_worker(dict(ck))
+        check("增量失败后回退完整包成功 done", (panel.UPDATE["install"].get("state"), panel.UPDATE["installing"]), ("done", False))
+        check("回退完整包写入 panel.py 与 README", (
+            open(os.path.join(root, "tools", "panel.py"), "rb").read(),
+            open(os.path.join(root, "README_必读.txt"), "rb").read()), (b"new-panel", b"readme-new"))
+        check("回退完整包也不覆盖本地 config.json", open(os.path.join(root, "config.json"), "rb").read(), b'{"cookie":"KEEP"}')
+
+        # 4) 完整包也失败 → 报 error 且回滚（不抛栈、installing 复位）
+        with open(os.path.join(root, "tools", "panel.py"), "w", encoding="utf-8") as f:
+            f.write("another-old")   # 让本地与清单不同，确保确实会尝试下载
+        panel.U.download_zip = lambda *a, **k: (_ for _ in ()).throw(panel.U.UpdateError("连 GitHub 超时了（检查网络或代理后再试）"))
+        with panel.UPDATE_LOCK:
+            panel.UPDATE["installing"] = True
+            panel.UPDATE["install"] = {"state": "download", "text": "", "pct": 0, "version": "2.5"}
+        panel._update_install_worker(dict(ck))
+        check("全部失败进入 error 态且人话提示",
+              (panel.UPDATE["install"].get("state"), panel.UPDATE["installing"],
+               "超时" in (panel.UPDATE["install"].get("error") or "")), ("error", False, True))
+    finally:
+        panel.ROOT = old_root
+        panel.UPDATE.clear()
+        panel.UPDATE.update(old_upd)
+        panel._relaunch_panel = old_relaunch
+        panel.U.download_zip = old_dl_zip
+        panel.U.download_delta = old_dl_delta
+        if old_nr_dir is None:
+            os.environ.pop("NR_ACCOUNTS_DIR", None)
+        else:
+            os.environ["NR_ACCOUNTS_DIR"] = old_nr_dir
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

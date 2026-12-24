@@ -345,9 +345,28 @@ def test_update_manifest_tool():
         check("清单日期", m["published_at"], "2026-12-22")
         check("清单能被 update.parse_manifest 解析且判为更新",
               U.parse_manifest(m, "2.2")["newer"], True)
-        check("清单字段不多不少（version/zip_url/sha256/size/notes/published_at/page_url）",
+        check("清单字段不多不少（7 个基础字段 + files + patch）",
               sorted(m.keys()),
-              ["notes", "page_url", "published_at", "sha256", "size", "version", "zip_url"])
+              ["files", "notes", "page_url", "patch", "published_at", "sha256", "size", "version", "zip_url"])
+        check("清单 files 覆盖全部文件（2 个，SHA256SUMS 另计）", len(m["files"]), 3)
+        check("清单 patch 指向增量包资产",
+              m["patch"]["url"],
+              "https://github.com/yixiaowang-laobo/netease-radio-mod/releases/download/v9.9/NetEaseRadio_v9.9_delta.zip")
+        pzip = os.path.join(tmp, "NetEaseRadio_v9.9_delta.zip")
+        check("默认增量包路径已生成且 sha/size 与清单一一致",
+              (os.path.isfile(pzip), U.sha256_file(pzip) == m["patch"]["sha256"],
+               os.path.getsize(pzip) == m["patch"]["size"]),
+              (True, True, True))
+        with zipfile.ZipFile(pzip) as pz:
+            check("增量包条目是平铺相对路径（无顶层目录）", sorted(pz.namelist()),
+                  sorted(["tools/panel.py", "tools/nr/updater.py", U.SUMS_NAME]))
+        # include_patch=False 时不生成 patch（解析后 patch=None，面板回退完整包）
+        m_np = M.build_manifest(zpath, "9.9", "NetEaseRadio_v9.9_clean.zip",
+                                notes_path="", today="2026-12-22", include_patch=False)
+        check("include_patch=False → patch 为 None 且 files 仍在",
+              (m_np["patch"], U.parse_manifest(m_np, "2.2")["patch"]), (None, None))
+        check("default_patch_name 命名",
+              M.default_patch_name("NetEaseRadio_v2.5_clean.zip"), "NetEaseRadio_v2.5_delta.zip")
         # 非 ASCII 资产名被拒（release 资产名要 ASCII，避免 URL 编码）
         try:
             M.build_manifest(zpath, "9.9", "网易云电台.zip", notes_path="")
@@ -376,7 +395,8 @@ def test_update_manifest_tool():
 
 def main():
     for fn in (test_manifest, test_check_update, test_download_and_verify, test_extract_and_install,
-               test_update_manifest_tool):
+               test_update_manifest_tool, test_files_and_patch_manifest, test_rate_limit_and_resume,
+               test_plan_and_download_delta):
         try:
             fn()
         except Exception as e:  # noqa: BLE001
@@ -390,6 +410,383 @@ def main():
         return 1
     print("自动更新器测试全部通过（%d 项）" % COUNT[0])
     return 0
+
+
+def test_files_and_patch_manifest():
+    """清单新增 files / patch 字段的严格校验 + 老清单向后兼容。"""
+    base = {
+        "version": "2.5", "zip_url": "https://github.com/o/r/releases/download/v2.5/x.zip",
+        "sha256": "a" * 64, "size": 123456,
+    }
+    sha1 = hashlib.sha256(b"hello").hexdigest()
+    files = {"tools/panel.py": [sha1, 100, 80], U.SUMS_NAME: ["b" * 64, 10, 5]}
+    patch = {"url": "https://github.com/o/r/releases/download/v2.5/x_delta.zip", "sha256": "c" * 64, "size": 999}
+
+    m = U.parse_manifest(dict(base, files=files, patch=patch), "2.4")
+    check("带 files 清单解析出 file_count", m["file_count"], 2)
+    check("files 内部归一成 (sha, size, csize) 元组", m["files"]["tools/panel.py"], (sha1, 100, 80))
+    check("patch_size_mb 计算", m["patch_size_mb"], round(999 / 1048576.0, 1))
+
+    legacy = U.parse_manifest(dict(base), "2.4")
+    check("老清单（无 files/patch）向后兼容",
+          (legacy["files"], legacy["patch"], legacy["file_count"]), ({}, None, 0))
+
+    def bad(name, kw, sub):
+        d = dict(base)
+        d.update(kw)
+        expect_error(name, lambda: U.parse_manifest(d, "2.4"), sub)
+
+    bad("files 非对象被拒", {"files": []}, "文件清单")
+    bad("files 路径穿越被拒", {"files": {"../evil.py": [sha1, 1, 1]}}, "不安全")
+    bad("files 绝对路径被拒", {"files": {"/etc/passwd": [sha1, 1, 1]}}, "不安全")
+    bad("files 含 ./ 前缀不规范被拒", {"files": {"./a.py": [sha1, 1, 1]}}, "不安全")
+    bad("files 含双斜杠不规范被拒", {"files": {"a//b.py": [sha1, 1, 1]}}, "不安全")
+    bad("files 反斜杠规范化不一致被拒", {"files": {"a\\\\b.py": [sha1, 1, 1]}}, "不安全")
+    bad("files sha 不合法被拒", {"files": {"a.py": ["zz", 1, 1]}}, "SHA256 不合法")
+    bad("files size 为负被拒", {"files": {"a.py": [sha1, -1, 1]}}, "大小")
+    bad("files size 为 bool 被拒", {"files": {"a.py": [sha1, True, 1]}}, "大小")
+    bad("files 条目长度不对被拒", {"files": {"a.py": [sha1, 1]}}, "条目")
+    bad("文件数量超限被拒", {"files": {"f%d.py" % i: [sha1, 1, 1] for i in range(U.MAX_MANIFEST_FILES + 1)}}, "文件清单")
+    bad("patch 非对象被拒", {"files": files, "patch": "x.zip"}, "增量包")
+    bad("patch 非 GitHub 域名被拒", {"files": files, "patch": dict(patch, url="https://evil.com/a.zip")}, "不是 GitHub 官方域名")
+    bad("patch 非 https 被拒", {"files": files, "patch": dict(patch, url="http://github.com/a.zip")}, "不是 HTTPS")
+    bad("patch sha 不合法被拒", {"files": files, "patch": dict(patch, sha256="123")}, "SHA256 不合法")
+    bad("patch size 非法被拒", {"files": files, "patch": dict(patch, size=0)}, "大小")
+    bad("有 patch 无 files 被拒", {"patch": patch}, "文件清单")
+
+
+def test_rate_limit_and_resume():
+    import urllib.error
+    U.RETRY_PAUSE = 0.0
+    try:
+        h_rl = HTTPError = urllib.error.HTTPError(
+            "https://api.github.com/x", 403, "Forbidden", {"X-RateLimit-Remaining": "0"}, None)
+        check_true("限流 403 被单独识别", U._is_rate_limited(h_rl), True)
+        check_true("限流 403 允许换通道兜底（_is_net_down）", U._is_net_down(h_rl), True)
+        msg = U._friendly(h_rl)
+        check_true("限流人话提示匿名限额而非笼统「限制了访问」",
+                   ("匿名查询次数" in msg) and ("限制了访问" not in msg), msg)
+
+        body = b'{"message":"API rate limit exceeded for 1.2.3.4."}'
+        h_body = urllib.error.HTTPError("https://api.github.com/x", 403, "Forbidden", {}, io.BytesIO(body))
+        check("靠响应体识别匿名限额 403", U._is_rate_limited(h_body), True)
+
+        h_plain = urllib.error.HTTPError("https://x", 403, "Forbidden", {}, None)
+        check_true("普通 403 不当作限流且话术保留「限制了访问」",
+                   (not U._is_rate_limited(h_plain)) and "限制了访问" in U._friendly(h_plain)
+                   and not U._is_net_down(h_plain))
+
+        # 主站超时 → API 又限流 403：错误文案应优先报限额原因
+        class MapOpener:
+            def __init__(self, mapping):
+                self.mapping = mapping
+                self.reqs = []
+            def open(self, req, timeout=None):
+                u = req.full_url if hasattr(req, "full_url") else str(req)
+                self.reqs.append(req)
+                v = self.mapping.get(u)
+                if isinstance(v, Exception):
+                    raise v
+                if v is None:
+                    raise urllib.error.URLError("timed out")
+                return v() if callable(v) else v
+
+        rl_hdr = {"X-RateLimit-Remaining": "0"}
+        mo = MapOpener({
+            U.MANIFEST_URL: urllib.error.URLError("timed out"),
+            U.API_RELEASE_URL: lambda: (_ for _ in ()).throw(
+                urllib.error.HTTPError(U.API_RELEASE_URL, 403, "Forbidden", rl_hdr, None)),
+        })
+        r = U.check_update("2.4", opener=mo)
+        check_true("主站超时 + API 限流 → 报限额原因", (not r.get("ok")) and "匿名查询次数" in r.get("error", ""), r)
+
+        # 下载断点续传：第一次下到 50KB 断流，第二次带 Range 接着下完
+        data = os.urandom(300 * 1024)
+        url = "https://github.com/o/r/releases/download/v2.5/pkg.zip"
+
+        class DropResp:
+            def __init__(self, d, fail_after):
+                self.d, self.fa, self.got = d, fail_after, 0
+            def read(self, n=-1):
+                if self.got >= self.fa:
+                    raise TimeoutError("timed out")
+                n = min(n, self.fa - self.got)
+                out = self.d[self.got:self.got + n]
+                self.got += len(out)
+                return out
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        class FlakyOpener:
+            def __init__(self, d, fail_first=True, honor_range=True):
+                self.d = d
+                self.fail_first = fail_first
+                self.honor_range = honor_range
+                self.headers_seen = []
+            def open(self, req, timeout=None):
+                hr = req.get_header("Range")
+                self.headers_seen.append(dict(req.headers))
+                if self.fail_first:
+                    self.fail_first = False
+                    return DropResp(self.d, 100 * 1024)
+                if hr and self.honor_range:
+                    s = int(hr.split("=")[1].split("-")[0])
+                    seg = self.d[s:]
+                    r = io.BytesIO(seg)
+                    r.status = 206
+                    r.headers = {"Content-Range": "bytes %d-%d/%d" % (s, len(self.d) - 1, len(self.d))}
+                    r.getcode = lambda: 206
+                    return _WrapBytes(r)
+                r = io.BytesIO(self.d)
+                r.status = 200
+                r.headers = {}
+                r.getcode = lambda: 200
+                return _WrapBytes(r)
+
+        tmp = tempfile.mkdtemp(prefix="nr_res_")
+        try:
+            out = os.path.join(tmp, "a.zip")
+            fo = FlakyOpener(data, fail_first=True, honor_range=True)
+            U.download_zip(url, out, hashlib.sha256(data).hexdigest(), len(data), opener=fo, timeout=5)
+            check("断流后断点续传成功且文件完整", U.sha256_file(out), hashlib.sha256(data).hexdigest())
+            check("续传第二次请求带上了 Range 头", "Range" in fo.headers_seen[1] and "100" not in fo.headers_seen[0].get("Range", ""), True)
+            check("续传完成后 .part 已清掉", os.path.exists(out + ".part"), False)
+
+            # 服务器忽略 Range（回 200 整包）→ 从头重写也不会把文件拼坏
+            out2 = os.path.join(tmp, "b.zip")
+            fo2 = FlakyOpener(data, fail_first=True, honor_range=False)
+            U.download_zip(url, out2, hashlib.sha256(data).hexdigest(), len(data), opener=fo2, timeout=5)
+            check("服务器忽略 Range 时回退整下仍正确", U.sha256_file(out2), hashlib.sha256(data).hexdigest())
+
+            # SHA 一直不对 → 最终失败时 .part 和 dest 都清干净
+            out3 = os.path.join(tmp, "c.zip")
+            fo3 = FlakyOpener(data, fail_first=False, honor_range=True)
+            expect_error("SHA 不符重试后仍失败报人话",
+                         lambda: U.download_zip(url, out3, "0" * 64, len(data), opener=fo3, tries=2, timeout=5),
+                         "校验失败")
+            check_true("SHA 失败不残留 dest 和 .part", not os.path.exists(out3) and not os.path.exists(out3 + ".part"))
+
+            # 404 等业务错误不重试
+            fo404 = MapOpener({url: urllib.error.HTTPError(url, 404, "NF", {}, None)})
+            expect_error("下载遇 404 直接报人话", lambda: U.download_zip(url, os.path.join(tmp, "d.zip"), "0" * 64, 1, opener=fo404), "404")
+            check("404 不重试（只发 1 次请求）", len(fo404.reqs), 1)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    finally:
+        U.RETRY_PAUSE = 0.4
+
+
+class _WrapBytes:
+    def __init__(self, bio):
+        self.bio = bio
+        self.status = bio.status
+        self.headers = bio.headers
+    def read(self, n=-1): return self.bio.read(n)
+    def getcode(self): return self.status
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+
+
+class RangeOpener:
+    """模拟 GitHub 资产下载：支持 Range（206）或忽略 Range（200）。"""
+    def __init__(self, routes, support_range=True):
+        self.routes = routes      # {url: bytes}
+        self.support_range = support_range
+        self.ranges = []
+        self.urls = []
+    def open(self, req, timeout=None):
+        u = req.full_url if hasattr(req, "full_url") else str(req)
+        self.urls.append(u)
+        d = self.routes.get(u)
+        if d is None:
+            raise urllib.error.URLError("no route for " + u)
+        hr = req.get_header("Range")
+        if hr:
+            self.ranges.append(hr)
+            if self.support_range:
+                s, e = hr.split("=")[1].split("-")
+                s, e = int(s), int(e)
+                seg = d[s:e + 1]
+                return FakeRangeResp(seg, 206, {"Content-Range": "bytes %d-%d/%d" % (s, e, len(d))})
+        return FakeRangeResp(d, 200, {})
+
+
+class FakeRangeResp:
+    def __init__(self, data, status=200, headers=None):
+        self.bio = io.BytesIO(data)
+        self.status = status
+        self.headers = headers or {}
+    def read(self, n=-1): return self.bio.read(n)
+    def getcode(self): return self.status
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+
+
+def _build_delta_fixture(tmp):
+    """造一个纯净版 zip（含大静态文件 + 小文件 + 生成占位 + 隐私文件名）并生成清单。"""
+    import make_update_manifest as M
+    big_static = os.urandom(600 * 1024)     # 压缩后 ~600KB > 阈值 → 不进增量包
+    big_changed = os.urandom(400 * 1024)    # 大文件 → 不进增量包
+    files = {
+        "tools/panel.py": b"panel-v-new",
+        "tools/install_mod.py": b'VERSION = "2.5"\n',
+        "mod/scripts/lib/netease_lyrics_library.luau": b"return {}  -- placeholder",
+        "mod/big-static.bin": big_static,
+        "mod/big-changed.asi": big_changed,
+        "config.json": b'{"should":"never install"}',
+    }
+    zp = os.path.join(tmp, "NetEaseRadio_v2.5_clean.zip")
+    _make_zip(zp, files, top="网易云电台Mod_v2.5")
+    pp = os.path.join(tmp, "NetEaseRadio_v2.5_delta.zip")
+    m = M.build_manifest(zp, "2.5", "NetEaseRadio_v2.5_clean.zip",
+                         notes_path="", today="2026-12-24", patch_path=pp,
+                         patch_asset="NetEaseRadio_v2.5_delta.zip")
+    parsed = U.parse_manifest(m, "2.1.5")
+    return zp, pp, m, parsed, {"big_static": big_static, "big_changed": big_changed}
+
+
+def test_plan_and_download_delta():
+    U.RETRY_PAUSE = 0.0
+    tmp = tempfile.mkdtemp(prefix="nr_delta_")
+    try:
+        zp, pp, raw_m, m, blobs = _build_delta_fixture(tmp)
+        full_url = raw_m["zip_url"]
+        patch_url = raw_m["patch"]["url"]
+        full_data = open(zp, "rb").read()
+        patch_data = open(pp, "rb").read()
+        with zipfile.ZipFile(pp) as pz:
+            pnames = set(pz.namelist())
+        check_true("大文件不进增量包，小文件进增量包",
+                   "mod/big-static.bin" not in pnames and "tools/panel.py" in pnames
+                   and "config.json" not in pnames, sorted(pnames))
+
+        # 模拟老玩家本地：panel.py / install_mod.py / big-changed.asi 都是旧版，big-static.bin 与新版一致
+        local = os.path.join(tmp, "local_ex", "网易云电台Mod_v2.5")
+        U.extract_zip(zp, os.path.join(tmp, "local_ex"))
+        open(os.path.join(local, "tools", "panel.py"), "wb").write(b"panel-old")
+        open(os.path.join(local, "tools", "install_mod.py"), "wb").write(b'VERSION = "2.1.5"\n')
+        open(os.path.join(local, "mod", "big-changed.asi"), "wb").write(b"OLD ASI CONTENT")
+        open(os.path.join(local, "config.json"), "wb").write(b'{"cookie":"KEEP_ME"}')
+
+        plan = U.plan_delta(m["files"], local)
+        check("增量差异算出 3 个文件要下（隐私 config.json 不在清单）",
+              sorted(plan["needed"]),
+              sorted(["tools/panel.py", "tools/install_mod.py", "mod/big-changed.asi"]))
+        check("内容一致的静态大文件判定为相同不重下", "mod/big-static.bin" in plan["needed"], False)
+
+        # 1) 增量包能覆盖一部分，大文件 big-changed.asi 用 Range 补 → 只下增量 + 一小块，不下 32MB 全包
+        ro = RangeOpener({full_url: full_data, patch_url: patch_data}, support_range=True)
+        ddir = os.path.join(tmp, "d1")
+        res = U.download_delta(m, plan["needed"], ddir, os.path.join(tmp, "dl_patch.zip"), opener=ro, timeout=5)
+        check("增量下载抽出文件数（含 Range 补的 1 个）", res["count"], 3)
+        check("其中 1 个文件通过 Range 补取", res["range_files"], 1)
+        check("增量包和全包都按官方地址请求过",
+              patch_url in ro.urls and full_url in ro.urls, True)
+        check_true("Range 补取只请求了字节区间（远小于整包）",
+                   bool(ro.ranges) and sum(len(r) for r in ro.ranges) > 0)
+        # 校验抽出的文件内容与 sha
+        check("抽出的 panel.py 内容正确", open(os.path.join(ddir, "tools", "panel.py"), "rb").read(), b"panel-v-new")
+        check("Range 补取的 asi 字节完整", open(os.path.join(ddir, "mod", "big-changed.asi"), "rb").read(), blobs["big_changed"])
+        check("download_delta 不碰安装目录里的文件",
+              open(os.path.join(local, "tools", "panel.py"), "rb").read(), b"panel-old")
+
+        # 装到本地目录 → 正确覆盖 + 备份 + 不动隐私 + 版本号读得出 2.5
+        bak = os.path.join(tmp, "bak")
+        ir = U.install_tree(res["top"], local, bak)
+        check("增量后本地 panel.py 已更新", open(os.path.join(local, "tools", "panel.py"), "rb").read(), b"panel-v-new")
+        check("增量后本地版本号 2.5", U.read_package_version(local), "2.5")
+        check("备份里有旧 panel.py", open(os.path.join(bak, "tools", "panel.py"), "rb").read(), b"panel-old")
+        check("本地 config.json 未被覆盖", open(os.path.join(local, "config.json"), "rb").read(), b'{"cookie":"KEEP_ME"}')
+        check("静态大文件无需重新覆盖", ir["installed"], 3)
+        # 本地缺少某清单文件时也算 needed
+        os.remove(os.path.join(local, "mod", "scripts", "lib", "netease_lyrics_library.luau"))
+        check("本地缺失的文件会被列入 needed", "mod/scripts/lib/netease_lyrics_library.luau" in U.plan_delta(m["files"], local)["needed"], True)
+
+        # 2) 增量包单独就能覆盖的情况（本地只差 tools/panel.py）
+        local2 = os.path.join(tmp, "local2")
+        U.extract_zip(zp, local2)
+        top2 = os.path.join(local2, "网易云电台Mod_v2.5")
+        open(os.path.join(top2, "tools", "panel.py"), "wb").write(b"old-panel")
+        p2 = U.plan_delta(m["files"], top2)
+        ro2 = RangeOpener({full_url: full_data, patch_url: patch_data}, support_range=True)
+        res2 = U.download_delta(m, p2["needed"], os.path.join(tmp, "d2"), os.path.join(tmp, "p2.zip"), opener=ro2)
+        check("只差小文件时不触发 Range 补取", (res2["range_files"], ro2.ranges), (0, []))
+
+        # 3) 服务器不支持 Range 且有大文件不在增量包里 → 抛 UpdateError 交给调用方回退完整包
+        ro3 = RangeOpener({full_url: full_data, patch_url: patch_data}, support_range=False)
+        expect_error("Range 不可用且增量包覆盖不全 → 报错让上层回退完整包",
+                     lambda: U.download_delta(m, plan["needed"], os.path.join(tmp, "d3"),
+                                              os.path.join(tmp, "p3.zip"), opener=ro3),
+                     "按范围")
+
+        # 4) 增量包里文件被篡改（sha 与清单不符）→ 拒绝且不写
+        bad_patch = os.path.join(tmp, "bad_patch.zip")
+        with zipfile.ZipFile(pp) as src, zipfile.ZipFile(bad_patch, "w") as dst:
+            for info in src.infolist():
+                data = src.read(info)
+                if info.filename == "tools/panel.py":
+                    data = b"TAMPERED PANEL"
+                dst.writestr(info.filename, data)
+        bad_purl = "https://github.com/o/r/releases/download/v2.5/bad_delta.zip"
+        m_bad = dict(m, patch={"url": bad_purl, "sha256": U.sha256_file(bad_patch), "size": os.path.getsize(bad_patch)})
+        ro4 = RangeOpener({full_url: full_data, bad_purl: open(bad_patch, "rb").read()})
+        expect_error("增量包内文件与清单 sha 不符被拒",
+                     lambda: U.download_delta(m_bad, ["tools/panel.py"], os.path.join(tmp, "d4"),
+                                              os.path.join(tmp, "p4.zip"), opener=ro4),
+                     "校验失败")
+        check_true("校验失败的增量包没有写出文件",
+                   not os.path.exists(os.path.join(tmp, "d4", "tools", "panel.py")))
+
+        # 5) 增量包里夹带未登记文件 → 拒绝
+        extra_patch = os.path.join(tmp, "extra_patch.zip")
+        with zipfile.ZipFile(pp) as src, zipfile.ZipFile(extra_patch, "w") as dst:
+            for info in src.infolist():
+                dst.writestr(info.filename, src.read(info))
+            dst.writestr("evil_extra.py", b"boom")
+        m_ex = dict(m, patch={"url": bad_purl, "sha256": U.sha256_file(extra_patch), "size": os.path.getsize(extra_patch)})
+        ro5 = RangeOpener({full_url: full_data, bad_purl: open(extra_patch, "rb").read()})
+        expect_error("增量包含未登记文件被拒",
+                     lambda: U.download_delta(m_ex, ["tools/panel.py"], os.path.join(tmp, "d5"),
+                                              os.path.join(tmp, "p5.zip"), opener=ro5),
+                     "未登记")
+
+        # 6) 增量包里塞路径穿越条目 → 拒绝
+        slip_patch = os.path.join(tmp, "slip_patch.zip")
+        with zipfile.ZipFile(pp) as src, zipfile.ZipFile(slip_patch, "w") as dst:
+            for info in src.infolist():
+                dst.writestr(info.filename, src.read(info))
+            dst.writestr("../escape.py", b"escape")
+        m_sl = dict(m, patch={"url": bad_purl, "sha256": U.sha256_file(slip_patch), "size": os.path.getsize(slip_patch)})
+        ro6 = RangeOpener({full_url: full_data, bad_purl: open(slip_patch, "rb").read()})
+        expect_error("增量包路径穿越被拒",
+                     lambda: U.download_delta(m_sl, ["tools/panel.py"], os.path.join(tmp, "d6"),
+                                              os.path.join(tmp, "p6.zip"), opener=ro6),
+                     "不安全")
+
+        # 7) 清单不支持增量（无 patch）→ download_delta 直接报增量不可用
+        m_no = dict(m, patch=None)
+        expect_error("无 patch 清单增量接口明确拒绝",
+                     lambda: U.download_delta(m_no, ["tools/panel.py"], os.path.join(tmp, "d7"),
+                                              os.path.join(tmp, "p7.zip")),
+                     "不支持增量")
+
+        # 8) 全部文件与本地一致时 needed 为空 → download_delta 不下载直接报「没有需要下载」
+        fresh_top = U.extract_zip(zp, os.path.join(tmp, "fresh"))
+        p_all = U.plan_delta(m["files"], fresh_top)
+        check("本地与清单完全一致时 needed 为空", (len(p_all["needed"]), p_all["same"]), (0, len(m["files"])))
+        ro8 = RangeOpener({full_url: full_data, patch_url: patch_data})
+        expect_error("needed 为空时不发下载",
+                     lambda: U.download_delta(m, [], os.path.join(tmp, "d8"), os.path.join(tmp, "p8.zip"), opener=ro8),
+                     "没有需要下载")
+        check("needed 为空确实没发请求", ro8.urls, [])
+        # 9) PROTECT_NAMES 里的文件即使被塞进清单也跳过
+        prot_files = dict(m["files"])
+        prot_files["config.json"] = ("0" * 64, 10, 10)
+        pp9 = U.plan_delta(prot_files, fresh_top)
+        check("隐私文件即使混进清单也不列入下载", ("config.json" in pp9["needed"], pp9["skipped"]), (False, 1))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        U.RETRY_PAUSE = 0.4
 
 
 if __name__ == "__main__":

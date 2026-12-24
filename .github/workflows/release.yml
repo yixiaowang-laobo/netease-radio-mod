@@ -1,7 +1,7 @@
 name: release
 
 # 自动发版（公开仓库后新增）：push 到 main 时，如果 tools/install_mod.py 的 VERSION 还是
-# 一个新版本（还没有对应的 GitHub Release），就自动打纯净版包 + 生成 update.json 并发布 Release。
+# 一个新版本（还没有对应的 GitHub Release），就自动打纯净版包 + 增量包 + 生成 update.json 并发布 Release。
 #
 # 为什么要发 Release：
 #   · 玩家面板的「检查更新 / 一键更新」读的是
@@ -101,7 +101,10 @@ jobs:
             --out "dist/NetEaseRadio_v${{ steps.ver.outputs.version }}_clean.zip" \
             --top "网易云电台Mod_v${{ steps.ver.outputs.version }}"
 
-      - name: 生成 update.json（自动更新清单）
+      # update.json 里带每个文件的 sha256（files）+ 增量包信息（patch）：
+      # 增量包 NetEaseRadio_v<ver>_delta.zip 只放压缩后 <= 256KB 的小文件（~2 MB），更新器对比本地哈希后只下差异文件，
+      # 缺的大文件再按 Range 补；两者都失败才回退下载完整包 NetEaseRadio_v<ver>_clean.zip。
+      - name: 生成 update.json 与增量包
         if: steps.exists.outputs.skip != '1'
         shell: bash
         env:
@@ -112,9 +115,11 @@ jobs:
             --zip "dist/NetEaseRadio_v${{ steps.ver.outputs.version }}_clean.zip" \
             --asset "NetEaseRadio_v${{ steps.ver.outputs.version }}_clean.zip" \
             --out "dist/update.json" \
+            --patch "dist/NetEaseRadio_v${{ steps.ver.outputs.version }}_delta.zip" \
+            --patch-asset "NetEaseRadio_v${{ steps.ver.outputs.version }}_delta.zip" \
             --date "$(date -u +%F)"
 
-      - name: 发布 GitHub Release（zip + update.json）
+      - name: 发布 GitHub Release（完整包 + 增量包 + update.json）
         if: steps.exists.outputs.skip != '1'
         shell: bash
         env:
@@ -126,6 +131,7 @@ jobs:
           if [ ! -f "$NOTES" ]; then NOTES="dist/update.json"; fi
           gh release create "$TAG" \
             "dist/NetEaseRadio_v${VER}_clean.zip" \
+            "dist/NetEaseRadio_v${VER}_delta.zip" \
             "dist/update.json" \
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
@@ -141,6 +147,6 @@ jobs:
             echo "### 已发布 v${{ steps.ver.outputs.version }}"
             echo ""
             echo "- Release: \`v${{ steps.ver.outputs.version }}\`"
-            echo "- 资产: \`NetEaseRadio_v${{ steps.ver.outputs.version }}_clean.zip\`、\`update.json\`"
+            echo "- 资产: \`NetEaseRadio_v${{ steps.ver.outputs.version }}_clean.zip\`（完整包）、\`NetEaseRadio_v${{ steps.ver.outputs.version }}_delta.zip\`（增量包）、\`update.json\`"
             echo "- 更新清单: https://github.com/${{ github.repository }}/releases/latest/download/update.json"
           } >> "$GITHUB_STEP_SUMMARY"

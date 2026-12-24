@@ -1,4 +1,4 @@
-# GTA6云电台 Mod v2.4 —— 交给 AI 的部署指令
+# GTA6云电台 Mod v2.5 —— 交给 AI 的部署指令
 
 > **给朋友的用法**：把整个压缩包解压，把 **本文件** 连同压缩包一起发给你的 AI（WorkBuddy），
 > 然后说一句「按这个文件帮我把云电台装好」。AI 会自行完成安装、路径探测、账号衔接、同步歌曲和验证。
@@ -25,7 +25,7 @@
 ## 从 Git 仓库安装（和压缩包等价）
 
 仓库：`https://github.com/yixiaowang-laobo/netease-radio-mod`（公开仓库，可直接 clone）
-发版 / 自动更新（v2.3）：push `main` 到 `VERSION` 新版本时，`.github/workflows/release.yml` 自动打纯净版并发布 GitHub Release（zip + `update.json`）；玩家面板顶栏「检查更新」读的就是 `releases/latest/download/update.json`。手动重打/预览可用 `python tools\make_clean_pkg.py --no-bump --out dist\xx.zip`。
+发版 / 自动更新（v2.3）：push `main` 到 `VERSION` 新版本时，`.github/workflows/release.yml` 自动打纯净版并发布 GitHub Release（完整包 zip + 增量包 `*_delta.zip` + `update.json`）；玩家面板顶栏「检查更新」读的就是 `releases/latest/download/update.json`。手动重打/预览可用 `python tools\make_clean_pkg.py --no-bump --out dist\xx.zip`。
 
 ```bash
 git clone https://github.com/yixiaowang-laobo/netease-radio-mod.git
@@ -91,7 +91,7 @@ v2.0 起根目录入口是 **`GTA6云电台.exe`**（双击弹出独立窗口 + 
 | 账号与音源 | 选音源（网易云 / QQ 音乐 / 酷狗音乐）+ 扫码登录 / 退出登录 | v2.0 新增 |
 | 歌单来源 | 搜索 / 勾选歌单、看歌（歌曲池主行的「歌单来源」按钮直接弹窗设置，不跳页）；点「保存」= 全部加入歌曲池 + 超上限自动扩容 | 取代手改 `config.json` 的 playlists |
 | 歌曲池 → 更多操作 → 清空歌曲池 | 直接删除 `music` 里的全部音频文件（不可恢复）；更多操作里只有这一个功能 | v2.0 新增 |
-| 顶栏「检查更新」小部件（v2.3） | 打开面板自动后台检查 GitHub 最新版本；发现新版本点「立即更新」一键下载 → 校验 SHA256 → 覆盖程序文件 → 自动重开面板（账号 / 设置 / 歌曲池 / 歌词不动；旧程序文件备份到 `%APPDATA%\NetEaseRadio\update_backup\<时间>`，失败自动回滚）；已是最新 / 检查失败 都有人话提示。每版第一次打开面板还会弹一次「本版更新要点」；顶栏「GitHub」小徽章直达项目仓库主页 |
+| 顶栏「检查更新」小部件（v2.3） | 打开面板自动后台检查 GitHub 最新版本；发现新版本点「立即更新」：v2.5 起优先增量更新（只下差异文件，通常约 2 MB；大文件缺失按 Range 补；失败回退完整包，下载支持断点续传与重试）→ 校验 SHA256 → 覆盖程序文件 → 自动重开面板（账号 / 设置 / 歌曲池 / 歌词不动；旧程序文件备份到 `%APPDATA%\NetEaseRadio\update_backup\<时间>`，失败自动回滚）；已是最新 / 检查失败 都有人话提示。每版第一次打开面板还会弹一次「本版更新要点」；顶栏「GitHub」小徽章直达项目仓库主页 |
 | 关于 → 日志与文件夹 | 弹窗里打开 music 文件夹；看 panel.log（面板操作记录 / 任务起止 / 接口异常）/ sync_radio.log / lyrics_pregen.log / vise.log（游戏内按键、音量、点播、歌词调整，带 `[HH:MM:SS]` 时间戳） | v2.0 新增 |
 | 任务输出（左侧导航） | 一键安装 / 更新、歌词预生成等任务的运行输出，按颜色区分步骤 / 成功 / 提示 / 失败 / 异常（接口或脚本报错也记在这里）；歌词预生成逐首列出每首歌结果（几行 / 无歌词 / 取失败 / 来自其他版本可能有差异），最后一行「歌曲池 N 首 → 歌词库 M 首（…）」；右上角「清除当前输出」「导出日志」（打包任务输出 + 操作记录 + panel.log / sync_radio.log / lyrics_pregen.log / vise.log 成 txt 到 `E:\GTA6导出`，没有 E 盘放桌面） | v2.0 新增 |
 
@@ -159,7 +159,7 @@ v2.0 起根目录入口是 **`GTA6云电台.exe`**（双击弹出独立窗口 + 
 ## 3. 包里有什么
 
 ```
-网易云电台Mod_v2.4/
+网易云电台Mod_v2.5/
 ├─ AI安装指令.md          ← 本文件，先读它
 ├─ README_必读.txt         ← 人类速览版
 ├─ GTA6云电台.exe          ← ★入口：双击打开本地面板（没有黑窗口；关窗进托盘）
