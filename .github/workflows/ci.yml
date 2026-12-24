@@ -49,10 +49,10 @@ jobs:
 
       # test_sources.py 会 import nr.sources → nr.api，顶层就 `import requests`；
       # 不装的话测试在 import 阶段就 ModuleNotFoundError（报错只在 stderr，看不出原因）。
-      # 装测试最小集：requests（模块顶层引用）+ cryptography（weapi 加密与解密行为测试使用）。
+      # 装测试最小集：requests、cryptography（weapi 加解密行为测试）、pillow（歌词小图像素对齐测试使用）。
       - name: 安装测试依赖
         shell: bash
-        run: python -m pip install --disable-pip-version-check requests cryptography
+        run: python -m pip install --disable-pip-version-check requests cryptography pillow
 
       - name: 环境信息
         shell: bash
