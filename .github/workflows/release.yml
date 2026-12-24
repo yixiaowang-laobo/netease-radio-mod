@@ -53,7 +53,7 @@ jobs:
 
       - name: 安装测试依赖
         shell: bash
-        run: python -m pip install --disable-pip-version-check requests
+        run: python -m pip install --disable-pip-version-check requests cryptography
 
       - name: 读取版本号
         id: ver
