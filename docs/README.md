@@ -139,4 +139,5 @@ python tools\install_mod.py --target "D:\你的VODKA目录" --yes
 
 <p align="center">
   <sub>项目仓库：<a href="https://github.com/yixiaowang-laobo/netease-radio-mod">github.com/yixiaowang-laobo/netease-radio-mod</a> · 作者：<a href="https://github.com/yixiaowang-laobo">yixiaowang-laobo</a></sub>
+  <br><sub>支持作者：<a href="https://afdian.com/a/yixiaowang196">爱发电 · afdian.com/a/yixiaowang196</a>（喜欢云电台的话，欢迎自愿支持）</sub>
 </p>
