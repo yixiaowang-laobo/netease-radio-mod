@@ -2225,9 +2225,24 @@ def api_pool_songs():
     # 对账（清幽灵记录、补登记磁盘文件）；有变化才写盘（save_state 会顺带重写游戏内歌单库）
     try:
         changed = S.prune_missing_tracks(st, primary) > 0
-        changed = (S.adopt_existing_files(st, primary) > 0) or changed
+        adopted = S.adopt_existing_files(st, primary)
+        changed = (adopted > 0) or changed
         if changed:
             S.save_state(st)
+            # 2026-12-24：补登记了新文件（玩家手动拖进 music 的歌）→ 歌词库 / now·next PNG
+            # 快照里还没有它们，游戏里这几首会「有歌名没歌词、正在播放条缺一块」。
+            # 后台自动补一次歌词预生成（走 --lyrics-only 主路径，不下载不登录）。
+            # 没有任务在跑才触发，避免和用户手动点的同步/预生成抢 JOB；触发失败静默，
+            # 玩家仍可手动点「预生成歌词」。
+            if adopted > 0:
+                ok_j, msg_j, _jid = start_job(
+                    "自动补歌词（发现 %d 首手动加的歌）" % adopted,
+                    [("按 music 现有文件重跑歌词预生成",
+                      _py("sync_radio.py", "--lyrics-only"), False)])
+                if ok_j:
+                    oplog("检测到 %d 首手动添加的歌曲，已自动开始补歌词" % adopted)
+                else:
+                    _plog_write("任务", "自动补歌词未触发：%s" % msg_j)
     except Exception:
         pass
     tracks = st.get("tracks") or {}
