@@ -560,7 +560,8 @@ end
 local SONG_LABEL_BASE = 9900000
 local SONG_LABEL_MOD = 10000
 local SONG_SCAN_PER_PROBE = 64
-local SONG_HEAD_SCAN = 32       -- 每次找不到时固定先扫 0..31（刚就绪时 n 很小；保持线上 v2.5 已验证开销）
+local SONG_HEAD_SCAN = 256      -- 每次找不到时固定先扫 0..255（刚就绪时 n 很小；跨局缓存 id 失效时一次探测也能扫过前 256 个标签）
+local probe_interval = PROBE_INTERVAL   -- 完整探测当前间隔（连续找不到时退避 0.15s→0.5s→1.0s，找到即恢复）
 
 -- 上次的标签 id 存进 vise.storage：脚本热重载（同一局游戏）后第一次探测就能命中。
 -- ⚠ 游戏重启后插件的 n 会从 0 重新数，旧 id 失效——所以 scan_idx 固定从 0 起，
@@ -629,7 +630,8 @@ local function probe_song()
     -- 2) 固定先扫 0..SONG_HEAD_SCAN-1：云电台刚就绪时插件把歌曲标签设成 9900000+n（n 从 0 起），
     --    这样第一次探测就能命中。之前只有线性扫描指针——刚打开电台时标签还没写，指针空扫越过 0，
     --    等标签创建后要绕一整圈 10000 个 id（≈23 秒）才扫回 0，表现为「刚开云电台按 Y 没反应、
-    --    切好几首歌后才有歌词」。头部固定扫 0..31，其余仍由 ③ 的线性扫描兜底。
+    --    切好几首歌后才有歌词」。扫描范围 0..255：跨局缓存 id 失效后一次探测可扫过前 256 个标签，
+    --    其余编号仍由 ③ 的线性扫描兜底。
     if found_id == nil then
         for idx = 0, SONG_HEAD_SCAN - 1 do
             local id = SONG_LABEL_BASE + idx
@@ -991,7 +993,7 @@ vise.on_tick(function(dt)
     -- ⚠ 每帧先快速看一眼「下一首」的标签（id+1）：换歌时插件会把标签写成 9900000+n+1，
     --   命中就立刻切歌，把识别延迟从「最多 0.15s」压到「最多 1 个 tick」——
     --   原来这 0.15s 就是「歌词整体偏慢」的固定来源（t 在认出歌的那一刻才归零，而音频已经开始放了）。
-    --   没命中才按 PROBE_INTERVAL 做完整探测（含 0..31 与线性扫描兜底）。
+    --   没命中才按 probe_interval 做完整探测（含头扫 0..255 与线性扫描兜底；连续找不到自动退避防 256 空转）。
     if state.on_custom then
         if not state.paused then
             state.probe = state.probe + dt_real
@@ -1001,20 +1003,33 @@ vise.on_tick(function(dt)
                 local okq, s = pcall(song_label, nid, "S")
                 quick = okq and s ~= ""
             end
-            if quick or state.probe >= PROBE_INTERVAL then
+            if quick or state.probe >= probe_interval then
                 state.probe = 0.0
                 local before = state.key
                 local ok, err = pcall(probe_song)
                 if not ok then
                     log_once("probe", "probe error: " .. tostring(err))
+                    probe_interval = 1.0
                 elseif quick and state.key == before then
                     -- 快速探测命中但歌没变（残留标签）：先停 2 秒，避免每帧都跑完整探测
                     state.quick_off_at = now
+                    probe_interval = PROBE_INTERVAL
+                elseif state.label_id ~= nil then
+                    -- 已认出当前标签：恢复 0.15s 快扫，后续换歌交给逐 tick 的 quick 快速通道
+                    probe_interval = PROBE_INTERVAL
+                else
+                    -- 连续找不到标签：0.15s → 0.5s → 1.0s 封顶退避；首次探测仍是 256 全速扫，不影响跨局首认速度
+                    if probe_interval < 0.5 then
+                        probe_interval = 0.5
+                    elseif probe_interval < 1.0 then
+                        probe_interval = 1.0
+                    end
                 end
             end
         end
     else
         state.probe = PROBE_INTERVAL
+        probe_interval = PROBE_INTERVAL
     end
 
     -- 只在云电台且游戏未暂停时累加歌曲时间（切走时冻结）。
