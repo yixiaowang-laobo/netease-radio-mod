@@ -423,12 +423,17 @@ class KugouSource(Source):
         数值有出入，这里只做「豪华档 / 普通档 / 音乐包」三档区分，认不出就按普通会员）。
         """
         vt = self.vip_type
-        if vt == 2:
+        try:
+            svip_lv = int(self._cookies.get("svip_level") or 0)
+        except (TypeError, ValueError):
+            svip_lv = 0
+        # 实机核对（get_my_info）：部分账号豪华会员 vip_type=6，SVIP 等级看 svip_level=1
+        if vt == 2 or svip_lv > 0:
             return "豪华VIP"
         if vt == 5:
             return "音乐包"
-        if vt:
-            return "普通会员"
+        if vt or svip_lv:
+            return "VIP会员"
         return ""
 
     @property
@@ -805,6 +810,8 @@ class KugouSource(Source):
                     or d.get("username") or "")
             if d.get("vip_type") is not None:
                 self._cookies["vip_type"] = str(d.get("vip_type") or 0)
+            if d.get("svip_level") is not None:
+                self._cookies["svip_level"] = str(d.get("svip_level") or 0)
             vip = bool(int(d.get("vip_type") or self._cookies.get("vip_type") or 0))
             return {"uid": str(d.get("userid") or self.userid),
                     "nickname": nick or ("酷狗用户 %s" % self.userid),
@@ -1088,24 +1095,24 @@ class KugouSource(Source):
                 continue
             n2 = norm(s.get("SongName"))
             a2 = norm(s.get("SingerName"))
-            if not n2:
+            # 严格同名（不做子串包含匹配：防止把「可不可以 (1.1x版)」当「可不可以」换掉原曲）
+            if not n2 or n2 != want_n:
                 continue
-            if n2 != want_n and want_n not in n2 and n2 not in want_n:
+            # 双方都有歌手时必须交集匹配
+            names2 = set(x.strip() for x in re.split(r"[/、,，&]", str(s.get("SingerName") or "")) if x.strip())
+            if want_arts and names2 and not (want_arts & names2):
                 continue
-            if want_a and a2 and want_a not in a2 and a2 not in want_a:
-                names2 = set(x.strip() for x in re.split(r"[/、,，&]", str(s.get("SingerName") or "")) if x.strip())
-                if not (want_arts & names2):
-                    continue
             try:
                 dur2 = int(float(s.get("Duration") or 0))
             except Exception:
                 dur2 = 0
-            # 时长差 ≤10s 优先（同一版本），没有时长达标的再退而取第一个同名同歌手
-            dur_ok = (not want_dur) or (not dur2) or abs(dur2 - want_dur) <= 10
-            cands.append((0 if dur_ok else 1, s, h2, dur2))
+            # 时长必须接近（双方时长已知时强制校验，不再退而选时长不符的版本）
+            if want_dur and dur2 and abs(dur2 - want_dur) > max(10.0, want_dur * 0.04):
+                continue
+            cands.append((0, s, h2, dur2))
         if not cands:
             return None
-        cands.sort(key=lambda x: x[0])
+        _, s, h2, dur2 = cands[0]
         _, s, h2, dur2 = cands[0]
         try:
             priv = int(s.get("Privilege") or 0)
@@ -1343,22 +1350,25 @@ class KugouSource(Source):
     def _v5_any(self, h, meta, q):
         """按 v5 取流：先传映射后的档位 q，取不到再退 128（免费歌不一定有 320/flac，
         不退的话会从「以前 128 能下」变成取不到）；album_id/audio_id 再兜底 0/0。
-        本次请求返回 status=2/3（要 VIP / 付费单曲）时直接放弃，不再换档位重复请求。"""
+        status=3（付费单曲，任何会员都不含）时直接放弃，不再换档位重复请求；
+        status=2（VIP 限制）在已登录会员账号下可能是 album_id/audio_id 错配导致，仍允许走完 0/0 兜底。"""
+        buy_only = int((meta or {}).get("_pay_type") or 0) >= 3 or int((meta or {}).get("_privilege") or 0) == 5
         v5 = self._v5_url(h, meta, quality=q)
         if v5:
             return v5
-        if self._v5_status in (2, 3):
+        # 只有元数据明确是付费单曲才在 status=3 早停；纯 status=3 可能是版权渠道或 album_id 参数错配
+        if self._v5_status == 3 and buy_only:
             return ""
         if q != "128":
             v5 = self._v5_url(h, meta, quality="128")
             if v5:
                 return v5
-            if self._v5_status in (2, 3):
+            if self._v5_status == 3 and buy_only:
                 return ""
         v5 = self._v5_url(h, meta, quality=q, album_id=0, audio_id=0)
         if v5:
             return v5
-        if q != "128" and self._v5_status not in (2, 3):
+        if q != "128":
             v5 = self._v5_url(h, meta, quality="128", album_id=0, audio_id=0)
         return v5
 
@@ -1386,7 +1396,7 @@ class KugouSource(Source):
                          "hash": h.lower(), "id": 0, "page_id": 1, "type": "audio"},
             "token": self.token,
             "tracker_param": {"all_m": 1, "auth": "", "is_free_part": 0, "key": key,
-                              "module_id": 0, "need_climax": 1, "need_xcdn": 1,
+                              "module_id": 0, "need_climax": 0, "need_xcdn": 1,
                               "open_time": "", "pid": "411", "pidversion": "3001",
                               "priv_vip_type": "6", "viptoken": self.vip_token},
             "userid": str(userid), "vip": self.vip_type,
@@ -1400,6 +1410,9 @@ class KugouSource(Source):
         entries = j.get("data") if isinstance(j.get("data"), list) else []
         for e in entries:
             if not isinstance(e, dict):
+                continue
+            # 明确拒绝高潮片段 / 试听片段（is_free_part=1），不能把片段当全曲入池
+            if e.get("is_free_part") or e.get("free_part") or e.get("isFreePart"):
                 continue
             urls = (e.get("url") or e.get("play_url") or e.get("backupUrl")
                     or e.get("backup_url") or [])
@@ -1430,7 +1443,7 @@ class KugouSource(Source):
         st = getattr(self, "_v5_status", None)
         label = self.vip_label()
         who = ("（当前账号：%s）" % label) if label else "（当前账号未检测到会员）"
-        if pay_type >= 3 or priv == 5 or st == 3:
+        if pay_type >= 3 or priv == 5:
             raise SourceError("酷狗：付费单曲 / 数字专辑，任何会员都不含，需在酷狗单独购买 %s" % who, KIND_VIP,
                               detail_kind="digital_album")
         if self.vip_type:

@@ -125,7 +125,12 @@ def test_qq():
     check("QQ _auth key", a["musickey"], "W_X123")
     check("QQ _auth loginType=1", a["loginType"], "1")
     check("QQ 无 key 未登录", qq.QQSource("uin=123")._auth(), None)
+    src._probe_login_user = lambda: ("net", {})   # 网络不可达 → 回退本地 cookie 判定
     check("QQ 登录判定：有 musickey", src.fetch_account()["uid"], "123")
+    src._probe_login_user = lambda: ("auth", {})  # 服务端明确拒绝凭据且续期失败 → 未登录
+    src._acc_cache = None
+    src._refresh_credential = lambda: False
+    check("QQ 服务端判凭据失效且续期失败 → fetch_account=None", src.fetch_account(), None)
     check("QQ 未登录 fetch_account", qq.QQSource("").fetch_account(), None)
     check("QQ 未登录 user_playlists 抛 auth", _kind_of(lambda: qq.QQSource("").user_playlists("1")), "auth")
 
@@ -736,11 +741,11 @@ def test_kugou_quality():
 
     def _fake_v5_pay(h, meta, quality="128", album_id=None, audio_id=None):
         calls.append(quality)
-        ks._v5_status = 3          # 付费单曲：换档位也没用
+        ks._v5_status = 3          # 付费单曲且元数据确认付费单曲：换档位也没用
         return ""
 
     ks._v5_url = _fake_v5_pay
-    check("酷狗 _v5_any 付费单曲直接放弃", ks._v5_any("abc", {}, "320") or "", "")
+    check("酷狗 _v5_any 付费单曲直接放弃", ks._v5_any("abc", {"_pay_type": 3}, "320") or "", "")
     check("酷狗 _v5_any 付费只请求 1 次不换档", len(calls), 1)
 
     calls.clear()
@@ -807,8 +812,10 @@ def test_panel_deps():
           panel._dep_err_text(RuntimeError("读取失败：No module named 'requests'")), panel.DEP_ERR_TEXT)
     check("_dep_err_text 非依赖异常原样返回空", panel._dep_err_text(RuntimeError("未找到网易云客户端数据目录")), "")
     check("DEP_ERR_TEXT 是人话", panel.DEP_ERR_TEXT, "缺少 Python 依赖，请点一键安装")
-    check_true("CORE_PKGS 含 requests / mutagen / cryptography / pillow",
-               set(panel.CORE_PKGS) == {"requests", "mutagen", "cryptography", "pillow"})
+    check_true("CORE_PKGS 含 requests / mutagen / cryptography / pillow / pypinyin",
+               set(panel.CORE_PKGS) == {"requests", "mutagen", "cryptography", "pillow", "pypinyin"})
+    check_true("核心依赖 import 检查串与包列表同源且含 pypinyin",
+               "pypinyin" in panel._CORE_IMPORT_CHECK and "import requests" in panel._CORE_IMPORT_CHECK)
 
     # 2) 实时入口：缺依赖时先补装（补装失败给人话，不再进到读 cookie / 歌单）
     old_ensure = panel._ensure_core_deps
@@ -3023,7 +3030,7 @@ def test_vip_detail_and_auto_lyrics():
 
     ne = NEApi.NetEase("")
     ne.song_meta = lambda sid: {"fee": 4}
-    ne._json = lambda *a, **k: {"data": [{"url": None, "fee": 4}]}
+    ne._fetch_url_level = lambda sid, lv, enc: {"data": [{"url": None, "fee": 4}]}
     try:
         ne.song_url("123")
         check("fee=4 应抛 ApiError", False, True)
@@ -3031,7 +3038,7 @@ def test_vip_detail_and_auto_lyrics():
         check("fee=4 购买专辑 detail_kind=digital_album", getattr(e, "detail_kind", ""), "digital_album")
         check("fee=4 被识别为 VIP 类永久限制", netease._kind_from_message(str(e)), base.KIND_VIP)
     ne.song_meta = lambda sid: {"fee": 0}
-    ne._json = lambda *a, **k: {"data": [{"url": "https://example.com/x.mp3", "freeTrialInfo": {"start": 0}}]}
+    ne._fetch_url_level = lambda sid, lv, enc: {"data": [{"url": "https://example.com/x.mp3", "freeTrialInfo": {"start": 0}}]}
     try:
         ne.song_url("124")
         check("试听应抛 ApiError", False, True)
@@ -3048,6 +3055,7 @@ def test_vip_detail_and_auto_lyrics():
 
     qs = qq.QQSource("uin=123; qqmusic_key=K")
     qs._cookies["is_vip"] = "1"
+    qs._probe_login_user = lambda: ("net", {})   # 离线/网络异常走本地 cookie 缓存判定
     acc = qs.fetch_account()
     check("QQ 老 cookie 有 is_vip 识别为会员", (acc.get("vip"), acc.get("vip_label")), (True, "绿钻VIP"))
     qs.song_meta = lambda mid: {"id": "qq:" + str(mid), "name": "测试", "artists": "歌手",
@@ -3109,6 +3117,294 @@ def test_vip_detail_and_auto_lyrics():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_vip_stream_and_deps_hardening():
+    """2026-12-24 深夜 VIP 取流 + QQ 双扫码登录 + 依赖硬门禁的行为回归测试（全 mock 离线）。"""
+    import base64
+    import time as _time
+    import types as _types
+    from nr import api as NEApi
+    from nr import qq_mqtt as QM
+    from nr.sources import kugou, netease, qq
+    from nr.sources import base
+
+    # ---- 1. QQ 会员档位解析（基于实机 SRFVipQuery_V2 字段） ----
+    # curtime 用一个固定值，避免测试随时间漂移：2026-12-24 12:00:00 本地时间戳
+    cur_ts = int(_time.mktime((2026, 12, 24, 12, 0, 0, 0, 0, -1)))
+    check("QQ 豪华绿钻 iSuperVip=1 → 豪华绿钻",
+          qq._parse_qq_vip_map({"iVipFlag": 1, "iSuperVip": 1,
+                                "sOverDateTime": "2027-01-24 22:22:59",
+                                "superEndTime": "2027-01-24 22:22:59"}, cur_ts),
+          (True, "豪华绿钻"))
+    check("QQ 普通绿钻 iSuperVip=0 → 绿钻会员",
+          qq._parse_qq_vip_map({"iVipFlag": 1, "iSuperVip": 0,
+                                "sOverDateTime": "2027-01-24 22:22:59"}, cur_ts),
+          (True, "绿钻会员"))
+    check("QQ 已过到期时间 → 不算会员",
+          qq._parse_qq_vip_map({"iVipFlag": 1, "iSuperVip": 1,
+                                "sOverDateTime": "2020-01-01 00:00:00",
+                                "superEndTime": "2020-01-01 00:00:00"}, cur_ts),
+          (False, ""))
+
+    # ---- 2. QQ purl 格式与 sip 拼接 ----
+    check("QQ 两段文件名 purl 合法识别", qq._purl_valid("M800abc.def.mp3?guid=1&vkey=x", "M800", "mp3"), True)
+    check("QQ 加密 mflac 或错前缀 purl 被拒", (
+        qq._purl_valid("F0M0abc.mflac?vkey=x", "F000", "flac"),
+        qq._purl_valid("M500abc.mp3?vkey=x", "M800", "mp3")), (False, False))
+    u_sip = qq._stream_url_from_sip("M800x.mp3?v=1", ["http://ws.stream.qqmusic.qq.com/", "http://sjy6.stream.qqmusic.qq.com/"])
+    check("QQ 优先用非 ws 的 sip 并强制 https",
+          u_sip, "https://sjy6.stream.qqmusic.qq.com/M800x.mp3?v=1")
+
+    # ---- 3. QQ 防假登录：换票失败且兜底 token 验证不过 → 拒绝登录、不写 cookie ----
+    qs = qq.QQSource("")
+    calls_apply = []
+
+    class FakeDevReject:
+        def post_musicu(self, module, method, param, cred=None, overrides=None, timeout=15):
+            if method == "GetLoginUserInfo":
+                return 0, 1000, {}, {}
+            return 0, 1000, {}, {}
+
+    qs._qr_dev = FakeDevReject()
+    qs._close_qr_mqtt = lambda: None
+    old_apply = qs._apply_credential_cookies
+    qs._apply_credential_cookies = lambda *a, **k: calls_apply.append(1)
+    try:
+        qs._finish_mobile_login("qid1", {"cookies": {
+            "qqmusic_uin": {"value": "123456789"}, "qqmusic_key": {"value": "ONCE_TOKEN"},
+            "tmeLoginType": {"value": "2"}}})
+        check("QQ 换票失败且 token 验证失败应抛错", False, True)
+    except base.SourceError as e:
+        check("QQ 换票失败拒绝假登录（抛 KIND_AUTH）", e.kind, "auth")
+        check("QQ 无效凭据绝不写进 cookie", calls_apply, [])
+    finally:
+        qs._apply_credential_cookies = old_apply
+
+    # 换票成功路径：完整 cookie 字段映射（refresh_key、str_musicid、encryptUin → encrypt_uin、设备持久化）
+    qs2 = qq.QQSource("")
+    class FakeDevOK(QM.AndroidDevice):
+        def __init__(self):
+            super().__init__(open_udid="u" * 32, qimei="q" * 36, qimei36="q36" * 12)
+
+        def post_musicu(self, module, method, param, cred=None, overrides=None, timeout=15):
+            if method == "Login":
+                check("QQ Login 换票 comm 用 tmeLoginType=6", (overrides or {}).get("tmeLoginType"), 6)
+                return 0, 0, {"musickey": "REAL_MUSICKEY_123", "loginType": 2,
+                              "musicid": 123456, "str_musicid": "123456",
+                              "refresh_key": "RK123", "openid": "OID",
+                              "refresh_token": "RT", "encryptUin": "ENC_UIN_ABC"}, {}
+            raise AssertionError("换票成功不应多走兜底验证")
+    qs2._qr_dev = FakeDevOK()
+    qs2._close_qr_mqtt = lambda: None
+    qs2.fetch_account = lambda: {"uid": "123456", "nickname": "测试昵称", "vip": True, "vip_label": "豪华绿钻"}
+    # fetch_account 里只缓存 acc 不改 is_vip，手动模拟真实 fetch_account 写缓存的效果
+    real_fa = qs2.fetch_account
+    def fake_fa():
+        qs2._vip_cache = (True, "豪华绿钻")
+        qs2._cookies["is_vip"] = "1"
+        qs2._cookies["vip_label_cache"] = "豪华绿钻"
+        return {"uid": "123456", "nickname": "测试昵称", "vip": True, "vip_label": "豪华绿钻"}
+    qs2.fetch_account = fake_fa
+    res_ok = qs2._finish_mobile_login("qidOK", {"cookies": {
+        "qqmusic_uin": {"value": "123456"}, "qqmusic_key": {"value": "MQTT_TOKEN"},
+        "tmeLoginType": {"value": "2"}}})
+    check("QQ 换票成功返回 success 且带会员", (res_ok["status"], res_ok["account"]["vip_label"]), ("success", "豪华绿钻"))
+    ck_saved = res_ok["auth"]["cookie"]
+    s_worker = qq.QQSource(ck_saved)
+    check("QQ 保存的 cookie 重开实例继承会员与档位", s_worker._vip_info(), (True, "豪华绿钻"))
+    check("QQ 保存的 cookie 含续期与私有歌单字段",
+          (s_worker._cookies.get("refresh_key"), s_worker._cookies.get("encrypt_uin")),
+          ("RK123", "ENC_UIN_ABC"))
+    check("HTTP Cookie 头不含非 ASCII 昵称", "中文昵称" in (s_worker.http.headers.get("Cookie") or ""), False)
+
+    # ---- 4. QQ 取流两段文件名 / 网页备援 / 错误分类 ----
+    qs3 = qq.QQSource("uin=123; qqmusic_key=K; tmeLoginType=2; str_musicid=123")
+    qs3.song_meta = lambda sid: {"id": "qq:" + sid, "name": "歌", "artists": "手", "duration": 200,
+                                 "_media_mid": "MMID1234567890", "_pay_play": 1, "_pay_track_price": 0}
+    seen_fns = []
+    def fake_android_ok(module, method, param):
+        seen_fns.append(param["filename"][0])
+        return 0, 0, {"sip": [], "midurlinfo": [{"songmid": "M1", "filename": param["filename"][0],
+                     "purl": param["filename"][0] + "?vkey=V", "result": 0}]}, {}
+    # 注意 mid 长度任意，匹配 songmid 字段
+    qs3.song_meta = lambda sid: {"id": "qq:" + sid, "name": "歌", "artists": "手", "duration": 200,
+                                 "_media_mid": "MMID1234567890", "_pay_play": 1, "_pay_track_price": 0}
+    def fake_android_ok2(module, method, param):
+        seen_fns.append(param["filename"][0])
+        return 0, 0, {"sip": ["http://sjy6.stream.qqmusic.qq.com/"],
+                      "midurlinfo": [{"songmid": param["songmid"][0], "filename": param["filename"][0],
+                                      "purl": param["filename"][0] + "?vkey=V", "result": 0}]}, {}
+    qs3._call_android = fake_android_ok2
+    m_q, url_q = qs3.song_url("M1", "exhigh")
+    check("QQ exhigh 优先 M800 且文件名含 songmid+media_mid 两段",
+          seen_fns[0], "M800M1MMID1234567890.mp3")
+    check("QQ exhigh 320k 返回完整 URL 与码率", (m_q["ext"], m_q["br"], url_q.startswith("https://")),
+          ("mp3", 320000, True))
+
+    # 安卓 104003 → 网页播放器备援成功
+    qs3._call_android = lambda mod, meth, param: (0, 0, {"midurlinfo": [{"filename": param["filename"][0], "purl": "", "result": 104003}]}, {})
+    web_calls = []
+    def fake_web_ok(body):
+        web_calls.append(1)
+        return {"req_0": {"code": 0, "data": {"sip": ["http://dl.stream.qqmusic.qq.com/"], "midurlinfo": [
+            {"filename": "F000x.flac", "purl": "F000M1MMID1234567890.flac?vkey=W", "result": 0}]}}}
+    # 把 song_url quality 设为 lossless 时前缀 F000 匹配
+    qs3._call_web_musicu = fake_web_ok
+    m_w, u_w = qs3.song_url("M1", "lossless")
+    check("QQ 安卓 104003 时网页播放器备援拿到 FLAC", (m_w["ext"], bool(web_calls)), ("flac", True))
+
+    # 网络全挂 → KIND_NETWORK（非永久、不跨源）
+    def net_fail_android(mod, meth, param):
+        raise base.SourceError("网络失败", base.KIND_NETWORK)
+    def net_fail_web(body):
+        raise base.SourceError("网络失败", base.KIND_NETWORK)
+    qs3._call_android = net_fail_android
+    qs3._call_web_musicu = net_fail_web
+    try:
+        qs3.song_url("M1", "exhigh")
+        check("QQ 网络故障不应成功", False, True)
+    except base.SourceError as e:
+        check("QQ 取流网络故障分类 KIND_NETWORK（不误判 VIP/无版权）", (e.kind, e.permanent), ("network", False))
+
+    # ---- 5. 网易云 weapi 与 VIP 分类 ----
+    body_w = NEApi.weapi_encrypt({"ids": "[123]", "level": "lossless", "encodeType": "flac"},
+                                 csrf="CSRF123", rand_key="abcdefghijklmnop")
+    check("weapi encSecKey 256 位 hex", len(body_w["encSecKey"]), 256)
+    # 用已知 rand_key 反解两层 AES 验证参数原文可还原（密码学行为测试）
+    from cryptography.hazmat.primitives import padding as sympad
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    layer2 = _dec_str_raw(base64.b64decode(body_w["params"]), "abcdefghijklmnop").decode("utf-8")
+    pt_bytes = _dec_str_raw(base64.b64decode(layer2.encode("utf-8")), NEApi._WEAPI_NONCE)
+    payload_json = json.loads(pt_bytes.decode("utf-8"))
+    check("weapi 加密参数可还原且带 csrf_token",
+          (payload_json.get("csrf_token"), payload_json.get("level"), payload_json.get("encodeType")),
+          ("CSRF123", "lossless", "flac"))
+
+    ne = NEApi.NetEase("MUSIC_U=abc; __csrf=CSRF123")
+    check("set_cookie 自动补 os=pc 与 appver", (
+        "os=pc" in ne.cookie, "appver=" in ne.cookie, "MUSIC_U=abc" in ne.cookie), (True, True, True))
+    ne._vip_label = "黑胶VIP"
+    ne.song_meta = lambda sid: {"fee": 8, "id": sid}
+    ne._fetch_url_level = lambda sid, lv, enc: {"data": [{"url": None, "fee": 1}]}
+    try:
+        ne.song_url("1", "exhigh")
+        check("fee=8 失败应抛错", False, True)
+    except NEApi.ApiError as e:
+        check("fee=8 会员曲不再误判数字专辑", (e.kind, e.detail_kind), ("vip", "vip"))
+
+    # exhigh 只给试听 → lossless 给出完整 FLAC 全曲
+    ne.song_meta = lambda sid: {"fee": 1, "id": sid}
+    lv_calls = []
+    def fake_levels(sid, lv, enc):
+        lv_calls.append((lv, enc))
+        if lv == "exhigh":
+            return {"data": [{"url": "http://m/ex.mp3", "freeTrialInfo": {"start": 0}, "br": 320000}]}
+        return {"data": [{"url": "http://m/full.flac", "freeTrialInfo": None, "type": "flac", "br": 950000}]}
+    ne._fetch_url_level = fake_levels
+    m_n, u_n = ne.song_url("2", "exhigh")
+    check("exhigh 试听时自动尝试 lossless FLAC 并返回 https 无损流",
+          (lv_calls[:2], m_n["ext"], u_n), ([("exhigh", "mp3"), ("lossless", "flac")], "flac", "https://m/full.flac"))
+
+    # 风控 -460 → kind=risk，适配层 SourceError permanent=False（不跨源、不拉黑）
+    ne._fetch_url_level = lambda sid, lv, enc: {"code": -460, "message": "网络环境风险", "data": []}
+    ns = netease.NetEaseSource("MUSIC_U=abc")
+    ns.api.song_meta = lambda sid: {"fee": 1, "id": str(sid)}
+    ns.api._fetch_url_level = ne._fetch_url_level
+    ns.api._vip_label = "黑胶VIP"
+    try:
+        ns.song_url("3", "exhigh")
+        check("风控应抛 SourceError", False, True)
+    except base.SourceError as e:
+        check("网易云风控 -460 → KIND_RISK 非永久跳过", (e.kind, e.permanent), ("risk", False))
+    # 空 data → kind=network
+    ns.api._fetch_url_level = lambda sid, lv, enc: {"code": 200, "data": []}
+    try:
+        ns.song_url("4", "exhigh")
+        check("空 data 应抛 SourceError", False, True)
+    except base.SourceError as e:
+        check("网易云空 data → KIND_NETWORK 非永久跳过", (e.kind, e.permanent), ("network", False))
+
+    # ---- 6. seen 不拉黑 VIP ----
+    import sync_radio as S
+    check("KIND_VIP 跳过不再写入 seen 黑名单",
+          (S._should_record_seen(S.KIND_VIP, True), S._should_record_seen(S.KIND_NOCOPYRIGHT, True),
+           S._should_record_seen(S.KIND_NOTFOUND, True)),
+          (False, True, True))
+
+    # ---- 7. 酷狗 svip_level、_search_alt 严格匹配、need_climax=0 ----
+    ks_v = kugou.KugouSource("token=T; userid=42; vip_type=6; svip_level=1")
+    check("酷狗 vip_type=6 且 svip_level=1 → 豪华VIP", ks_v.vip_label(), "豪华VIP")
+    ks_v2 = kugou.KugouSource("token=T; userid=42; vip_type=6")
+    check("酷狗 vip_type=6 无 svip_level → VIP会员（不再乱叫普通会员）", ks_v2.vip_label(), "VIP会员")
+
+    ks_s = kugou.KugouSource("")
+    meta_orig = {"name": "可不可以", "artists": "丁当", "duration": 240}
+    def fake_search_lists(lists):
+        ks_s._request = lambda *a, **k: {"data": {"lists": lists}}
+        return ks_s._search_alt("orig_hash", meta_orig)
+    check("酷狗 _search_alt 拒绝 1.1x 版子串同名替换",
+          fake_search_lists([{"FileHash": "h1", "SongName": "可不可以 (1.1x版)", "SingerName": "丁当", "Duration": 240}]),
+          None)
+    check("酷狗 _search_alt 拒绝时长差过大的同名歌",
+          fake_search_lists([{"FileHash": "h2", "SongName": "可不可以", "SingerName": "丁当", "Duration": 150}]),
+          None)
+    check("酷狗 _search_alt 拒绝歌手不交集",
+          fake_search_lists([{"FileHash": "h3", "SongName": "可不可以", "SingerName": "别人", "Duration": 240}]),
+          None)
+    r_exact = fake_search_lists([{"FileHash": "GOODHASH", "SongName": "可不可以", "SingerName": "丁当", "Duration": 242}])
+    check("酷狗 _search_alt 接受同名同歌手时长一致版本", r_exact[0] if r_exact else None, "goodhash")
+
+    # _v5_any status=2 不再直接掐死 0/0 兜底
+    ks_a = kugou.KugouSource("token=T; userid=1")
+    v5_calls = []
+    def fake_v5_url(h, meta, quality="128", album_id=None, audio_id=None):
+        v5_calls.append((quality, album_id, audio_id))
+        ks_a._v5_status = 2
+        if album_id == 0 and audio_id == 0 and quality == "128":
+            return {"url": "http://x/full.mp3", "ext": "mp3", "br": 128000, "size": 0}
+        return ""
+    ks_a._v5_url = fake_v5_url
+    r_v5 = ks_a._v5_any("h", {"_album_id": 5, "_audio_id": 6}, "320")
+    check("酷狗 _v5_any status=2 仍做 0/0 兜底救回会员流", bool(r_v5), True)
+
+    # ---- 8. 登录线程硬门禁：依赖补装失败时绝不调用任何登录接口 ----
+    import panel
+    old_ensure = panel._ensure_core_deps
+    old_get_source = panel.get_source
+    called_src = []
+    old_login = dict(panel.LOGIN)
+    try:
+        panel._ensure_core_deps = lambda reason="": False
+        panel.get_source = lambda *a, **k: called_src.append(1)
+        with panel.LOGIN_LOCK:
+            panel.LOGIN.update({"seq": 77701, "running": True, "done": False, "stop": False, "message": ""})
+        panel._login_worker(77701, "netease")
+        check("登录线程依赖补装失败 → 不调用 get_source/login_qr 且置 error",
+              (called_src, panel.LOGIN["status"], panel.LOGIN["running"]), ([], "error", False))
+        with panel.LOGIN_LOCK:
+            panel.LOGIN.update({"seq": 77702, "running": True, "done": False, "stop": False, "message": ""})
+        panel._login_worker(77702, "netease", "browser")
+        check("浏览器登录同样受登录依赖硬门禁拦截", panel.LOGIN["status"], "error")
+    finally:
+        panel._ensure_core_deps = old_ensure
+        panel.get_source = old_get_source
+        with panel.LOGIN_LOCK:
+            panel.LOGIN.update(old_login)
+    print()
+
+
+def _dec_str_raw(raw, key_s):
+    from cryptography.hazmat.primitives import padding as sympad
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    d = Cipher(algorithms.AES(key_s.encode()), modes.CBC(NEApi_IV_LOCAL())).decryptor().update(raw)
+    unp = sympad.PKCS7(128).unpadder()
+    return unp.update(d) + unp.finalize()
+
+
+def NEApi_IV_LOCAL():
+    from nr import api as NEApi
+    return NEApi._WEAPI_IV
+
+
 def main():
     test_keys()
     test_errors()
@@ -3148,6 +3444,7 @@ def main():
     test_tools_cleanup()
     test_panel_notice_and_brand()
     test_vip_detail_and_auto_lyrics()
+    test_vip_stream_and_deps_hardening()
     print()
     if FAILS:
         print("%d 项失败：" % len(FAILS))

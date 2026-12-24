@@ -269,6 +269,15 @@ def _dur_sec(v):
     return f / 1000.0 if f > 10000 else f
 
 
+def _should_record_seen(kind, permanent):
+    """跳过一首歌时是否写进 state["seen"]（永久跳过名单）。
+
+    VIP / 会员限制跳过不写 seen：登录态或会员档位变化后必须能再次尝试；
+    无版权 / 已下架 / 不存在才按原约定记入 seen（--all 保存歌单仍会重试）。
+    """
+    return bool(permanent) and kind != KIND_VIP
+
+
 def _cross_other_providers(current):
     """除当前音源外的两家（跨源兜底的候选平台）。"""
     cur = normalize_provider(current)
@@ -3047,6 +3056,8 @@ def main():
             try:
                 if hasattr(src, "api") and hasattr(s, "api") and hasattr(src.api, "_meta_cache"):
                     s.api._meta_cache = src.api._meta_cache
+                if hasattr(src, "api") and hasattr(s, "api") and getattr(src.api, "_vip_label", ""):
+                    s.api._vip_label = src.api._vip_label
             except Exception:
                 pass
             _tls.src = s
@@ -3109,9 +3120,10 @@ def main():
             detail = str(e) if e is not None else ""
             log.info("  跳过 %s（%s%s）", _skip_label(src, sid), label,
                      ("：" + detail) if detail and detail != label else "")
-            # 只有永久不可用（VIP / 无版权 / 不存在）才记进 seen；限流/网络/风控/未登录不能拉黑
+            # 只有「无版权 / 不存在」才记进 seen；VIP / 会员限制不记 seen ——
+            # 否则玩家开会员前或 cookie 失效时跳过的歌会被永久拉黑，开通会员后正常同步不再重试。
             permanent = bool(r.get("permanent"))
-            if permanent and sid not in seen:
+            if _should_record_seen(k, permanent) and sid not in seen:
                 seen.add(sid)
                 state["seen"].append(sid)
             # 2026-12-22 跨源兜底：当前音源永久取不到（VIP / 无版权 / 不存在）→

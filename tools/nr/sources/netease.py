@@ -6,7 +6,7 @@ import time
 
 from .base import (
     KIND_AUTH, KIND_NETWORK, KIND_NOCOPYRIGHT, KIND_NOTFOUND, KIND_OTHER,
-    KIND_RATELIMIT, KIND_VIP, Source, SourceError, make_key,
+    KIND_RATELIMIT, KIND_RISK, KIND_VIP, Source, SourceError, make_key,
 )
 from ..api import ApiError, NetEase, RateLimitError
 from ..humanerr import human_err
@@ -283,8 +283,15 @@ class NetEaseSource(Source):
         except RateLimitError as e:
             raise SourceError(human_err(e), KIND_RATELIMIT)
         except ApiError as e:
-            # detail_kind：api.song_url 细分的 "digital_album" / "trial" / "vip"（汇总分列用）
-            raise SourceError(human_err(e), _kind_from_message(e),
+            # 优先采用 api.song_url 显式写上的 kind（避免风控/空返回/网络错被文案猜成永久无版权）；
+            # 没有显式 kind 时才回退文案归类。
+            explicit_kind = getattr(e, "kind", "") or ""
+            valid_kinds = (KIND_AUTH, KIND_NETWORK, KIND_NOCOPYRIGHT, KIND_NOTFOUND,
+                           KIND_RATELIMIT, KIND_RISK, KIND_VIP, KIND_OTHER)
+            kind = explicit_kind if explicit_kind in valid_kinds else _kind_from_message(e)
+            if kind == KIND_RATELIMIT:
+                raise SourceError(human_err(e), KIND_RATELIMIT)
+            raise SourceError(human_err(e), kind,
                               detail_kind=getattr(e, "detail_kind", "") or _detail_from_message(str(e)))
         m = dict(meta)
         m["id"] = make_key(PREFIX, raw)

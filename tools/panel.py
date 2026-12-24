@@ -59,7 +59,7 @@ import sync_radio as S  # noqa: E402
 from nr import updater as U  # noqa: E402
 from nr import upgrade as UP  # noqa: E402
 
-VERSION = "2.5.1"
+VERSION = "2.5.2"
 TOKEN = secrets.token_urlsafe(18)
 ROOT = os.path.dirname(HERE)   # 面板安装目录根（tools 的上一级）：自动更新覆盖的就是这里
 # 面板里允许打开的外链（固定常量，前端只能传 key，不能传任意 URL）
@@ -1481,6 +1481,14 @@ def _browser_login_worker(seq, provider="netease"):
 
 
 def _login_worker(seq, provider, mode=""):
+    # 登录硬门禁（线程内二次把关）：即使绕过 login_start 或依赖状态在启动瞬间变化，
+    # 也先确保依赖齐全再碰登录接口；补装失败明确置 error，绝不带病扫码/开浏览器。
+    if not _ensure_core_deps("登录依赖自检"):
+        with LOGIN_LOCK:
+            if LOGIN["seq"] == seq:
+                LOGIN.update({"status": "error", "message": DEP_ERR_TEXT,
+                              "running": False, "done": True})
+        return
     if provider == "netease" and mode == "browser":
         _browser_login_worker(seq, provider)
         return
@@ -1788,10 +1796,22 @@ def _fmt_argv(argv):
         return "?"
 
 
-def _deps_missing():
-    r = subprocess.run(_py("-c", "import requests, mutagen, cryptography, PIL"), cwd=HERE,
+# 核心依赖唯一真源：模块名 → pip 包名。
+# 除登录/读 cookie 必需 4 件套外，含 sync_radio 写歌词排序用到的 pypinyin
+# （以前 _has_imports 只查 4 个包，pypinyin 缺失时 deps_ok 仍显示 True、同步跑到一半才炸）。
+_CORE_DEPS = (("requests", "requests"), ("mutagen", "mutagen"), ("cryptography", "cryptography"),
+              ("PIL", "pillow"), ("pypinyin", "pypinyin"))
+_CORE_IMPORT_CHECK = "import " + ", ".join(m for m, _ in _CORE_DEPS)
+
+
+def _probe_core_imports():
+    r = subprocess.run(_py("-c", _CORE_IMPORT_CHECK), cwd=HERE,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return r.returncode != 0
+    return r.returncode == 0
+
+
+def _deps_missing():
+    return not _probe_core_imports()
 
 
 def _pip_cmd(mirror, pkgs):
@@ -1825,10 +1845,8 @@ def _has_imports(force=False):
     now = time.time()
     if not force and _DEPS_CACHE["ok"] is not None and now - _DEPS_CACHE["t"] < 8:
         return _DEPS_CACHE["ok"]
-    r = subprocess.run(_py("-c", "import requests, mutagen, cryptography, PIL"), cwd=HERE,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     _DEPS_CACHE["t"] = now
-    _DEPS_CACHE["ok"] = (r.returncode == 0)
+    _DEPS_CACHE["ok"] = _probe_core_imports()
     return _DEPS_CACHE["ok"]
 
 
@@ -1837,7 +1855,7 @@ def _has_imports(force=False):
 # 判齐全的那 4 个包，补完 deps_ok 立刻变 true，不会出现「登录能用了但横幅还说缺依赖」。
 # 不整包 PIP_PKGS（含 qrcode / pywebview / pystray / pypinyin，后者还要走 sdist 构建、慢又容易失败）——
 # 够用就行，剩下的留给「一键安装 / 更新」。mutagen 纯 Python、cryptography 带 Rust 轮子，正常 Python 秒装。
-CORE_PKGS = ["requests", "mutagen", "cryptography", "pillow"]
+CORE_PKGS = [pip_name for _mod, pip_name in _CORE_DEPS]
 DEP_ERR_TEXT = "缺少 Python 依赖，请点一键安装"
 _DEPS_FIX_LOCK = threading.Lock()
 
@@ -1848,10 +1866,8 @@ def _deps_need_fix():
     ck = _DEPS_CACHE["core"]
     if ck["ok"] is not None and now - ck["t"] < 8:
         return not ck["ok"]
-    r = subprocess.run(_py("-c", "import requests, mutagen, cryptography, PIL"), cwd=HERE,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     ck["t"] = now
-    ck["ok"] = (r.returncode == 0)
+    ck["ok"] = _probe_core_imports()
     return not ck["ok"]
 
 

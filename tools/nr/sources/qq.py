@@ -13,6 +13,7 @@ import json
 import random
 import re
 import time
+import uuid
 from urllib.parse import quote, unquote
 
 import requests
@@ -34,11 +35,14 @@ SOURCE_ID = "qq"
 #   未按内容定名而在 radio.log 刷 "skipped unreadable"（且 Ogg Opus 插件不认）。
 #   链里继续只要 flac / mp3 / m4a —— 这三种扩展名最稳，不需要依赖 Ogg 解码。
 #   （media_mid 取不到 mp3/m4a 时会自动退回用 songmid 再取一次，见 song_url。）
+# 2026-12-24 取流修正（上游 playbackFiles 实测）：
+#   完整未加密文件只用 C400(m4a) / M500(128k mp3) / M800(320k mp3) / F000(flac)，
+#   不碰 F0M0/O4M0 等加密容器，也不把 AI00 臻品母带放首位；exhigh 对应「极高 320k」→ 先试 M800。
+#   文件名必须是两段：prefix + songmid + media_mid + ext（只写一段 CDN 会 403）。
 PREFIX_CHAIN = {
-    "lossless": [("AI00", "flac"), ("Q001", "flac"), ("F000", "flac"),
-                 ("M500", "mp3"), ("C400", "m4a")],
-    "exhigh": [("M500", "mp3"), ("C400", "m4a")],
-    "higher": [("M500", "mp3"), ("C400", "m4a")],
+    "lossless": [("F000", "flac"), ("M800", "mp3"), ("M500", "mp3"), ("C400", "m4a")],
+    "exhigh": [("M800", "mp3"), ("M500", "mp3"), ("C400", "m4a")],
+    "higher": [("M500", "mp3"), ("C400", "m4a"), ("M800", "mp3")],
     "standard": [("M500", "mp3"), ("C400", "m4a")],
 }
 
@@ -59,6 +63,56 @@ def qq_gtk(s):
     for ch in str(s or ""):
         h += (h << 5) + ord(ch)
     return h & 0x7FFFFFFF
+
+
+def _parse_qq_vip_map(im, curtime):
+    """把 SRFVipQuery_V2 的 infoMap[uin] 解析成 (vip, label)。
+
+    实测字段（2026-12-24 豪华绿钻账号）：
+      iVipFlag=1 绿钻有效；iSuperVip=1 为豪华绿钻（超级会员）；
+      sOverDateTime / superEndTime 是 'YYYY-MM-DD HH:MM:SS' 到期时间，curtime 是服务端当前秒时间戳。
+    """
+    im = im if isinstance(im, dict) else {}
+
+    def _i(v):
+        try:
+            return int(v or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    now_s = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(curtime or time.time())))
+
+    def _active(end_val):
+        s = str(end_val or "").strip()
+        return (not s) or (s > now_s)
+
+    end = im.get("sOverDateTime") or im.get("sOverDate")
+    vip = bool(_i(im.get("iVipFlag"))) and _active(end)
+    svip = bool(_i(im.get("iSuperVip"))) and _active(im.get("superEndTime") or end)
+    label = "豪华绿钻" if (vip and svip) else ("绿钻会员" if vip else "")
+    return vip, label
+
+
+def _purl_valid(purl, prefix, ext):
+    """校验返回的 purl 文件名是否真是我们要的未加密完整音频（防假链接 / 加密文件）。"""
+    name = str(purl or "").split("?", 1)[0]
+    if not name or "/" in name:
+        name = name.rsplit("/", 1)[-1]
+    want_ext = "." + str(ext or "").lower().lstrip(".")
+    if not name.lower().endswith(want_ext):
+        return False
+    return name.startswith(prefix)
+
+
+def _stream_url_from_sip(purl, sips):
+    """按上游返回的 sip 拼完整播放 URL，强制 https；sip 缺省用兼容域名兜底。"""
+    sips = [str(s) for s in (sips or []) if s]
+    base = next((s for s in sips if not s.startswith("http://ws")), None) or (
+        sips[0] if sips else "https://sjy6.stream.qqmusic.qq.com/")
+    base = base.replace("http://", "https://", 1)
+    if not base.endswith("/"):
+        base += "/"
+    return base + str(purl or "").lstrip("/")
 
 
 def parse_ptui(text):
@@ -115,11 +169,25 @@ class QQSource(Source):
         self._qr_mode = "qq"        # "qq" = 手机 QQ 扫码（ptqrshow）；"qqmusic" = QQ 音乐 App 扫码（MQTT）
         self._qr_qid = ""
         self._qr_mqtt = None
+        self._qr_dev = None          # QQ 音乐 App 扫码本次的安卓设备身份（取码与换票必须同一台）
+        self._acc_cache = None       # (timestamp, account_dict) fetch_account 短期缓存
+        self._vip_cache = None       # (vip_bool, label) 本会话内已查询到的会员结果
+        self._vkey_diag = {}         # 最近一次取流的上游返回码摘要（用于区分无权限/版权/网络）
         self._sync_cookie()
 
     # ---------------- cookie / 登录态 ----------------
     def _sync_cookie(self):
-        ck = _cookie_str(self._cookies)
+        # HTTP 请求头只允许 latin-1：中文昵称等仅作本地缓存持久化在 .cookie 字符串里，
+        # 绝不能直接塞进 HTTP Cookie 头（否则后续所有请求 UnicodeEncodeError）。
+        # 也不把本地缓存标记字段发给 QQ 服务器。
+        parts = []
+        for k, v in sorted(self._cookies.items()):
+            s = str(v or "").strip()
+            if not s or k in ("qq_nickname", "vip_label_cache"):
+                continue
+            if all(32 <= ord(ch) < 127 for ch in k) and all(32 <= ord(ch) < 127 for ch in s):
+                parts.append("%s=%s" % (k, s))
+        ck = "; ".join(parts)
         if ck:
             self.http.headers["Cookie"] = ck
         else:
@@ -127,6 +195,8 @@ class QQSource(Source):
 
     def set_cookie(self, cookie):
         self._cookies = _cookie_dict(cookie)
+        self._acc_cache = None
+        self._vip_cache = None
         self._sync_cookie()
 
     def _close_qr_mqtt(self):
@@ -167,9 +237,134 @@ class QQSource(Source):
                 "inCharset": "utf-8", "outCharset": "utf-8", "notice": 0,
                 "platform": "yqq.json", "needNewCode": 1, "tmeAppID": "qqmusic"}
         if a:
-            comm.update({"uid": a["uin"], "qq": a["uin"], "loginUin": a["uin"],
-                         "authst": a["musickey"], "tmeLoginType": a["loginType"]})
+            lt = a.get("loginType") or "2"
+            comm.update({"uin": a["uin"], "uid": a["uin"], "qq": a["uin"], "loginUin": a["uin"],
+                         "authst": a["musickey"], "tmeLoginType": int(lt) if str(lt).isdigit() else lt})
         return comm
+
+    # ---------------- 安卓凭据请求（真实登录会话下的取流 / 会员查询共用） ----------------
+    def _login_type_num(self):
+        a = self._auth() or {}
+        try:
+            return int(a.get("loginType") or 2)
+        except (TypeError, ValueError):
+            return 2
+
+    def _cred_dict(self):
+        a = self._auth() or {}
+        mid = a.get("uin") or self._cookies.get("str_musicid") or ""
+        return {"musicid": mid, "str_musicid": str(self._cookies.get("str_musicid") or mid),
+                "musickey": a.get("musickey") or "", "loginType": self._login_type_num()}
+
+    def _device_from_cookies(self):
+        """从持久化 cookie 还原同一台安卓设备（多线程 worker 实例共享同一设备身份）。"""
+        from .. import qq_mqtt as QM
+        c = self._cookies
+        saved = {
+            "open_udid": c.get("open_udid") or "",
+            "android_id": c.get("d_aid") or "",
+            "qimei": c.get("qimei") or "",
+            "qimei36": c.get("qimei36") or "",
+            "session_uid": c.get("s_uid") or "",
+            "session_sid": c.get("s_sid") or "",
+            "os_release": c.get("d_osver") or "10",
+        }
+        dev = QM.AndroidDevice(**saved)
+        # 把设备标识写回 _cookies（.cookie 字符串随之带上，子线程 worker 实例可一致还原）
+        self._cookies.update({
+            "open_udid": dev.open_udid, "d_aid": dev.android_id,
+            "qimei": dev.qimei, "qimei36": dev.qimei36,
+            "s_uid": dev.session_uid, "s_sid": dev.session_sid, "d_osver": dev.os_release,
+        })
+        return dev
+
+    def _call_android(self, module, method, param, timeout=15):
+        from ..qq_mqtt import QqMqttError
+        cred = self._cred_dict()
+        dev = self._device_from_cookies()
+        try:
+            gc, uc, d, sub = dev.post_musicu(module, method, param, cred=cred, timeout=timeout)
+        except QqMqttError as e:
+            raise SourceError(str(e), KIND_NETWORK)
+        return gc, uc, d, sub
+
+    def _call_web_musicu(self, body, timeout=15):
+        """官方网页播放器身份的 musicu 调用（备援取流用：凭证走 Cookie，comm 不带 authst）。"""
+        from ..qq_mqtt import credential_cookie_header
+        a = self._auth()
+        if not a:
+            raise SourceError("未登录 QQ 音乐", KIND_AUTH)
+        mid = str(self._cookies.get("str_musicid") or a["uin"])
+        key = a.get("musickey") or ""
+        gtk = qq_gtk(key)
+        comm = {"ct": 24, "cv": 4747474, "platform": "yqq.json", "format": "json",
+                "inCharset": "utf-8", "outCharset": "utf-8", "notice": 0, "needNewCode": 1,
+                "uin": mid, "g_tk": gtk, "g_tk_new_20200303": gtk}
+        b = dict(body)
+        b["comm"] = comm
+        try:
+            r = self.http.post("https://u.y.qq.com/cgi-bin/musicu.fcg",
+                               data=json.dumps(b, ensure_ascii=False).encode("utf-8"),
+                               headers={"Content-Type": "application/json;charset=UTF-8",
+                                        "Cookie": credential_cookie_header(self._cred_dict())},
+                               timeout=timeout)
+            j = r.json()
+        except Exception as e:
+            raise SourceError("QQ 音乐网页取流请求失败：%s" % human_err(e), KIND_NETWORK)
+        return j
+
+    def _apply_credential_cookies(self, data, login_type, device=None):
+        """把 Login/QQLogin 返回的凭据完整映射为可持久化、可续期的会话 cookie。"""
+        data = data or {}
+        key = str(data.get("musickey") or data.get("music_key") or data.get("qqmusic_key") or "").strip()
+        if not key:
+            raise SourceError("QQ 音乐登录返回缺少 musickey", KIND_AUTH)
+        smid = str(data.get("str_musicid") or "").strip()
+        rid = str(data.get("musicid") or data.get("uin") or "").strip()
+        mid = (smid if smid and smid != "0" else "") or (rid if rid and rid != "0" else "") or str(self._cookies.get("musicid") or "")
+        lt = int(data.get("loginType") or login_type or 2)
+        c = {
+            "uin": mid, "musicid": mid, "str_musicid": str(smid or mid),
+            "musickey": key, "qqmusic_key": key, "qm_keyst": key,
+            "tmeLoginType": str(lt),
+        }
+        # 续期与私有歌单必需字段（上游 login.py / authenticatedReads.ts 字段名）
+        for src_k, dst_k in (("openid", "openid"), ("refresh_token", "refresh_token"),
+                             ("encrypt_refresh_token", "refresh_token"),
+                             ("access_token", "access_token"), ("unionid", "unionid"),
+                             ("refresh_key", "refresh_key"), ("encryptUin", "encrypt_uin"),
+                             ("encrypt_uin", "encrypt_uin")):
+            v = data.get(src_k)
+            if v and (dst_k not in c):
+                c[dst_k] = str(v)
+            elif v:
+                c[dst_k] = str(v)
+        # 微信账号（loginType=1）补充网页端字段
+        if lt == 1:
+            c["login_type"] = "2"
+            c["wxuin"] = mid
+        else:
+            c["login_type"] = "1"
+        # 保留登录过程收集到的其他有用 cookie（如 p_skey / ptcz），但剔除旧会话残留的冲突键
+        merged = dict(self._cookies)
+        for k in ("uin", "p_uin", "qqmusic_uin", "musicid", "str_musicid", "musickey", "qqmusic_key",
+                  "qm_keyst", "tmeLoginType", "vip_type", "is_vip", "vip_label_cache"):
+            merged.pop(k, None)
+        merged.update(c)
+        self._cookies = merged
+        self._acc_cache = None
+        self._vip_cache = None
+        if device is not None:
+            self._qr_dev = device
+            self._device_from_cookies_write(device)
+        self._sync_cookie()
+
+    def _device_from_cookies_write(self, dev):
+        self._cookies.update({
+            "open_udid": dev.open_udid, "d_aid": dev.android_id,
+            "qimei": dev.qimei, "qimei36": dev.qimei36,
+            "s_uid": dev.session_uid, "s_sid": dev.session_sid, "d_osver": dev.os_release,
+        })
 
     # ---------------- 底层请求 ----------------
     def _post_musicu(self, body, timeout=15):
@@ -199,6 +394,7 @@ class QQSource(Source):
             except Exception as e:
                 raise SourceError("获取 QQ 音乐扫码二维码失败：%s" % human_err(e), KIND_NETWORK)
             self._qr_qid = q["qrcode_id"]
+            self._qr_dev = q.get("device")
             return {"key": q["qrcode_id"], "image": q["image"], "url": "",
                     "expires": q.get("expires") or 300}
         try:
@@ -308,51 +504,70 @@ class QQSource(Source):
         return {"status": "waiting", "message": "请用 QQ音乐 App 扫码"}
 
     def _finish_mobile_login(self, qid, payload):
-        """MQTT cookies 事件 → music.login.LoginServer/Login 换 musickey → 写登录态。"""
+        """MQTT cookies 事件 → Login 换正式 musickey → GetLoginUserInfo 真验证 → 写登录态。
+
+        2026-12-24 根因修复：以前用浏览器 UA + 网页 comm 调 Login 换票，上游因缺真 QIMEI 和
+        安卓会话直接回 code=1000；失败后代码「静默退回」把一次性 MQTT token 当正式 musickey
+        存下来并报「登录成功」——后续所有请求实际都是匿名游客（VIP 显示无会员、会员曲 104003）。
+        现在：
+          1. 取码与换票共用同一台安卓 device（含真 QIMEI 和 GetSession uid/sid）+ 安卓 UA；
+          2. 换票失败时的兜底 token 必须先通过 GetLoginUserInfo 验证才接受，否则报错，绝不假登录；
+          3. 最终统一由 fetch_account 再校验一次，通过才返回 success。
+        """
+        from ..qq_mqtt import QqMqttError, bootstrap_android_device
         cookies_obj = payload.get("cookies") if isinstance(payload, dict) else {}
         cookies_obj = cookies_obj if isinstance(cookies_obj, dict) else {}
 
         def _val(x):
-            return x.get("value") if isinstance(x, dict) else x
+            v = x.get("value") if isinstance(x, dict) else x
+            return "" if v is None else str(v)
 
-        musicid = str(_val(cookies_obj.get("qqmusic_uin")) or "")
-        mqtt_token = str(_val(cookies_obj.get("qqmusic_key")) or "")
-        login_type = str(_val(cookies_obj.get("tmeLoginType")) or "6")
-        if not musicid or not mqtt_token:
+        musicid = _val(cookies_obj.get("qqmusic_uin")).strip()
+        mqtt_token = _val(cookies_obj.get("qqmusic_key")).strip()
+        lt_mqtt = _val(cookies_obj.get("tmeLoginType")).strip()
+        if not musicid or not mqtt_token or not qid:
             raise SourceError("扫码成功但没拿到 QQ 音乐凭证", KIND_AUTH)
-        comm = {"ct": 11, "cv": 14090008, "v": 14090008, "format": "json",
-                "inCharset": "utf-8", "outCharset": "utf-8", "notice": 0,
-                "platform": "yqq.json", "needNewCode": 1, "tmeAppID": "qqmusic",
-                "tmeLoginType": 6}
-        mid_param = int(musicid) if musicid.isdigit() else musicid
-        body = {"comm": comm,
-                "req": {"module": "music.login.LoginServer", "method": "Login",
-                        "param": {"musicid": mid_param, "qrCodeID": qid, "token": mqtt_token}}}
-        data = {}
+
+        dev = self._qr_dev or bootstrap_android_device()
+        # 上游口径：QQ音乐 App 通道 loginType 非微信（MQTT 回调 1）时先按 6 换票，正式类型以回包为准
+        lt_acct = 1 if lt_mqtt == "1" else 6
+        mid_param = int(musicid) if (musicid.isdigit() and len(musicid) <= 19) else musicid
+
+        cred = None
+        ex_uc = -1
         try:
-            j = self._post_musicu(body)
-            req = j.get("req") or {}
-            if j.get("code") in (0, None) and req.get("code") in (0, None):
-                data = req.get("data") or {}
-        except Exception:
-            data = {}
-        if not data:
-            # 换票失败时退回 MQTT 推送的 token（部分账号可直接用）
-            data = {"musicid": musicid, "musickey": mqtt_token, "loginType": login_type}
-        key = data.get("musickey") or data.get("music_key") or data.get("qqmusic_key") or mqtt_token
-        mid = str(data.get("musicid") or data.get("str_musicid") or musicid)
-        cookies = {"uin": mid, "musicid": mid, "musickey": key,
-                   "qqmusic_key": key, "qm_keyst": key,
-                   "tmeLoginType": str(data.get("loginType") or login_type or 6)}
-        for k in ("openid", "refresh_token", "access_token", "unionid", "str_musicid",
-                  "encrypt_uin", "refresh_key"):
-            if data.get(k):
-                cookies[k] = str(data[k])
-        self._cookies = cookies
-        self._sync_cookie()
+            gc, uc, d, sub = dev.post_musicu(
+                "music.login.LoginServer", "Login",
+                {"musicid": mid_param, "qrCodeID": qid, "token": mqtt_token},
+                overrides={"tmeLoginType": 6})
+            ex_uc = uc
+            if gc == 0 and uc == 0 and d.get("musickey"):
+                cred = dict(d)
+                cred.setdefault("loginType", int(d.get("loginType") or lt_acct))
+        except QqMqttError:
+            pass
+
+        if cred is None:
+            # 兜底：MQTT token 本身有时就是 musickey —— 必须过 GetLoginUserInfo 才算数
+            direct = {"musicid": musicid, "str_musicid": musicid,
+                      "musickey": mqtt_token, "loginType": lt_acct}
+            try:
+                gc2, uc2, _d2, _s2 = dev.post_musicu(
+                    "music.UserInfo.userInfoServer", "GetLoginUserInfo", {}, cred=direct)
+                if gc2 == 0 and uc2 == 0:
+                    cred = direct
+            except QqMqttError:
+                pass
+
+        if cred is None:
+            raise SourceError("QQ 音乐登录换票未通过（接口码 %s），请重新扫码（建议用 QQ音乐 App 扫码）"
+                              % ex_uc, KIND_AUTH)
+
+        lt_final = int(cred.get("loginType") or lt_acct)
+        self._apply_credential_cookies(cred, lt_final, device=dev)
         acc = self.fetch_account()
         if not acc:
-            raise SourceError("扫码成功但未拿到 QQ 音乐登录态", KIND_AUTH)
+            raise SourceError("QQ 音乐登录态校验未通过，请重新扫码", KIND_AUTH)
         self._close_qr_mqtt()
         return {"status": "success", "message": "登录成功", "account": acc,
                 "auth": {"cookie": self.cookie, "uid": acc["uid"], "nickname": acc["nickname"]}}
@@ -410,14 +625,15 @@ class QQSource(Source):
         if not m:
             raise SourceError("QQ 授权没有完成（没拿到登录凭证），请重新扫码", KIND_AUTH)
         code = unquote(m.group(1))
-        body = {"comm": {"g_tk": 5381, "platform": "yqq", "ct": 24, "cv": 0},
-                "req": {"module": "QQConnectLogin.LoginServer", "method": "QQLogin",
-                        "param": {"code": code}}}
+        body = {"comm": {"g_tk": qq_gtk(gtk_src), "platform": "yqq.json", "ct": 24,
+                         "cv": 4747474, "format": "json", "tmeLoginType": 2},
+                "req_0": {"module": "QQConnectLogin.LoginServer", "method": "QQLogin",
+                          "param": {"code": code}}}
         r2 = s.post("https://u.y.qq.com/cgi-bin/musicu.fcg",
-                    data=json.dumps(body).encode("utf-8"),
+                    data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
                     headers={"Referer": "https://y.qq.com/portal/wx_redirect.html?login_type=1&surl=https://y.qq.com/",
                              "Origin": "https://y.qq.com",
-                             "Content-Type": "application/x-www-form-urlencoded",
+                             "Content-Type": "application/json;charset=UTF-8",
                              "Cookie": _cookie_str(cookies)}, timeout=15)
         for c in r2.cookies:
             cookies[c.name] = c.value
@@ -425,55 +641,195 @@ class QQSource(Source):
             j = r2.json()
         except Exception:
             raise SourceError("QQ 登录接口返回了看不懂的内容，请稍后重试", KIND_NETWORK)
-        if j.get("code") not in (0, None) or (j.get("req") or {}).get("code") not in (0, None):
-            msg = ((j.get("req") or {}).get("message") or (j.get("req") or {}).get("msg")
+        req_j = j.get("req_0") or j.get("req") or {}
+        if j.get("code") not in (0, None) or req_j.get("code") not in (0, None):
+            msg = (req_j.get("message") or req_j.get("msg")
                    or j.get("message") or "code=%s" % j.get("code"))
             raise SourceError("QQ 登录失败：%s" % msg, KIND_AUTH)
-        data = (j.get("req") or {}).get("data") or {}
-        key = data.get("musickey") or data.get("music_key") or data.get("qqmusic_key") or ""
-        if key:
-            cookies["musickey"] = key
-            cookies["qqmusic_key"] = key
-            cookies["qm_keyst"] = key
-        mid = data.get("musicid") or data.get("uin") or data.get("userid") or ""
-        if mid and not cookies.get("uin"):
-            cookies["uin"] = str(mid)
-        if data.get("refresh_key"):
-            cookies["refresh_key"] = data["refresh_key"]
-        if data.get("refresh_token"):
-            cookies["refresh_token"] = data["refresh_token"]
-        if data.get("encrypt_uin"):
-            cookies["encrypt_uin"] = data["encrypt_uin"]
-        # 2026-12-24：登录响应里带会员信息就记下来（vipType：1=豪华绿钻 2=普通绿钻 3=绿钻豪华版），
-        # fetch_account 的 vip_label 细分要用；没有就不写（保持旧登录态兼容）。
-        vt = data.get("vipType") or data.get("vip_type")
-        if vt is not None:
+        data = req_j.get("data") or {}
+        if not data.get("musickey"):
+            raise SourceError("QQ 登录换票未返回 musickey，请重新扫码", KIND_AUTH)
+        self._cookies = dict(cookies)
+        self._apply_credential_cookies(data, int(data.get("loginType") or 2),
+                                       device=self._device_from_cookies())
+        # 保留 OAuth 原始 cookie 里的 p_skey 等供 g_tk / 兼容接口使用（已在 merged 里）
+        return self._cookies
+
+    def _call_web_user_rpc(self, module, method, param):
+        """以官方网页 comm 身份调用用户/会员 RPC（给网页 QQLogin 凭据或非 QIMEI 会话兜底）。"""
+        a = self._auth()
+        if not a:
+            raise SourceError("未登录 QQ 音乐", KIND_AUTH)
+        mid = str(self._cookies.get("str_musicid") or a["uin"])
+        gtk = qq_gtk(a.get("musickey") or "")
+        body = {"comm": {"ct": 24, "cv": 4747474, "platform": "yqq.json", "format": "json",
+                         "inCharset": "utf-8", "outCharset": "utf-8", "notice": 0, "needNewCode": 1,
+                         "uin": mid, "g_tk": gtk, "g_tk_new_20200303": gtk,
+                         "qq": mid, "authst": a.get("musickey") or "",
+                         "tmeLoginType": self._login_type_num()},
+                "req_0": {"module": module, "method": method, "param": param}}
+        j = self._post_musicu(body)
+        sub = j.get("req_0") or {}
+        try:
+            uc = int(sub.get("code"))
+        except (TypeError, ValueError):
+            uc = -1
+        return (uc, sub.get("data") if isinstance(sub.get("data"), dict) else {})
+
+    def _probe_login_user(self):
+        """用服务端 GetLoginUserInfo 验证会话真伪并读昵称。
+
+        返回 (status, data)：'ok' 有效 / 'auth' 上游明确报凭据失效（1000/104400/104401）/
+        'net' 网络或临时错误（不把一次网络抖动当成登出）。安卓/网页两种身份各试一次。
+        """
+        codes = []
+        net_err = 0
+        try:
+            gc, uc, d, _sub = self._call_android(
+                "music.UserInfo.userInfoServer", "GetLoginUserInfo", {})
+            codes.append(uc)
+            if gc == 0 and uc == 0:
+                return "ok", d
+        except SourceError:
+            net_err += 1
+        try:
+            uc2, d2 = self._call_web_user_rpc("music.UserInfo.userInfoServer", "GetLoginUserInfo", {})
+            codes.append(uc2)
+            if uc2 == 0:
+                return "ok", d2
+        except SourceError:
+            net_err += 1
+        if any(c in (1000, 104400, 104401) for c in codes):
+            return "auth", {}
+        return "net", {}
+
+    def _query_vip(self):
+        """查绿钻会员状态与档位（SRFVipQuery_V2）；网络或接口异常返回 None（不覆盖已知缓存）。"""
+        a = self._auth() or {}
+        uid = str(self._cookies.get("str_musicid") or a.get("uin") or "")
+        if not uid:
+            return None
+        data = None
+        try:
+            gc, uc, d, _sub = self._call_android(
+                "userInfo.VipQueryServer", "SRFVipQuery_V2", {"uin_list": [uid]})
+            if gc == 0 and uc == 0 and (d.get("infoMap") or {}):
+                data = d
+        except SourceError:
+            pass
+        if data is None:
             try:
-                cookies["vip_type"] = str(int(vt))
-            except (TypeError, ValueError):
+                uc2, d2 = self._call_web_user_rpc(
+                    "userInfo.VipQueryServer", "SRFVipQuery_V2", {"uin_list": [uid]})
+                if uc2 == 0 and (d2.get("infoMap") or {}):
+                    data = d2
+            except SourceError:
                 pass
-        if data.get("vip") is not None:
-            cookies["is_vip"] = "1" if data.get("vip") else ""
-        return cookies
+        if data is None:
+            return None
+        try:
+            cur = int(data.get("curtime") or time.time())
+        except (TypeError, ValueError):
+            cur = int(time.time())
+        im = (data.get("infoMap") or {}).get(uid)
+        if not isinstance(im, dict) or not im:
+            return None
+        return _parse_qq_vip_map(im, cur)
+
+    def _refresh_credential(self):
+        """musickey 过期时用 refresh_key 静默续期（上游 login.py refreshLogin 参数契约）。"""
+        c = self._cookies
+        if not (c.get("refresh_key") or c.get("refresh_token")):
+            return False
+        a = self._auth()
+        if not a:
+            return False
+        param = {
+            "openid": str(c.get("openid") or ""),
+            "refresh_token": str(c.get("refresh_token") or ""),
+            "str_musicid": str(c.get("str_musicid") or a["uin"]),
+            "musickey": a.get("musickey") or "",
+            "unionid": str(c.get("unionid") or ""),
+            "refresh_key": str(c.get("refresh_key") or ""),
+            "loginMode": 2,
+        }
+        from ..qq_mqtt import QqMqttError
+        try:
+            gc, uc, d, _sub = self._device_from_cookies().post_musicu(
+                "music.login.LoginServer", "Login", param, cred=self._cred_dict(),
+                overrides={"tmeLoginType": self._login_type_num()})
+        except QqMqttError:
+            return False
+        key = d.get("musickey") if (gc == 0 and uc == 0) else None
+        if not key:
+            return False
+        for src_k in ("musickey", "refresh_key", "refresh_token", "access_token", "openid", "unionid"):
+            if d.get(src_k):
+                c[src_k] = str(d[src_k])
+        c["qqmusic_key"] = c["musickey"]
+        c["qm_keyst"] = c["musickey"]
+        if d.get("loginType"):
+            c["tmeLoginType"] = str(d.get("loginType"))
+        self._acc_cache = None
+        self._vip_cache = None
+        self._sync_cookie()
+        return True
 
     def fetch_account(self):
-        """QQ 音乐没有便宜可靠的登录态探测接口（GetLoginUserInfo 对有效会话也返回 500003，
-        见参考实现注释）——这里只做本地判断：有 musickey 就认为已登录，昵称从 cookie 取。
+        """校验 QQ 音乐登录态（GetLoginUserInfo）并查询会员档位（SRFVipQuery_V2）。
 
-        2026-12-24：会员档位细分（vip_type：1=豪华绿钻 2=普通绿钻 3=绿钻豪华版，
-        认不出的非 0 值按「绿钻会员」显示；扫码响应里带 vipType 时自动记录）。
+        2026-12-24 修复「开了豪华绿钻却提示无会员 / 失效会话假登录」：
+          · 不再只看本地 cookie 有 musickey 就当登录成功——服务端明确拒绝（1000/104400/104401）
+            且续期失败后返回 None（未登录）；
+          · 昵称取 info.nick（上游实测返回在 info 下）；
+          · 会员按 iVipFlag + sOverDateTime 判有效，iSuperVip 判豪华绿钻；
+          · 网络异常时不误登出，回退本地缓存。
         """
         a = self._auth()
         if not a:
             return None
+        if self._acc_cache and time.time() - self._acc_cache[0] < 30:
+            return dict(self._acc_cache[1])
+        st, d = self._probe_login_user()
+        if st == "auth":
+            if self._refresh_credential():
+                st, d = self._probe_login_user()
+            if st == "auth":
+                self._vip_cache = (False, "")
+                return None
         nick = (self._cookies.get("qq_nickname") or self._cookies.get("nick")
                 or self._cookies.get("nickname") or "")
         vip, label = self._vip_info()
-        return {"uid": a["uin"], "nickname": nick or ("QQ " + str(a["uin"]) if a["uin"] else "QQ 用户"),
-                "vip": vip, "vip_label": label}
+        if st == "ok":
+            info = d.get("info") or d.get("Info") or {}
+            if isinstance(info, dict):
+                nick = (info.get("nick") or info.get("Nick") or info.get("nickname")
+                        or info.get("NickName") or nick)
+            vq = self._query_vip()
+            if vq is not None:
+                vip, label = vq
+                self._vip_cache = (vip, label)
+                # 同步进 cookie 字符串，让 sync 工作线程新建的 QQSource(cookie) 也继承会员结果
+                self._cookies["is_vip"] = "1" if vip else ""
+                self._cookies["vip_label_cache"] = label
+            if nick:
+                self._cookies["qq_nickname"] = str(nick)
+            self._sync_cookie()
+        acc = {"uid": a["uin"], "nickname": nick or ("QQ " + str(a["uin"]) if a["uin"] else "QQ 用户"),
+               "vip": bool(vip), "vip_label": label}
+        if st == "ok":
+            self._acc_cache = (time.time(), acc)
+        else:
+            self._acc_cache = None   # 网络兜底的本地结果不缓存，下次继续尝试真实校验
+        return dict(acc)
 
     def _vip_info(self):
-        """返回 (是否会员, 档位文案)：vt 未知但旧 cookie 有 vip/is_vip 时仍算会员并给兜底标签。"""
+        """返回 (是否会员, 档位文案)：优先用已查到的会员结果；离线回退缓存 cookie。"""
+        if self._vip_cache is not None:
+            return self._vip_cache
+        cached_label = self._cookies.get("vip_label_cache") or ""
+        if self._cookies.get("is_vip") and cached_label:
+            return True, cached_label
         try:
             vt = int(self._cookies.get("vip_type") or 0)
         except (TypeError, ValueError):
@@ -602,12 +958,18 @@ class QQSource(Source):
                 "album": album.get("name", ""),
                 "pic": "",
                 "fee": pay.get("pay_play"),
-                # 2026-12-24 VIP 细分：QQ 的 pay 对象字段（仅内部用，下划线前缀不写进标签）
-                #   pay_play=1 需要付费/会员才能播；pay_track_price=1 单曲付费（数字专辑类）；
-                #   pay_download=1 付费下载。pay_track_price 优先按「数字专辑/单曲购买」提示。
+                # 2026-12-24 实机字段核对（track_info.pay）：
+                #   pay_play=1 绿钻会员可播（note: 会员曲也常标 price_track=200 单曲售价，但会员可直接听！）；
+                #   price_track / price_album 是标价（分），pay_status=1 表示已购买。
+                # 保留 _pay_track_price 兼容旧测试/调用；真正判定「单独购买专辑」由 song_url 结合
+                # _pay_play / _price_track / _pay_status 和实际上游 result 码判断，不凭标价一刀切。
                 "_pay_play": pay.get("pay_play") or 0,
                 "_pay_track_price": pay.get("pay_track_price") or 0,
-                "_pay_download": pay.get("pay_download") or 0}
+                "_price_track": pay.get("price_track") or 0,
+                "_price_album": pay.get("price_album") or 0,
+                "_pay_status": pay.get("pay_status") or 0,
+                "_pay_month": pay.get("pay_month") or 0,
+                "_pay_download": pay.get("pay_download") or pay.get("pay_down") or 0}
 
     def song_meta(self, sid):
         mid = strip_prefix(sid, PREFIX)
@@ -623,25 +985,86 @@ class QQSource(Source):
         # QQ 没有批量详情接口（CgiGetDiss 一次能拿 300 首，但只对歌单内歌曲）
         return 0
 
-    def _vkey(self, mid, prefixes):
-        filenames = ["%s%s%s.%s" % (p, mid, mid, ext) for p, ext in prefixes]
-        body = {"comm": {"cv": 4747474, "ct": 24, "format": "json",
-                         "inCharset": "utf-8", "outCharset": "utf-8", "notice": 0,
-                         "platform": "yqq.json", "needNewCode": 1, "uin": 0},
-                "req_1": {"module": "music.vkey.GetVkey", "method": "UrlGetVkey",
-                          "param": {"guid": str(random.randint(10 ** 9, 10 ** 10 - 1)),
-                                    "songmid": [mid], "songtype": [0], "uin": "0",
-                                    "loginflag": 1, "platform": "20",
-                                    "filename": filenames}}}
-        j = self._post_musicu(body)
-        infos = ((j.get("req_1") or {}).get("data") or {}).get("midurlinfo") or []
-        by_name = {x.get("filename"): x for x in infos if isinstance(x, dict)}
-        for p, ext in prefixes:
-            fn = "%s%s%s.%s" % (p, mid, mid, ext)
-            info = by_name.get(fn) or {}
-            purl = info.get("purl") or ""
-            if purl:
-                return purl, ext, p
+    def _vkey(self, mid, media_mid, prefixes):
+        """取 QQ 完整音频 URL：安卓身份 UrlGetVkey 主路径 + 官方网页播放器身份备援。
+
+        返回 (完整URL, ext, 前缀)；拿不到返回 ("", "", "")。
+        文件名严格用两段 `prefix + songmid + media_mid + ext`（上游 playbackFiles.ts：
+        只送一段虽然可能返回 purl，但 CDN 下载会 403）。
+        """
+        mmedia = str(media_mid or mid)
+        uin_str = str((self._auth() or {}).get("uin") or "0")
+        guid = uuid.uuid4().hex
+        diag = {"had_net_err": False, "got_api": False, "results": []}
+        self._vkey_diag = diag
+
+        # 去重保序，最多 4 个候选前缀（正常第 1 个就命中）
+        chain = []
+        for p, e in prefixes:
+            if (p, e) not in chain:
+                chain.append((p, e))
+        chain = chain[:4]
+
+        # 1) 安卓身份（带 QIMEI / qq / authst / tmeLoginType + Cookie）
+        for pre, ext in chain:
+            fn = "%s%s%s.%s" % (pre, mid, mmedia, ext)
+            param = {"filename": [fn], "guid": guid, "songmid": [mid], "songtype": [0],
+                     "uin": uin_str, "ctx": 0}
+            try:
+                gc, uc, d, _sub = self._call_android("music.vkey.GetVkey", "UrlGetVkey", param)
+            except SourceError:
+                diag["had_net_err"] = True
+                continue
+            if uc in (1000, 104400, 104401):
+                raise SourceError("QQ 音乐登录已失效，请重新扫码登录", KIND_AUTH)
+            diag["got_api"] = True
+            infos = d.get("midurlinfo") or []
+            for x in infos:
+                if not isinstance(x, dict):
+                    continue
+                diag["results"].append((x.get("result"), x.get("pneedbuy") or 0, x.get("isbuy") or 0))
+            for x in infos:
+                if not isinstance(x, dict):
+                    continue
+                if x.get("songmid") and str(x.get("songmid")) != mid:
+                    continue
+                purl = x.get("purl") or ""
+                if purl and _purl_valid(purl, pre, ext):
+                    return _stream_url_from_sip(purl, d.get("sip")), ext, pre
+
+        # 2) 备援：官方网页播放器身份（上游实测同一会员账号 App 身份被挡的歌网页播放器能放全曲）
+        if self._auth():
+            for pre, ext in chain:
+                fn = "%s%s%s.%s" % (pre, mid, mmedia, ext)
+                body = {"req_0": {"module": "music.vkey.GetVkey", "method": "UrlGetVkey",
+                                  "param": {"filename": [fn], "guid": guid, "songmid": [mid],
+                                            "songtype": [0], "uin": uin_str, "loginflag": 1,
+                                            "platform": "20"}}}
+                try:
+                    j = self._call_web_musicu(body)
+                except SourceError:
+                    diag["had_net_err"] = True
+                    continue
+                req0 = j.get("req_0") or {}
+                uc = req0.get("code")
+                if uc in (1000, 104400, 104401):
+                    raise SourceError("QQ 音乐登录已失效，请重新扫码登录", KIND_AUTH)
+                d = req0.get("data") or {}
+                diag["got_api"] = True
+                infos = d.get("midurlinfo") or []
+                for x in infos:
+                    if not isinstance(x, dict):
+                        continue
+                    diag["results"].append((x.get("result"), x.get("pneedbuy") or 0, x.get("isbuy") or 0))
+                for x in infos:
+                    if not isinstance(x, dict):
+                        continue
+                    if x.get("songmid") and str(x.get("songmid")) != mid:
+                        continue
+                    purl = x.get("purl") or ""
+                    if purl and _purl_valid(purl, pre, ext):
+                        return _stream_url_from_sip(purl, d.get("sip")), ext, pre
+
         return "", "", ""
 
     def song_url(self, sid, quality=None, play_trial=False):
@@ -650,30 +1073,34 @@ class QQSource(Source):
         media_mid = meta.get("_media_mid") or mid
         q = str(quality or self.default_quality)
         chain = PREFIX_CHAIN.get(q, PREFIX_CHAIN["exhigh"])
-        purl, ext, pre = self._vkey(media_mid, chain)
-        if not purl and media_mid != mid:
-            purl, ext, pre = self._vkey(mid, chain)
-        if not purl:
-            # 取不到流：细分权益（2026-12-24，回应「有会员还导不进」）——
-            #   单曲付费（pay_track_price=1）= 数字专辑类，任何绿钻都不含，需单独购买；
-            #   pay_play=1 = 绿钻会员歌：登录了会员还取不到就说「当前档位不含（版权方限制）」；
-            #   其余按无版权。
+        url, ext, pre = self._vkey(mid, media_mid, chain)
+        if not url and media_mid != mid:
+            url, ext, pre = self._vkey(mid, mid, chain)
+        if not url:
+            diag = self._vkey_diag or {}
+            # 纯网络故障不能误报成「无版权 / VIP 永久跳过」触发跨源换源和 seen 拉黑
+            if diag and diag.get("had_net_err") and not diag.get("got_api"):
+                raise SourceError("QQ 音乐取流网络失败，请稍后重试", KIND_NETWORK)
             vip, label = self._vip_info()
             who = ("（当前账号：%s）" % label) if label else "（当前账号未检测到绿钻会员）"
-            if int(meta.get("_pay_track_price") or 0) == 1:
+            pt_price = int(meta.get("_pay_track_price") or 0)
+            real_price = int(meta.get("_price_track") or 0)
+            bought = int(meta.get("_pay_status") or 0) == 1
+            pay_play = int(meta.get("_pay_play") or 0)
+            # 真「任何会员都不含」只在未单独购买且明确不是会员畅听曲时认定；会员曲标价 200 分不代表要买
+            if (pt_price == 1 or (real_price > 0 and not pay_play)) and not bought:
                 raise SourceError("QQ 音乐：单曲付费 / 数字专辑歌曲，任何绿钻会员都不含，需单独购买 %s" % who,
                                   KIND_VIP, detail_kind="digital_album")
-            if int(meta.get("_pay_play") or 0) == 1:
+            if pay_play == 1 or pt_price == 1:
                 if vip:
-                    # 已确认是会员但仍取不到流：属于版权/权益限制或接口波动，不是「只有试听片段」
-                    raise SourceError("QQ 音乐：当前 %s 取不到这首歌（版权方限制或权益未覆盖）"
+                    raise SourceError("QQ 音乐：当前 %s 仍未返回完整流（版权方/地区或客户端权益限制）"
                                       % (label or "绿钻VIP"), KIND_VIP, detail_kind="vip")
                 raise SourceError("QQ 音乐：需要绿钻会员（此歌不开会员取不到） %s" % who, KIND_VIP)
             raise SourceError("无版权 / 不可播放（QQ 音乐）", KIND_NOCOPYRIGHT)
         m = {k: v for k, v in meta.items() if not k.startswith("_")}
         m["ext"] = ext
-        m["br"] = {"flac": 900000, "ogg": 192000, "m4a": 128000, "mp3": 128000}.get(ext, 128000)
-        return m, STREAM_BASE + purl
+        m["br"] = {"flac": 900000, "ogg": 192000, "m4a": 128000, "mp3": (320000 if pre == "M800" else 128000)}.get(ext, 128000)
+        return m, url
 
     def download_headers(self):
         return {"Referer": "https://y.qq.com/", "User-Agent": UA}
