@@ -23,7 +23,7 @@ import zipfile
 from datetime import date
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VERSION = "2.5"
+VERSION = "2.5.1"
 ARCHIVE_ROOT = r"K:\全部产物归档"
 RELEASE_NOTES_DIR = os.path.join(ROOT, "release-notes")
 
@@ -176,9 +176,9 @@ def main():
 
     # ---- 隐私检查：确认没有不该进包的文件 ----
     # 忽略前导点：实际状态文件叫 .radio_state.json（带点），以前写 "radio_state.json" 漏匹配
-    forbidden = {"config.json", "runner_paths.json", "sync_state.json",
+    forbidden = {"config.json", "accounts.json", "runner_paths.json", "sync_state.json",
                  "lyrics_cache.json", "sync_radio.log", "launcher_path.txt",
-                 "radio_state.json"}
+                 "radio_state.json", "radio_prefs.json", "panel_ui.json"}
     with zipfile.ZipFile(zpath) as zf:
         leaked = [n for n in zf.namelist()
                   if os.path.basename(n).lstrip(".").lower() in forbidden]

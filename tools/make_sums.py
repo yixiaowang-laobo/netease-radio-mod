@@ -2,11 +2,12 @@
 """重算 SHA256SUMS.txt。
 
 规则（和之前发版一致）：
-  · 文件清单唯一来源 = `git -c core.quotepath=false ls-files`
+  · 文件清单唯一来源 = `git -c core.quotepath=false ls-files`（只含 git 已跟踪文件）
     不要用 os.walk —— 那会把 .gitignore 里的隐私文件（config.json 等）也算进来。
+  · 不并入未跟踪文件（`--others`）：否则本地未 add 的新文件会被算进清单，
+    而 `git commit -am` 只提交已跟踪文件 → clean checkout / CI 重算必然不一致。
+    新建文件请先 `git add` 再重算。
   · 排除 SHA256SUMS.txt 自身。
-  · 用例 `git ls-files` 的完整列表再并上新文件（还没 git add 的），
-    否则刚创建的文件会被漏掉。
   · 按名字排序，`<sha256>  <相对路径>`（两个空格）。
 """
 import hashlib
@@ -38,19 +39,6 @@ def tracked():
         return out
 
 
-def untracked_new():
-    """还没 add 的新文件（首次发版时也要收进清单）。"""
-    try:
-        r = subprocess.run(
-            ["git", "-c", "core.quotepath=false", "ls-files", "--others",
-             "--exclude-standard"],
-            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=True,
-        )
-        return [l for l in r.stdout.splitlines() if l.strip()]
-    except Exception:
-        return []
-
-
 def sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as fh:
@@ -60,7 +48,7 @@ def sha256(path):
 
 
 def main():
-    names = set(tracked()) | set(untracked_new())
+    names = set(tracked())
     rows = []
     missing = []
     for rel in sorted(names):

@@ -61,7 +61,7 @@ class SourceError(Exception):
     def __init__(self, message="", kind=KIND_OTHER, detail_kind=""):
         super().__init__(message)
         self.kind = kind
-        self.detail_kind = detail_kind or "vip"
+        self.detail_kind = detail_kind or ("vip" if kind == KIND_VIP else "")
 
     @property
     def permanent(self):

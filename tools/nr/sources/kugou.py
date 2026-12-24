@@ -1434,8 +1434,9 @@ class KugouSource(Source):
             raise SourceError("酷狗：付费单曲 / 数字专辑，任何会员都不含，需在酷狗单独购买 %s" % who, KIND_VIP,
                               detail_kind="digital_album")
         if self.vip_type:
-            raise SourceError("酷狗：当前 %s 档位不含这首歌（版权方限制，升级豪华VIP 也未必可用） %s"
-                              % (label or "会员", who), KIND_VIP, detail_kind="trial")
+            # 注意：这里不是「只有试听片段」，不能标 detail_kind="trial"（否则汇总会误报成只有试听片段）
+            raise SourceError("酷狗：当前 %s 档位不含这首歌（版权方限制或需更高权益） %s"
+                              % (label or "会员", who), KIND_VIP, detail_kind="vip")
         raise SourceError("酷狗：需要酷狗会员（豪华VIP / 音乐包）才能播放 %s" % who, KIND_VIP)
 
     def song_url(self, sid, quality=None, play_trial=False):

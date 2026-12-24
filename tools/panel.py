@@ -59,7 +59,7 @@ import sync_radio as S  # noqa: E402
 from nr import updater as U  # noqa: E402
 from nr import upgrade as UP  # noqa: E402
 
-VERSION = "2.5"
+VERSION = "2.5.1"
 TOKEN = secrets.token_urlsafe(18)
 ROOT = os.path.dirname(HERE)   # 面板安装目录根（tools 的上一级）：自动更新覆盖的就是这里
 # 面板里允许打开的外链（固定常量，前端只能传 key，不能传任意 URL）
@@ -1161,7 +1161,37 @@ def _update_backup_dir(tmp):
         return d
 
 
-def _try_delta_install(ck, tmp, backup_dir):
+def _remove_quiet(path):
+    try:
+        if path and os.path.isfile(path):
+            os.remove(path)
+    except Exception:
+        pass
+
+
+def _update_cache_dir(tmp):
+    """下载缓存目录（跨次点击保留 .part 供断点续传）：%APPDATA%\\NetEaseRadio\\update_cache。
+
+    按版本 + sha 前缀命名压缩包，避免不同版本共用同一个 .part；顺手清理 7 天前的旧缓存。
+    目录拿不到时退回临时目录 tmp（调用方传入，保证总有可用路径）。
+    """
+    try:
+        d = os.path.join(os.path.dirname(A.accounts_path()), "update_cache")
+        os.makedirs(d, exist_ok=True)
+        cutoff = time.time() - 7 * 86400
+        for fn in os.listdir(d):
+            fp = os.path.join(d, fn)
+            try:
+                if os.path.isfile(fp) and os.path.getmtime(fp) < cutoff:
+                    os.remove(fp)
+            except Exception:
+                pass
+        return d
+    except Exception:
+        return tmp
+
+
+def _try_delta_install(ck, tmp, backup_dir, cache_dir=""):
     """优先走增量更新：按清单 files 对比本地哈希，只下真正变化的文件。
 
     返回 install_tree 的结果；任何不适合增量的情况一律抛异常，由调用方回退完整包。
@@ -1185,8 +1215,12 @@ def _try_delta_install(ck, tmp, backup_dir):
 
     _update_set(state="download", pct=0,
                 text="正在下载增量更新（约 %.1f MB）…" % patch_mb)
+    dzip_path = os.path.join(cache_dir or tmp, "delta_v%s_%s.zip" % (
+        ck.get("version") or "", str((ck.get("patch") or {}).get("sha256") or "")[:12]))
     dres = U.download_delta(ck, plan["needed"], os.path.join(tmp, "delta"),
-                            os.path.join(tmp, "delta.zip"), progress=_dprog)
+                            dzip_path, progress=_dprog)
+    # 增量包已完整下载并抽出暂存文件 → 清掉完整增量 zip（失败留下的 .part 不删，下次接着下）
+    _remove_quiet(dzip_path)
     top = dres["top"]
     pkg_ver = U.read_package_version(top)
     if not pkg_ver:
@@ -1206,16 +1240,18 @@ def _update_install_worker(ck):
     try:
         tmp = tempfile.mkdtemp(prefix="nr_update_")
         backup_dir = _update_backup_dir(tmp)
+        cache_dir = _update_cache_dir(tmp)
         res = None
         if ck.get("files") and ck.get("patch"):
             try:
-                res = _try_delta_install(ck, tmp, backup_dir)
+                res = _try_delta_install(ck, tmp, backup_dir, cache_dir=cache_dir)
             except Exception as ed:
                 msg_d = str(ed) if isinstance(ed, U.UpdateError) else U._friendly(ed)
                 _plog_write("更新", "增量更新未走通（%s），自动改用完整安装包" % msg_d)
                 res = None
         if res is None:
-            zpath = os.path.join(tmp, "pkg.zip")
+            zpath = os.path.join(cache_dir, "v%s_%s.zip" % (
+                ck.get("version") or "", str(ck.get("sha256") or "")[:12]))
             _update_set(state="download", text="正在下载安装包（%.1f MB）…" % float(ck.get("size_mb") or 0), pct=0)
 
             def _prog(done, total):
@@ -1236,6 +1272,7 @@ def _update_install_worker(ck):
                 raise U.UpdateError("安装包里的版本（v%s）和更新清单（v%s）对不上，已取消" % (pkg_ver, ck.get("version")))
             _update_set(state="install", text="正在写入新版本文件…")
             res = U.install_tree(top, ROOT, backup_dir)
+            _remove_quiet(zpath)   # 完整包已装好，清掉完整 zip（续传用的 .part 此时已被原子改名）
         _plog_write("更新", "已写入 v%s：覆盖 %d 个文件（备份 %d 个）→ %s"
                     % (ck.get("version"), res.get("installed", 0), res.get("backed_up", 0), backup_dir))
         _update_set(state="done", text="更新完成，正在重新打开面板…", pct=100)
@@ -2210,6 +2247,28 @@ def _song_source(key):
     return "netease"
 
 
+AUTO_LYRICS_LOCK = threading.Lock()
+AUTO_LYRICS_PENDING = {"n": 0}
+
+
+def _maybe_start_auto_lyrics():
+    """尝试启动自动补歌词任务（不丢触发）：启动成功才清空待补计数；任务占用被拒则留到下次轮询重试。"""
+    with AUTO_LYRICS_LOCK:
+        n = AUTO_LYRICS_PENDING["n"]
+        if n <= 0:
+            return False
+        ok_j, msg_j, _jid = start_job(
+            "自动补歌词（发现手动添加的歌曲）",
+            [("按 music 现有文件重跑歌词预生成",
+              _py("sync_radio.py", "--lyrics-only"), False)])
+        if ok_j:
+            AUTO_LYRICS_PENDING["n"] = 0
+            oplog("检测到手动添加的歌曲，已自动开始补歌词")
+            return True
+        _plog_write("任务", "自动补歌词稍后自动重试：%s" % msg_j)
+        return False
+
+
 def api_pool_songs():
     """歌曲池里已入库的歌（面板「歌曲池」列表用）：歌名/歌手/来源音源/大小/是否自己加的。"""
     cfg, gr, dirs, primary, runner, prefs, provider = _ctx()
@@ -2229,20 +2288,13 @@ def api_pool_songs():
         changed = (adopted > 0) or changed
         if changed:
             S.save_state(st)
-            # 2026-12-24：补登记了新文件（玩家手动拖进 music 的歌）→ 歌词库 / now·next PNG
-            # 快照里还没有它们，游戏里这几首会「有歌名没歌词、正在播放条缺一块」。
-            # 后台自动补一次歌词预生成（走 --lyrics-only 主路径，不下载不登录）。
-            # 没有任务在跑才触发，避免和用户手动点的同步/预生成抢 JOB；触发失败静默，
-            # 玩家仍可手动点「预生成歌词」。
-            if adopted > 0:
-                ok_j, msg_j, _jid = start_job(
-                    "自动补歌词（发现 %d 首手动加的歌）" % adopted,
-                    [("按 music 现有文件重跑歌词预生成",
-                      _py("sync_radio.py", "--lyrics-only"), False)])
-                if ok_j:
-                    oplog("检测到 %d 首手动添加的歌曲，已自动开始补歌词" % adopted)
-                else:
-                    _plog_write("任务", "自动补歌词未触发：%s" % msg_j)
+        # 2026-12-24：补登记了新文件（玩家手动拖进 music 的歌）→ 歌词库 / now·next PNG
+        # 快照里还没有它们。先记进 AUTO_LYRICS_PENDING 再尝试启动：若当前有任务在跑被拒，
+        # 待补计数不会丢，下次轮询 / 任务结束后还会继续尝试直到成功启动。
+        if adopted > 0:
+            with AUTO_LYRICS_LOCK:
+                AUTO_LYRICS_PENDING["n"] += adopted
+        _maybe_start_auto_lyrics()
     except Exception:
         pass
     tracks = st.get("tracks") or {}

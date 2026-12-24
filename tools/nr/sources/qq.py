@@ -468,14 +468,20 @@ class QQSource(Source):
             return None
         nick = (self._cookies.get("qq_nickname") or self._cookies.get("nick")
                 or self._cookies.get("nickname") or "")
+        vip, label = self._vip_info()
+        return {"uid": a["uin"], "nickname": nick or ("QQ " + str(a["uin"]) if a["uin"] else "QQ 用户"),
+                "vip": vip, "vip_label": label}
+
+    def _vip_info(self):
+        """返回 (是否会员, 档位文案)：vt 未知但旧 cookie 有 vip/is_vip 时仍算会员并给兜底标签。"""
         try:
             vt = int(self._cookies.get("vip_type") or 0)
         except (TypeError, ValueError):
             vt = 0
         vip = bool(vt) or bool(self._cookies.get("vip") or self._cookies.get("is_vip"))
-        label = {1: "豪华绿钻", 2: "普通绿钻", 3: "绿钻豪华版"}.get(vt, "绿钻会员" if vt else "")
-        return {"uid": a["uin"], "nickname": nick or ("QQ " + str(a["uin"]) if a["uin"] else "QQ 用户"),
-                "vip": vip, "vip_label": label}
+        label = {1: "豪华绿钻", 2: "普通绿钻", 3: "绿钻豪华版"}.get(vt) or (
+            "绿钻会员" if vt else ("绿钻VIP" if vip else ""))
+        return vip, label
 
     # ---------------- 歌单 ----------------
     def user_playlists(self, uid):
@@ -652,19 +658,16 @@ class QQSource(Source):
             #   单曲付费（pay_track_price=1）= 数字专辑类，任何绿钻都不含，需单独购买；
             #   pay_play=1 = 绿钻会员歌：登录了会员还取不到就说「当前档位不含（版权方限制）」；
             #   其余按无版权。
-            try:
-                vt = int(self._cookies.get("vip_type") or 0)
-            except (TypeError, ValueError):
-                vt = 0
-            label = {1: "豪华绿钻", 2: "普通绿钻", 3: "绿钻豪华版"}.get(vt, "绿钻会员" if vt else "")
+            vip, label = self._vip_info()
             who = ("（当前账号：%s）" % label) if label else "（当前账号未检测到绿钻会员）"
             if int(meta.get("_pay_track_price") or 0) == 1:
                 raise SourceError("QQ 音乐：单曲付费 / 数字专辑歌曲，任何绿钻会员都不含，需单独购买 %s" % who,
                                   KIND_VIP, detail_kind="digital_album")
             if int(meta.get("_pay_play") or 0) == 1:
-                if vt:
-                    raise SourceError("QQ 音乐：当前 %s 档位取不到这首歌（版权方限制，与会员档位无关） %s"
-                                      % (label or "绿钻会员", who), KIND_VIP, detail_kind="trial")
+                if vip:
+                    # 已确认是会员但仍取不到流：属于版权/权益限制或接口波动，不是「只有试听片段」
+                    raise SourceError("QQ 音乐：当前 %s 取不到这首歌（版权方限制或权益未覆盖）"
+                                      % (label or "绿钻VIP"), KIND_VIP, detail_kind="vip")
                 raise SourceError("QQ 音乐：需要绿钻会员（此歌不开会员取不到） %s" % who, KIND_VIP)
             raise SourceError("无版权 / 不可播放（QQ 音乐）", KIND_NOCOPYRIGHT)
         m = {k: v for k, v in meta.items() if not k.startswith("_")}

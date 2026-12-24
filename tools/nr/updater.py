@@ -61,11 +61,11 @@ RETRY_PAUSE = 0.4   # 下载重试间隔基数（秒）；测试里可设 0 加�
 # 增量包的体积阈值：压缩后不超过这个大小的文件统统放进增量包（详见 build_patch_zip）
 PATCH_SMALL_COMP_BYTES = 256 * 1024
 
-# 永不覆盖的隐私 / 本机文件（和 .gitignore / check_repo / make_clean_pkg 的隐私名单一致）
+# 永不覆盖的隐私 / 本机文件（与 check_repo / make_clean_pkg / make_release 的名单保持同一组 10 个名字）
 PROTECT_NAMES = frozenset({
     "config.json", "accounts.json", "runner_paths.json", "sync_state.json",
     "lyrics_cache.json", "sync_radio.log", "launcher_path.txt", "radio_state.json",
-    "panel_ui.json",
+    "radio_prefs.json", "panel_ui.json",
 })
 
 
@@ -509,7 +509,8 @@ def _download_with_retries(op, url, accept, dest_path, expect_sha256, expect_siz
 def download_zip(url, dest_path, expect_sha256, expect_size=0, opener=None, timeout=30, progress=None, tries=3):
     """下载安装包并校验大小 + SHA256：断点续传 + 自动重试；主站下不动时走 api.github.com 资产地址兜底。
 
-    所有尝试都失败才删 dest_path 和 .part（单次失败保留 .part 是为了重试续传）。
+    网络中断 / 超时等重试耗尽后保留 .part（下次调用接着续传）；SHA 不符或超长的坏数据由
+    _download_once 立即删掉重下，不会把坏数据续传成完整包。dest_path 仅在完整校验通过后才原子改名。
     """
     url = _check_url(url, "安装包地址")
     expect_sha256 = str(expect_sha256 or "").strip().lower()
@@ -542,7 +543,7 @@ def download_zip(url, dest_path, expect_sha256, expect_size=0, opener=None, time
                                           expect_sha256, expect_size, max(timeout, 10), progress, tries)
     except Exception as e:
         _remove_file(dest_path)
-        _remove_file(dest_path + ".part")
+        # 保留 .part 供下一次 download_zip 调用继续断点续传（SHA 不符 / 超长的 .part 已在 _download_once 删除）
         if isinstance(e, UpdateError):
             raise
         raise UpdateError(_friendly(e))
@@ -686,11 +687,14 @@ def install_tree(src_top, target_root, backup_dir=""):
     · 只写包内列出的文件（不删任何旧文件）
     · 隐私 / 本机文件（PROTECT_NAMES）跳过，永不覆盖
     · 覆盖前把旧文件备份到 backup_dir；中途失败自动回滚
+    · 目标目录含 .git（开发者直接从仓库运行面板）时拒绝覆盖，防污染工作区
     """
     src_top = os.path.abspath(src_top)
     target_root = os.path.abspath(target_root)
     if not os.path.isdir(src_top) or not os.path.isdir(target_root):
         raise UpdateError("安装目录不存在，已取消")
+    if os.path.isdir(os.path.join(target_root, ".git")):
+        raise UpdateError("当前面板运行在 git 源码仓库里，不能用安装包直接覆盖（请用 git pull 更新代码，或下载安装版面板）")
     if os.path.abspath(os.path.join(src_top, "tools")) == os.path.abspath(os.path.join(target_root, "tools")):
         raise UpdateError("更新包和安装目录是同一个地方，已取消")
     plan = []

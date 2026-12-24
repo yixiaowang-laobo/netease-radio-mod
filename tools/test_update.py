@@ -393,10 +393,87 @@ def test_update_manifest_tool():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_resume_across_calls_and_guards():
+    """v2.5.1：断流重试耗尽后跨调用保留 .part 续传；git 仓库拒绝覆盖；.radio_prefs.json 永不覆盖。"""
+    url = "https://github.com/o/r/releases/download/v2.5.1/pkg.zip"
+    data = bytes(range(256)) * 1024   # 256 KB
+    sha = hashlib.sha256(data).hexdigest()
+
+    class TruncOpener:
+        def __init__(self, always_drop):
+            self.always_drop = always_drop
+            self.ranges = []
+
+        def open(self, req, timeout=None):
+            hr = req.get_header("Range")
+            start = int(hr.split("=")[1].split("-")[0]) if hr else 0
+            self.ranges.append(start)
+            end = min(len(data), start + (120 * 1024 if self.always_drop else len(data)))
+            r = FakeResp(data[start:end])
+            r.status = 206 if start > 0 else 200
+            r.headers = ({"Content-Range": "bytes %d-%d/%d" % (start, end - 1, len(data))}
+                         if start > 0 else {})
+            return r
+
+    tmp = tempfile.mkdtemp(prefix="nr_cross_resume_")
+    old_pause = U.RETRY_PAUSE
+    try:
+        U.RETRY_PAUSE = 0
+        out = os.path.join(tmp, "pkg.zip")
+        o1 = TruncOpener(True)
+        expect_error("断流重试耗尽报错（提示未下载完整）",
+                     lambda: U.download_zip(url, out, sha, len(data), opener=o1, tries=2, timeout=5),
+                     "没下载完整")
+        part = out + ".part"
+        check("第 1 次内部重试也从 120KB 处续传", o1.ranges, [0, 120 * 1024])
+        check("断流重试耗尽后保留 .part 供下次续传",
+              (os.path.isfile(part), os.path.getsize(part) if os.path.isfile(part) else -1),
+              (True, 240 * 1024))
+        o2 = TruncOpener(False)
+        U.download_zip(url, out, sha, len(data), opener=o2, tries=1, timeout=5)
+        check("下一次调用从 240KB 处发 Range 续传（不重下前半段）", o2.ranges, [240 * 1024])
+        check("跨次续传完成后 SHA256 正确", U.sha256_file(out), sha)
+        check("跨次续传完成后 .part 已清掉", os.path.exists(part), False)
+
+        # git 工作区护栏：install_tree 拒绝把 Release 包覆盖进带 .git 的目录
+        src_top = os.path.join(tmp, "src")
+        tgt_git = os.path.join(tmp, "tgt_git")
+        os.makedirs(os.path.join(src_top, "tools"))
+        os.makedirs(os.path.join(tgt_git, "tools"))
+        os.makedirs(os.path.join(tgt_git, ".git"))
+        with open(os.path.join(src_top, "tools", "a.py"), "w") as f:
+            f.write("new")
+        with open(os.path.join(tgt_git, "tools", "a.py"), "w") as f:
+            f.write("old")
+        expect_error("含 .git 的安装目标被 install_tree 拒绝",
+                     lambda: U.install_tree(src_top, tgt_git), "git")
+        check("git 目录下原文件未被覆盖",
+              open(os.path.join(tgt_git, "tools", "a.py")).read(), "old")
+
+        # .radio_prefs.json 在 PROTECT_NAMES 里：包内带了也不覆盖玩家本地设置
+        src2 = os.path.join(tmp, "src2")
+        tgt2 = os.path.join(tmp, "tgt2")
+        os.makedirs(os.path.join(src2, "tools"))
+        os.makedirs(os.path.join(tgt2, "tools"))
+        with open(os.path.join(src2, ".radio_prefs.json"), "w") as f:
+            f.write('{"pool_tracks": 999}')
+        with open(os.path.join(tgt2, ".radio_prefs.json"), "w") as f:
+            f.write('{"pool_tracks": 30}')
+        with open(os.path.join(src2, "tools", "x.py"), "w") as f:
+            f.write("x")
+        U.install_tree(src2, tgt2)
+        check("安装包里的 .radio_prefs.json 不覆盖玩家本地设置",
+              open(os.path.join(tgt2, ".radio_prefs.json")).read(), '{"pool_tracks": 30}')
+        check("同包内正常文件正常安装", os.path.isfile(os.path.join(tgt2, "tools", "x.py")), True)
+    finally:
+        U.RETRY_PAUSE = old_pause
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     for fn in (test_manifest, test_check_update, test_download_and_verify, test_extract_and_install,
                test_update_manifest_tool, test_files_and_patch_manifest, test_rate_limit_and_resume,
-               test_plan_and_download_delta):
+               test_plan_and_download_delta, test_resume_across_calls_and_guards):
         try:
             fn()
         except Exception as e:  # noqa: BLE001

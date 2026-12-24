@@ -9,6 +9,19 @@
 
 ---
 
+## v2.5.1 · 2026-12-24
+
+### 修复
+
+- 保持线上已验证的 VISE 0.5.2 基底不变（VISE 0.9.8 换装转入 `exp/vise-0.9.8` 分支继续实机验证，本版不向玩家推送）
+- VIP / 付费歌跳过原因细分口径修正：单独售卖（网易云 fee=8/4、酷狗数字专辑/付费单曲、QQ pay_track_price）与「只有试听片段」「普通会员/版权或档位限制」分开统计；去掉酷狗/QQ 档位限制误标为 trial 的问题；去掉汇总里写死「网易云档位」的文案
+- 修复 QQ 老 cookie（`is_vip`/`vip` 有值但无 `vip_type`）时 `vip_label` 为空或取流报错误称「未检测到绿钻会员」
+- 修复跨源兜底成功补回的歌未从 `skip_counts` / `vip_detail_counts` 扣减，导致「VIP 跳过」汇总虚高及自相矛盾提示
+- 歌词：lookup 空白折叠兜底补齐首尾空格 trim；歌词头部固定扫描保持线上 32 不变
+- 面板：修复手动加歌自动补歌词在 JOB 占用被拒后永久丢触发的问题（改为待补计数保留，后续轮询自动重试直至启动成功）
+- 自动更新：网络断流导致重试耗尽后保留 `.part`（放在 `%APPDATA%\NetEaseRadio\update_cache` 持久目录，按版本+sha 区分），下次更新接着续传；`install_tree` 增加 `.git` 工作区防覆盖护栏
+- 安全与自检：五处隐私/保护名单补齐 `.radio_prefs.json` / `panel_ui.json` 与 `.gitignore`；`make_sums.py` 只按 `git ls-files` 计算保证 clean checkout 可重放；`release.yml` 改用全量 `check_repo.py` 自检（不再 `--fast` 跳过校验和）
+
 ## v2.5 · 2026-12-24
 
 ### 新增

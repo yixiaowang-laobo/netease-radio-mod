@@ -110,10 +110,13 @@ def _kind_from_message(msg):
 def _detail_from_message(msg):
     """从报错文案里取 VIP 细分子类型（跟 api.song_url 的文案对应；认不出按普通 VIP）。"""
     m = str(msg or "")
-    if "数字专辑" in m or "单独售卖" in m or "单独购买" in m:
+    if "数字专辑" in m or "单独售卖" in m:
         return "digital_album"
+    # 先判试听：试听文案里常带「（需单独购买后才有全曲）」，若先判「单独购买」会把试听误归成数字专辑
     if "试听" in m:
         return "trial"
+    if "单独购买" in m:
+        return "digital_album"
     return "vip"
 
 

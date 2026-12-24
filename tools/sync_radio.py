@@ -3123,6 +3123,11 @@ def main():
                 if res and res.get("outcome") == "added":
                     added += 1
                     failed -= 1      # 跨源兜底补回来了，不算「跳过/失败」
+                    # 同步撤掉刚才计入的跳过 / VIP 细分计数，避免汇总把已跨源补回的歌又算成跳过
+                    if skip_counts.get(k, 0) > 0:
+                        skip_counts[k] -= 1
+                    if k == KIND_VIP and vip_detail_counts.get(d, 0) > 0:
+                        vip_detail_counts[d] -= 1
                     if added >= want:
                         # 本次要加的都齐了，不再继续抽本源候选（pending 的等下次或结尾 retry）
                         return True
@@ -3200,11 +3205,11 @@ def main():
     # 跳过原因汇总
     if skip_counts:
         parts = ["%s %d 首" % (KIND_LABEL.get(k, k), n)
-                 for k, n in sorted(skip_counts.items(), key=lambda kv: -kv[1])]
-        log.info("跳过原因：%s", "；".join(parts))
-        if skip_counts.get(KIND_VIP):
-            # 2026-12-24：报出当前账号的会员档位 + VIP 细分（数字专辑 / 试听 / 普通限制），
-            # 回答「我有会员为什么还跳过」——会员只解决大部分歌，数字专辑 / 部分版权方全曲任何会员都不含。
+                 for k, n in sorted(skip_counts.items(), key=lambda kv: -kv[1]) if n > 0]
+        if parts:
+            log.info("跳过原因（不含跨源兜底已补回的）：%s", "；".join(parts))
+        if skip_counts.get(KIND_VIP, 0) > 0:
+            # VIP 细分（2026-12-24）：报当前音源平台名 + 账号档位 + 分列计数（跨源已补回的已扣除）
             vip_label = ""
             try:
                 _acc2 = src.fetch_account() or {}
@@ -3212,8 +3217,9 @@ def main():
             except Exception:
                 vip_label = ""
             if vip_label:
-                log.info("  当前账号会员：网易云按档位显示（%s）；如大量歌跳过，先确认会员在有效期内、档位与歌的权益匹配",
-                         vip_label)
+                src_name = str(getattr(src, "name", "") or pname or "").strip()
+                log.info("  当前%s账号会员：%s；如大量歌跳过，先确认会员在有效期内、档位与歌的权益匹配",
+                         src_name, vip_label)
             det = vip_detail_counts
             det_parts = []
             if det.get("digital_album"):
@@ -3222,11 +3228,9 @@ def main():
             if det.get("trial"):
                 det_parts.append("只有试听片段 %d 首（版权方未开放全曲，会员也一样）" % det["trial"])
             if det.get("vip"):
-                det_parts.append("普通 VIP / 付费限制 %d 首" % det["vip"])
-            if det_parts:
-                for line in det_parts:
-                    log.info("  其中：%s", line)
-                log.info("  （以上 VIP 歌已自动尝试跨源兜底：登录其他音乐平台后再同步一次，可自动补替代版本）")
+                det_parts.append("普通 VIP / 版权或档位限制 %d 首" % det["vip"])
+            for line in det_parts:
+                log.info("  其中：%s", line)
             if provider == "kugou":
                 log.info("  （酷狗：付费单曲 / 数字专辑 VIP 会员也不含，需在酷狗单独购买；其余会员曲需豪华VIP / 音乐包）")
     # 跨源兜底汇总（2026-12-22）：当前音源取不到的歌已自动去「已登录的其他平台」兜底过，

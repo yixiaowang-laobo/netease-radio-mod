@@ -3007,6 +3007,108 @@ def _pkg_version_in(path):
     return m.group(1) if m else ""
 
 
+def test_vip_detail_and_auto_lyrics():
+    """2026-12-24 v2.5.1：VIP 细分真实口径 + 手动加歌自动补词不丢触发（行为测试，非源码字符串断言）。"""
+    import types
+    from nr import api as NEApi
+    from nr.sources import base, kugou, netease, qq
+
+    check("非 VIP 异常不默认带 detail_kind", base.SourceError("无版权", base.KIND_NOCOPYRIGHT).detail_kind, "")
+    check("VIP 异常默认 detail_kind=vip", base.SourceError("需 VIP", base.KIND_VIP).detail_kind, "vip")
+
+    check("试听兜底文案不误归数字专辑",
+          netease._detail_from_message("会员也只有试听片段（版权方未开放全曲，需单独购买）"), "trial")
+    check("数字专辑文案归 digital_album",
+          netease._detail_from_message("数字专辑歌曲，会员也只有试听片段"), "digital_album")
+
+    ne = NEApi.NetEase("")
+    ne.song_meta = lambda sid: {"fee": 4}
+    ne._json = lambda *a, **k: {"data": [{"url": None, "fee": 4}]}
+    try:
+        ne.song_url("123")
+        check("fee=4 应抛 ApiError", False, True)
+    except NEApi.ApiError as e:
+        check("fee=4 购买专辑 detail_kind=digital_album", getattr(e, "detail_kind", ""), "digital_album")
+        check("fee=4 被识别为 VIP 类永久限制", netease._kind_from_message(str(e)), base.KIND_VIP)
+    ne.song_meta = lambda sid: {"fee": 0}
+    ne._json = lambda *a, **k: {"data": [{"url": "https://example.com/x.mp3", "freeTrialInfo": {"start": 0}}]}
+    try:
+        ne.song_url("124")
+        check("试听应抛 ApiError", False, True)
+    except NEApi.ApiError as e:
+        check("普通试听 detail_kind=trial", getattr(e, "detail_kind", ""), "trial")
+
+    ks = kugou.KugouSource("token=T; userid=42; vip_type=2")
+    try:
+        ks._raise_url_error({"_pay_type": 1, "_privilege": 0}, {})
+        check("酷狗档位不含应抛 SourceError", False, True)
+    except base.SourceError as e:
+        check("酷狗会员档位不含 detail_kind=vip（不是 trial）", e.detail_kind, "vip")
+        check("酷狗报错带会员档位标签", "豪华VIP" in str(e), True)
+
+    qs = qq.QQSource("uin=123; qqmusic_key=K")
+    qs._cookies["is_vip"] = "1"
+    acc = qs.fetch_account()
+    check("QQ 老 cookie 有 is_vip 识别为会员", (acc.get("vip"), acc.get("vip_label")), (True, "绿钻VIP"))
+    qs.song_meta = lambda mid: {"id": "qq:" + str(mid), "name": "测试", "artists": "歌手",
+                                "_pay_play": 1, "_pay_track_price": 0, "_media_mid": ""}
+    qs._vkey = lambda *a, **k: ("", "", "")
+    try:
+        qs.song_url("m1")
+        check("QQ 会员取不到流应抛 SourceError", False, True)
+    except base.SourceError as e:
+        check("QQ 会员取流失败不归入试听 trial", e.detail_kind, "vip")
+        check("QQ 老 cookie 会员不被提示未检测到会员", "未检测到绿钻会员" in str(e), False)
+    qs.song_meta = lambda mid: {"id": "qq:" + str(mid), "name": "专辑", "artists": "歌手",
+                                "_pay_play": 1, "_pay_track_price": 1, "_media_mid": ""}
+    try:
+        qs.song_url("m2")
+        check("QQ 单曲付费应抛 SourceError", False, True)
+    except base.SourceError as e:
+        check("QQ 单曲付费归 digital_album", e.detail_kind, "digital_album")
+
+    import panel
+    old_ctx, old_S, old_start_job = panel._ctx, panel.S, panel.start_job
+    old_oplog, old_plog = panel.oplog, panel._plog_write
+    old_pending = panel.AUTO_LYRICS_PENDING["n"]
+    tmp = tempfile.mkdtemp(prefix="nr_autolyr_")
+    try:
+        st = {"tracks": {"file:a": {"file": "a.mp3", "title": "A"}}, "seen": []}
+        adopt_seq = [2, 0]
+        saved = []
+        fake_S = types.SimpleNamespace(
+            set_state_dir=lambda p: None,
+            load_state=lambda: st,
+            prune_missing_tracks=lambda s, p: 0,
+            adopt_existing_files=lambda s, p: adopt_seq.pop(0) if adopt_seq else 0,
+            save_state=lambda s: saved.append(1),
+        )
+        panel._ctx = lambda: ({}, {}, {}, tmp, tmp, {}, "netease")
+        panel.S = fake_S
+        panel.oplog = lambda m: None
+        panel._plog_write = lambda k, m: None
+        panel.AUTO_LYRICS_PENDING["n"] = 0
+        calls = []
+
+        def fake_start(name, steps):
+            calls.append(name)
+            if len(calls) == 1:
+                return False, "已有任务在运行：同步", 0
+            return True, "", 99
+        panel.start_job = fake_start
+        panel.api_pool_songs()
+        panel.api_pool_songs()
+        panel.api_pool_songs()
+        check("自动补歌词在任务忙被拒后下轮补启动且不重复", len(calls), 2)
+        check("自动补歌词已启动后 pending 清零", panel.AUTO_LYRICS_PENDING["n"], 0)
+        check("首次 adopted 已写盘（靠 pending 兜底而非不落盘）", saved, [1])
+    finally:
+        panel._ctx, panel.S, panel.start_job = old_ctx, old_S, old_start_job
+        panel.oplog, panel._plog_write = old_oplog, old_plog
+        panel.AUTO_LYRICS_PENDING["n"] = old_pending
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     test_keys()
     test_errors()
@@ -3045,6 +3147,7 @@ def main():
     test_clean_leftovers()
     test_tools_cleanup()
     test_panel_notice_and_brand()
+    test_vip_detail_and_auto_lyrics()
     print()
     if FAILS:
         print("%d 项失败：" % len(FAILS))

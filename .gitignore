@@ -6,6 +6,8 @@ tools/sync_state.json
 tools/sync_radio.log
 tools/radio_state.json
 .radio_state.json
+.radio_prefs.json
+panel_ui.json
 tools/launcher_path.txt
 tools/lyrics_cache.json
 tools/lyrics_manual/

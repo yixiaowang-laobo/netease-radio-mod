@@ -175,7 +175,7 @@ class NetEase:
         """解析一首歌的可播放地址，返回 (meta, url)。不可播时抛 ApiError(原因)。
 
         2026-12-24 细分跳过原因（解决「我有会员为什么还不行」）：
-          · fee=8 → 数字专辑（单独售卖，任何会员都不含，必须在 App 内单独购买）；
+          · fee=8 / fee=4 → 数字专辑 / 购买专辑（单独售卖，任何会员都不含，必须在 App 内单独购买）；
           · 只有试听片段（freeTrialInfo）→ 明确提示「会员也只给试听」（部分版权方
             连黑胶会员也不放全曲），不再笼统说「需要黑胶 VIP」；
         子类型写进异常的 detail_kind（"digital_album" / "trial" / "vip"），
@@ -183,7 +183,7 @@ class NetEase:
         """
         sid = str(sid)
         meta = self.song_meta(sid)
-        # fee: 0=免费 1=VIP 4=购买专辑 8=数字专辑/单独售卖（8 优先于 1 判断）
+        # fee: 0=免费 1=VIP 4=购买专辑 8=数字专辑/单独售卖（4/8 优先于 1 判断）
         fee = None
         try:
             fee = int(meta.get("fee")) if meta.get("fee") is not None else None
@@ -204,7 +204,7 @@ class NetEase:
             trial = x.get("freeTrialInfo")
             if not url:
                 who = ("（当前账号：%s）" % self._vip_label) if self._vip_label else "（当前账号未检测到黑胶会员）"
-                if fee == 8:
+                if fee in (4, 8):
                     last_reason = "数字专辑 / 单独售卖，任何黑胶会员都不含，需在网易云 App 内单独购买 %s" % who
                     last_detail = "digital_album"
                 elif x.get("fee") == 1 or x.get("code") == -110:
@@ -215,7 +215,7 @@ class NetEase:
                     last_detail = "vip"
                 continue
             if trial and not play_trial:
-                if fee == 8:
+                if fee in (4, 8):
                     last_reason = "数字专辑歌曲，会员也只有试听片段（需单独购买后才有全曲） %s" % (
                         ("（当前账号：%s）" % self._vip_label) if self._vip_label else "")
                     last_detail = "digital_album"

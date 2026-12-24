@@ -51,7 +51,7 @@ _force_utf8_stdout()
 PRIVATE_NAMES = {
     "config.json", "accounts.json", "runner_paths.json", "sync_state.json",
     "lyrics_cache.json", "sync_radio.log", "launcher_path.txt",
-    "radio_state.json",
+    "radio_state.json", "radio_prefs.json", "panel_ui.json",
 }
 
 results = []   # (ok, 检查名, 详情)
@@ -176,7 +176,7 @@ def check_private():
     names = {x.lower() for x in PRIVATE_NAMES}
     for rel in tracked_files():
         base = os.path.basename(rel).lstrip(".").lower()
-        if base in names:
+        if base in names or base.endswith(".log"):
             leaked.append(rel)
     if leaked:
         record(False, "隐私文件未入库", "这些不该在仓库里（其中含 cookie / 本机路径）:\n" +

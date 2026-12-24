@@ -366,13 +366,13 @@ local function parse_lines(str)
     return out
 end
 
-local _norm_memo = {}   -- key -> 索引里命中的归一化 key（nil = 之前试过没命中，避免每 0.15s 重试）
+local _norm_memo = {}   -- key -> 命中的索引 key 或 false（false = 未命中，脚本重载时随内存一起重建）
 
--- 折叠连续空白：三份截断实现（插件 C++ cut_text / pregen cut_text / 脚本 cut24）在
--- 连续空格、制表符等边界上的处理若有出入，probe 拿到的 key 就和索引对不上。
--- lookup 精确未命中时，把索引 key 折叠空白后比对一遍作兜底（索引量级 ~500 键，成本可忽略）。
+-- 去首尾空白并折叠连续空白：probe 拿到的 key 若与索引只是空白差异（多空格 / 制表符 / 首尾空格），
+-- 精确未命中时用折叠后的结果比对兜底。注意：只处理空白差异，不改变截断长度语义。
 local function _norm_ws(s)
-    return (tostring(s or ""):gsub("%s+", " "))
+    s = tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    return (s:gsub("%s+", " "))
 end
 
 local function lookup(key)
@@ -560,7 +560,7 @@ end
 local SONG_LABEL_BASE = 9900000
 local SONG_LABEL_MOD = 10000
 local SONG_SCAN_PER_PROBE = 64
-local SONG_HEAD_SCAN = 256      -- 每次找不到时固定先扫 0..255（刚就绪时 n 很小；n 失效后也能一次扫过大半个歌单）
+local SONG_HEAD_SCAN = 32       -- 每次找不到时固定先扫 0..31（刚就绪时 n 很小；保持线上 v2.5 已验证开销）
 
 -- 上次的标签 id 存进 vise.storage：脚本热重载（同一局游戏）后第一次探测就能命中。
 -- ⚠ 游戏重启后插件的 n 会从 0 重新数，旧 id 失效——所以 scan_idx 固定从 0 起，
@@ -629,8 +629,7 @@ local function probe_song()
     -- 2) 固定先扫 0..SONG_HEAD_SCAN-1：云电台刚就绪时插件把歌曲标签设成 9900000+n（n 从 0 起），
     --    这样第一次探测就能命中。之前只有线性扫描指针——刚打开电台时标签还没写，指针空扫越过 0，
     --    等标签创建后要绕一整圈 10000 个 id（≈23 秒）才扫回 0，表现为「刚开云电台按 Y 没反应、
-    --    切好几首歌后才有歌词」。扫描范围 0..255：歌单 ≤256 首时即使跨局缓存 id 全部失效，
-    --    也能在一次探测内扫到（歌单超过 256 首时仍由 ③ 的线性扫描兜底）。
+    --    切好几首歌后才有歌词」。头部固定扫 0..31，其余仍由 ③ 的线性扫描兜底。
     if found_id == nil then
         for idx = 0, SONG_HEAD_SCAN - 1 do
             local id = SONG_LABEL_BASE + idx

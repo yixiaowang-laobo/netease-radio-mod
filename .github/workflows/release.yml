@@ -81,13 +81,15 @@ jobs:
             echo "skip=0" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: 仓库自检（快速：跳过 SHA256SUMS 重算）
+      # 发版必须跑全量自检（含 SHA256SUMS 一致性 + 全部回归测试），不能用 --fast 跳过校验和。
+      # check_repo 在非 fast 下会先跑 make_sums 比对前后字节，clean checkout 下不会改脏工作区。
+      - name: 仓库自检（全量：含 SHA256SUMS 与回归测试）
         if: steps.exists.outputs.skip != '1'
         shell: bash
         env:
           PYTHONIOENCODING: utf-8
           PYTHONUTF8: "1"
-        run: python tools/check_repo.py --fast
+        run: python tools/check_repo.py
 
       - name: 打纯净版包
         if: steps.exists.outputs.skip != '1'
