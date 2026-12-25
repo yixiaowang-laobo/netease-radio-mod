@@ -733,6 +733,46 @@ def _public_account(acc):
             "updated": acc.get("updated", "")}
 
 
+def _refresh_vip_labels(raw):
+    """会员档位快照自动刷新（2026-12-25）。
+
+    面板「账号与音源」显示的是登录时存进 accounts.json 的 vip_label 快照——档位细分
+    改版 / 会员升级后快照就过期（本机实测：SVIP 账号一直显示「黑胶VIP」）。
+    这里在面板读账号列表时对「已登录」的音源轻量重查一次真实档位（fetch_account
+    只调一个轻接口），变了就写回 accounts.json，面板与取流报错文案用的都是新档位。
+    节流：每个 provider 至少间隔 10 分钟才真正发请求；失败/未登录静默跳过。
+    """
+    import time as _t
+    now = _t.time()
+    for p, acc in list((raw or {}).items()):
+        if not acc or not acc.get("cookie"):
+            continue
+        last = _VIP_REFRESH_AT.get(p) or 0
+        if now - last < 600:
+            continue
+        _VIP_REFRESH_AT[p] = now
+        try:
+            src = get_source(p, cookie=acc.get("cookie") or "")
+            fresh = src.fetch_account()
+            if not fresh:
+                continue
+            old_label = str(acc.get("vip_label") or "")
+            new_label = str(fresh.get("vip_label") or "")
+            if new_label and new_label != old_label:
+                merged = dict(acc)
+                merged["vip"] = bool(fresh.get("vip"))
+                merged["vip_label"] = new_label
+                A.set_account(p, merged, acc.get("cookie") or "")
+                raw[p] = merged
+                _plog_write("登录", "%s 会员档位刷新：%s → %s"
+                            % (provider_name(p), old_label or "（空）", new_label))
+        except Exception:
+            pass
+
+
+_VIP_REFRESH_AT = {}   # provider -> 上次实际发请求的 monotonic 时间（节流 10 分钟）
+
+
 def api_state():
     cfg, gr, dirs, primary, runner, prefs, provider = _ctx()
     accounts = {}
@@ -740,6 +780,7 @@ def api_state():
         raw = A.list_accounts()
     except Exception:
         raw = {}
+    _refresh_vip_labels(raw)
     for p, acc in raw.items():
         accounts[p] = _public_account(acc)
     runners = _runners()

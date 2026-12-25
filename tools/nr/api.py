@@ -125,8 +125,13 @@ class NetEase:
         # 2026-12-24 会员档位细分（vipType 参考值：0=普通账号 10=普通黑胶 11=学生黑胶
         # 12=黑胶买一送一 13=黑胶SVIP（含音乐包） 21=听书卡 22=黑胶SVIP·年卡赠听书），
         # 认不出的非 0 值按「黑胶会员」兜底，不再一律显示「黑胶VIP」。
+        # 2026-12-25 补：110=新版黑胶SVIP（黑胶VIP+音乐包组合，实测本机 SVIP 账号
+        # profile.vipType=110 且 vip/info 里 associator 与 musicPackage 同时有效）——
+        # 之前错兜底成「黑胶VIP」。
+        # 2026-12-25 档位表整表修订：profile.vipType 实测还有 110=黑胶SVIP（黑胶+音乐包
+        # 组合，老表错兜底成「黑胶VIP」）；13/22 同为 SVIP 系。非 0 认不出按「黑胶会员」兜底。
         vt = prof.get("vipType") or 0
-        label = {10: "黑胶VIP", 11: "学生黑胶", 12: "黑胶VIP（买一送一）", 110: "黑胶VIP",
+        label = {10: "黑胶VIP", 11: "学生黑胶", 12: "黑胶VIP（买一送一）", 110: "黑胶SVIP",
                  13: "黑胶SVIP", 21: "听书卡", 22: "黑胶SVIP（赠听书）"}.get(vt, "黑胶VIP" if vt else "")
         self._vip_label = label    # 缓存档位：song_url 报错文案要带（「黑胶VIP也不含」时知道是谁的黑胶）
         return {"uid": prof.get("userId"), "nickname": prof.get("nickname", ""),
