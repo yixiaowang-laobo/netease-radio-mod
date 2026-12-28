@@ -711,8 +711,9 @@ def apply_all(data):
     #        (subsd xmm9, xmm0) 改成 5× NOP → 溢出量恒为 0（只 xor 不再减）。
     #   溢出量怎么用的：换歌后循环在 VA 0x18008f02e 起遍历播放列表，用 `dur > xmm9` 找到第一首放得下的歌，
     #   并 seek 到剩余的 xmm9 —— 清零后就是「列表里的下一首，从 0 开始」。
-    #   radio.ini shuffle=1 时插件在选歌前会重新洗牌（VA 0x18008ee9d 读 [r13+0x230] → call 0x1800831a0），
-    #   所以「下一首」实际就是随机的一首新歌。
+    #   ⚠ 注意：Local Music 分支（VA 0x18008ed3d `je 0x8fab8`）会绕过 shuffle=1 的洗牌，且字典序第 0 首固定，
+    #   所以单靠补丁 13 切回往往落到同一首；2026-12-26 起随机选曲与最近播放避让改由 netease_lyrics.luau 完成
+    #   （方案 A：先写 next_request 让 Cave B 优先选到随机歌，失败时 Lua 再发 play_request 兜底）。
     NEXT_OFF = 0x90000   # VA 0x180090c00
     OVERFLOW_OFF = 0x90034   # VA 0x180090c34
     next_on_resume = False
@@ -765,102 +766,129 @@ def apply_all(data):
         want = HERE_VA - end_va
         new[doff:doff + 4] = int(want).to_bytes(4, "little", signed=True)
         bike_fixed += 1
-    # 补丁 15：游戏内歌单点歌（选歌播放）—— worker 里的「点播钩子」（双钩子 A/B）。
-    #   需求：游戏内歌单页（netease_playlist.luau）选中某首 → 让 Custom Radio 播那首（插件没有选曲接口）。
-    #   数据通道：luau 写 VISE storage 的 play_request = 文件名（<runner>\scripts\.data\netease_playlist.json）。
-    #   钩子 A（VA 0x18008d8f4，worker 主循环 count()==0 检查前，每轮必过，限频 400ms）：
-    #     GetModuleFileNameW(0x180000000) 取 asi 路径 → 截到 runner 根 → 拼 \scripts\.data\netease_playlist.json
-    #     → CreateFileW/ReadFile 读 JSON → 找 "play_request":"<文件名>"（UTF-8）→ MultiByteToWideChar 转宽字符
-    #     → 与 .data 的 LAST（wchar[128]）比较：相同/空 → 结束；不同 → 存 LAST + PENDING，FLAG=1，
-    #       lock inc station_gen_（this+0x310）→ 下一轮 gen != src_gen 走换歌块。
+    # 补丁 15：游戏内点播 + 随机切回底层（双钩子 A/B，2026-12-26 重构状态存储与 IO）。
+    #   需求：歌单页点歌、歌词脚本随机切回/兜底换曲 → 让 Custom Radio 播指定文件（插件没有选曲接口）。
+    #   数据通道：luau 写 VISE storage 的 play_request（<runner>\scripts\.data\netease_playlist.json）。
+    #   钩子 A（VA 0x18008d90b，worker 主循环读 station_gen_/track_cmd_ 基线处，11 字节改 E9+6 NOP）：
+    #     - 首次进入：VirtualProtect 把本页（模块基址+0x7a000，含 Cave A 与 STATE_PTR）改为 RWX，
+    #       再 VirtualAlloc(NULL, 0x2000, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE) 申请 8KB 私有全零状态块，
+    #       指针存进 STATE_PTR（VA 0x18007ae48，位于 pause_row::install 结束 ret 后的 8B int3 填充槽，
+    #       不属于任何 .pdata 函数、也不在跳转表内）。
+    #     - 为什么不再用 .data 尾部的 0x1801f1a00..0x1f1c10：.data RawSize 仅 0x8000（到 0x1801d5000），
+    #       后面全是 C++/CRT 零初始化 .bss 全局变量区——0x1f1c00/0x1f1c08 是 CRT 命令行 argv 窄/宽串指针、
+    #       0x1f1c10 是 GetProcessHeap 句柄，运行时被 CRT 读取/解引用！搬进私有堆块后彻底零全局重叠。
+    #     - 轮询限频 800ms（原 400ms；配合 Lua 侧 1.5s 才清空 play_request，任意相位至少被读到 1 次）：
+    #       完整路径只在首次拼一次缓存（GetModuleFileNameW 截掉末尾两段反斜杠拼 \scripts\.data\netease_playlist.json）；
+    #       CreateFileW(share=3, OPEN_EXISTING) → ReadFile(最多 1023B) → CloseHandle，读前先清零 bytesRead；
+    #       找 16B 前缀 `"play_request":"`，取 ≤120B 非引号非 NUL 值 → MultiByteToWideChar(CP_UTF8) 转宽串：
+    #         · 空串：只把 LAST[0]=0（允许之后重播同一首再触发）；
+    #         · 非空且 != LAST：先写 LAST 与 PENDING、**再置 FLAG=1**（防消费端读到半包），最后 lock inc [r15+0x310]（station_gen_++）。
+    #     - 出口重做被覆盖的 4 条原指令并恢复 st 到 ecx（jmp 0x18008d916）：
+    #       入口 `cld; mov eax,[rcx]`(gen→[rbp-0x44]) / `movsxd rcx,[rdx]`(st→[rbp-0x74], rcx) → 保存寄存器 → shellcode →
+    #       恢复后 `mov ecx, dword ptr [rbp-0x74]`（因为 shellcode 改了 rcx/rdx）。
     #   钩子 B（VA 0x18008fb34，local music 选歌循环头 `cmp [rsp+0x70],0; jne 0x8ffb0`，12 字节改 E9+7 NOP）：
-    #     FLAG=1 → 在 files_（this+0x140，vector<wstring>）里找「路径以 \<PENDING> 结尾」的索引 i →
-    #     在 order（[rbp-0x40]..[rbp-0x38]）里找 order[k]==i → order_pos（[rbp-0x50]）= k → FLAG=0；
-    #     重做原两条指令（cmp/jne）后 jmp 0x8fb40（顺序取 order_pos 处的文件 → 播目标）。
-    #   cave：A 复用已 ret 的 fm::pause_row::install 函数体（VA 0x18007aad8 起 682B 含后缀宽串）；
-    #         B 复用已 ret 的 fm::hud::triggers 实例化 1 的函数体（VA 0x18009fe98 起 763B；
-    #         2026-12-20 加 next_request：正常切下一首时读 storage 的 next_request 优先播；
-    #         2026-12-20 15:55 加早退：src([rsp0+0x70]) != 0 时直接跳过——循环体 open_file 成功后
-    #         会跳回 0x8fb34 再进钩子，原来会把 body 刚设的 order_pos(=cur_pos+1) 又改回 next_request
-    #         位置 → 下一次切歌错位/重播）。
-    #   ⚠ 出口恢复 ecx（= st，0x8d916 的 test ecx,ecx 要用）必须用入口存下的 [rbp-0x74]：
-    #     原版 `movsxd rcx,[rdx]` 的 rdx 在 shellcode 里已被改掉 → ecx 变垃圾、is_spotify(st) 错。
-    #   ⚠ 入口必须重做被覆盖的 4 条原指令（2026-12-20 修）：mov eax,[rcx]→[rbp-0x44](gen) /
-    #     movsxd rcx,[rdx]→[rbp-0x74](st)；15:10 版 genA.py 漏了它们 → gen/st 局部变量从未写入，
-    #     worker 的 gen != src_gen 判定与 track_cmd 处理全乱 → 切不了歌、点歌也不生效。
-    #   ⚠ 栈布局（2026-12-20 修）：rsp+0x00..0x3f = shadow/第5-7参数区；路径缓冲必须在 rsp+0x40
-    #     （之前放 rsp 起始，100 字节的路径被 [rsp+0x20]=CreateFileW 第5参 覆盖 → CreateFileW 一直失败）。
-    #     0x40 路径(520B) / 0x260 文件内容(1023B) / 0x660 宽串(256B) / 0x760 读取字节数 / 0x768 句柄。
-    #   可写数据放 .data 尾部空白（段 0x1cd000..0x1f1c54）：PENDING @ 0x1801f1a00（wchar[128]）、
-    #     LAST @ 0x1801f1b00（wchar[128]）、TICK @ 0x1801f1c00（qword）、FLAG @ 0x1801f1c08（qword）。
-    #   ⚠ 钩子 A 用到的 IAT：GetTickCount64 0x180166998 / GetModuleFileNameW 0x180166618 /
-    #     CreateFileW 0x1801664f0 / ReadFile 0x180166468 / CloseHandle 0x180166ae8 / MultiByteToWideChar 0x180166888。
-    #   ⚠ 只在 local music 分支生效（order/order_pos 是 local 分支的播放顺序）；别的 source 播放时
-    #     station_gen_++ 会让该 source 重选，可接受。
-    #   ⚠ 钩子 B 的 [rbp-0x40]/[rbp-0x50] 在 0x8fb34 处语义确定（紧接着的 0x8fb40-0x8fb50 就用它们当 order/order_pos）；
-    #     不能改在 0x8d8f4 处设 order_pos——那两个栈槽在 worker 别处被编译器复用（25/35 处引用）。
+    #     - 若循环标志 [r12+0xd0]（=入口 rsp+0x70）!= 0：直接走 cb_done（不消费 FLAG；cb_done 重做 cmp/jne 跳 0x8ffb0），
+    #       避免循环体 open_file 成功后跳回 0x8fb34 时把 body 刚设的 order_pos(=cur_pos+1) 又改回去导致错位/重播。
+    #     - 私有块存在且 FLAG==1（点播 / play_request 通道，优先于 next_request）：
+    #         · **files_ 为空（[r15+0x148]==[r15+0x140]）时直接 cb_done 且保留 FLAG=1**（修旧版先清 FLAG 导致空 files_ 丢请求）；
+    #         · 有文件才清 FLAG=0，按后缀匹配 PENDING 找 files_ 下标 i → 在 order（[rbp-0x40]..[rbp-0x38]）找 order[k]==i
+    #           → order_pos（[rbp-0x50]）= k（兼容 SSO：cap<=0xf 读内联缓冲）。
+    #     - FLAG==0（正常切下一首分支）：仅当 order_pos == cur_pos+1 时读 netease_lyrics.json 前 1023B 找 `"next_request":"`
+    #       → 匹配文件名设 order_pos（随机切回时歌词脚本会主动写新随机歌名覆盖陈旧 next_request）。
+    #     - cb_done 尾部完全同原逻辑：恢复 12 寄存器 + rsp 后 `cmp qword ptr [rsp+0x70],0` → `jne 0x18008ffb0` → `jmp 0x18008fb40`。
+    #   cave 空间：A 复用已 ret 的 fm::pause_row::install 函数体（VA 0x18007aad8 起，至 0x7ae48 共 880B；0x7aad0 保持 0xC3）；
+    #              B 复用已 ret 的 fm::hud::triggers 实例化 1 的函数体（VA 0x18009fe98 起，至 0xa02f5 共 1117B；0x9fe90 保持 0xC3）。
+    #   ⚠ 构建时必须把 CODE_A / CODE_B 剩余空间和 STATE_PTR 槽显式清零（.orig 在这些位置是 0xCC 填充而非 0！
+    #      若不清零 STATE_PTR，Cave A 首次会把 0xcccccccccccccccc 当成私有堆指针解引用直接崩溃）。
+    #   ⚠ 钩子 B 的 [rbp-0x40]/[rbp-0x50] 只在 0x8fb34 处语义确定；IAT（相对模块基址 r13）：
+    #     VirtualProtect 0x166aa8 / VirtualAlloc 0x166ab0 / GetTickCount64 0x166998 / GetModuleFileNameW 0x166618 /
+    #     CreateFileW 0x1664f0 / ReadFile 0x166468 / CloseHandle 0x166ae8 / MultiByteToWideChar 0x166888。
     HOOK_A_OFF = 0x8d90b - 0xC00      # VA 0x18008d90b（主循环里读 station_gen_/track_cmd_ 基线处，11 字节）
     HOOK_B_OFF = 0x8fb34 - 0xC00      # VA 0x18008fb34
-    CAVE_A_OFF = 0x7aad8 - 0xC00      # VA 0x18007aad8（pause_row::install 函数体，已 ret）
-    CAVE_B_OFF = 0x9fe98 - 0xC00      # VA 0x18009fe98（fm::hud::triggers 实例化 1 函数体，已 ret）
+    CAVE_A_OFF = 0x7aad8 - 0xC00      # VA 0x18007aad8（pause_row::install 函数体，已 ret；上限 880B 到 0x7ae48）
+    CAVE_B_OFF = 0x9fe98 - 0xC00      # VA 0x18009fe98（fm::hud::triggers 实例化 1 函数体，已 ret；上限 1117B 到 0xa02f5）
+    STATE_PTR_OFF = 0x7ae48 - 0xC00   # VA 0x18007ae48（8B 私有堆指针槽，位于两个函数之间的 8 个 0xCC 填充）
+    CAVE_A_MAX = 0x7ae48 - 0x7aad8    # 880
+    CAVE_B_MAX = 0xa02f5 - 0x9fe98    # 1117
     CODE_A = bytes.fromhex(
-        "fc8b018945bc48630a894d8c5051524150415141524153565741544155415649"
-        "89e44883e4f04881ec000800004c8d2d000000004981ed0cab070041ff959869"
-        "16004989c3498d95001c1f004c2b1a4981fb900100000f82ed0100004889024c"
-        "89e9488d54244041b80401000041ff951866160085c00f84cd01000089c1ba02"
-        "00000085c90f84be010000ffc966837c4c405c75eeffca75ea66c7444c400000"
-        "498db53fad0700488d7c4c40b925000000f366a548c74424200300000048c744"
-        "24288000000048c744243000000000488d4c2440ba0000008041b80300000045"
-        "31c941ff95f06416004883f8ff0f845601000048898424680700004889c1488d"
-        "94246002000041b8ff0300004c8d8c246007000048c74424200000000041ff95"
-        "68641600488b8c246807000041ff95e86a16008b8c246007000083f9120f8206"
-        "010000488dbc246002000083e90f48b822706c61795f7265483907751048b871"
-        "75657374223a2248394708740c48ffc7ffc975dae9d0000000488d771031c90f"
-        "b6040e84c0740b3c227407ffc183f97872ed498d95001b1f0085c9750a66c702"
-        "0000e9a20000004189c94989f031d2b9e9fd0000488d84246006000048894424"
-        "2048c74424288000000041ff958868160085c0747466c7844460060000000048"
-        "8dbc2460060000498db5001b1f00668b07663b06750f6685c0744e4883c70248"
-        "83c602ebe9488db42460060000498dbd001b1f00b980000000f366a5488db424"
-        "60060000498dbd001a1f00b980000000f366a5498d85081c1f0048c700010000"
-        "00f041ff87100300004c89e4415e415d415c5f5e415b415a415941585a59588b"
-        "4d8ce9d72b01005c0073006300720069007000740073005c002e006400610074"
-        "0061005c006e006500740065006100730065005f0070006c00610079006c0069"
-        "00730074002e006a0073006f006e000000"
+    "fc8b018945bc48630a894d8c50515253415041514152415356574154"
+    "415541564989e44883e4f04881ec000100004c8d2d000000004981ed"
+    "0dab0700498d8548ae0700488b184885db7559498d8d00a00700ba00"
+    "10000041b8400000004c8d8c248000000041ff95a86a160085c00f84"
+    "5502000031c9ba0020000041b80030000041b90400000041ff95b06a"
+    "16004885c00f84320200004889c3498d8d48ae070048891941ff9598"
+    "6916004989c34c2b9b001a00004981fb200300000f82070200004889"
+    "83001a000083bb201a000000756a4c89e9488d930008000041b80401"
+    "000041ff951866160085c00f84d801000089c1ba0200000085c90f84"
+    "c9010000ffc96683bc4b000800005c75ebffca75e766c7844b000800"
+    "000000488d35c6010000488dbc4b00080000b925000000f366a5c783"
+    "201a000001000000488d8b00080000ba0000008041b8030000004531"
+    "c948c74424200300000048c74424288000000048c744243000000000"
+    "41ff95f06416004883f8ff0f844c010000488983181a0000c783101a"
+    "0000000000004889c1488d930010000041b8ff0300004c8d8b101a00"
+    "0048c74424200000000041ff9568641600488b8b181a000041ff95e8"
+    "6a16008b8b101a000083f9120f82f7000000488dbb0010000083e90f"
+    "48b822706c61795f7265483907751048b87175657374223a22483947"
+    "08740c48ffc7ffc975dae9c2000000488d771031c90fb6040e84c074"
+    "0b3c227407ffc183f97872ed85c9750e66c783000400000000e99700"
+    "00004189c94989f031d2b9e9fd0000488d8300180000488944242048"
+    "c74424288000000041ff958868160085c0746a66c784430018000000"
+    "00488db300180000488dbb00040000668b06663b07750f6685c07445"
+    "4883c6024883c702ebe9488db300180000488dbb00040000b9800000"
+    "00f366a5488db300180000488d3bb980000000f366a548c783081a00"
+    "0001000000f041ff87100300004c89e4415e415d415c5f5e415b415a"
+    "415941585b5a59588b4d8ce9562b01005c0073006300720069007000"
+    "740073005c002e0064006100740061005c006e006500740065006100"
+    "730065005f0070006c00610079006c006900730074002e006a007300"
+    "6f006e000000"
     )
     CODE_B = bytes.fromhex(
-        "505152565741504151415241534154415541564989e44883e4f04881ec000800"
-        "004c8d2d000000004981edc0fe0900498b8424d00000004885c00f854e020000"
-        "498d85081c1f0048833800741348c70000000000498dbd001a1f00e990010000"
-        "488b452048ffc0483945b00f851d0200004c89e9488d54244041b80401000041"
-        "ff951866160085c00f840002000089c1ba0200000085c90f84f1010000ffc966"
-        "837c4c405c75eeffca75ea66c7444c400000498db54d010a00488d7c4c40b923"
-        "000000f366a548c74424200300000048c74424288000000048c7442430000000"
-        "00488d4c2440ba0000008041b8030000004531c941ff95f06416004883f8ff0f"
-        "848901000048898424680700004889c1488d94246002000041b8ff0300004c8d"
-        "8c246007000048c74424200000000041ff9568641600488b8c246807000041ff"
-        "95e86a16008b8c246007000083f9120f8239010000488dbc246002000083e90f"
-        "48b8226e6578745f7265483907751048b87175657374223a2248394708740c48"
-        "ffc7ffc975dae903010000488d771031c90fb6040e84c0740b3c227407ffc183"
-        "f97872ed85c90f84e20000004189c94989f031d2b9e9fd0000488d8424100600"
-        "00488944242048c74424288000000041ff958868160085c00f84b000000066c7"
-        "8444100600000000488dbc2410060000498bb740010000498b97480100004829"
-        "f248c1ea050f848300000031c966833c4f007404ffc1ebf54531c04c89c048c1"
-        "e0054c8d0c06498b41104839c8722d4d89ca498379180f76034d8b114829c84d"
-        "8d14424531db4939cb741b66438b045a66423b045f750549ffc3ebea49ffc049"
-        "39d072b7eb28488b75c0488b55c84829f248c1ea0374174531c94e3904ce740a"
-        "49ffc14939d172f2eb044c894db04c89e4415e415d415c415b415a415941585f"
-        "5e5a595848837c2470000f8568fefeffe9f3f9feff5c00730063007200690070"
-        "00740073005c002e0064006100740061005c006e006500740065006100730065"
-        "005f006c00790072006900630073002e006a0073006f006e000000"
+    "505152565741504151415241534154415541564989e44883e4f04881"
+    "ec000800004c8d2d000000004981edc0fe0900498b8424d000000048"
+    "85c00f856e020000498d8548ae0700488b004885c074314883b8081a"
+    "0000007427498b9748010000493b97400100000f844102000048c780"
+    "081a0000000000004889c7e990010000488b452048ffc0483945b00f"
+    "851d0200004c89e9488d54244041b80401000041ff951866160085c0"
+    "0f840002000089c1ba0200000085c90f84f1010000ffc966837c4c40"
+    "5c75eeffca75ea66c7444c400000488d35fc010000488d7c4c40b923"
+    "000000f366a548c74424200300000048c74424288000000048c74424"
+    "3000000000488d4c2440ba0000008041b8030000004531c941ff95f0"
+    "6416004883f8ff0f848901000048898424680700004889c1488d9424"
+    "6002000041b8ff0300004c8d8c246007000048c74424200000000041"
+    "ff9568641600488b8c246807000041ff95e86a16008b8c2460070000"
+    "83f9120f8239010000488dbc246002000083e90f48b8226e6578745f"
+    "7265483907751048b87175657374223a2248394708740c48ffc7ffc9"
+    "75dae903010000488d771031c90fb6040e84c0740b3c227407ffc183"
+    "f97872ed85c90f84e20000004189c94989f031d2b9e9fd0000488d84"
+    "2460060000488944242048c74424288000000041ff958868160085c0"
+    "0f84b000000066c78444600600000000488dbc2460060000498bb740"
+    "010000498b97480100004829f248c1ea050f848300000031c966833c"
+    "4f007404ffc1ebf54531c04c89c048c1e0054c8d0c06498b41104839"
+    "c8722d4d89ca498379180f76034d8b114829c84d8d14424531db4939"
+    "cb741b66438b045a66423b045f750549ffc3ebea49ffc04939d072b7"
+    "eb28488b75c0488b55c84829f248c1ea0374174531c94e3904ce740a"
+    "49ffc14939d172f2eb044c894db04c89e4415e415d415c415b415a41"
+    "5941585f5e5a595848837c2470000f8548fefeffe9d3f9feff5c0073"
+    "006300720069007000740073005c002e0064006100740061005c006e"
+    "006500740065006100730065005f006c00790072006900630073002e"
+    "006a0073006f006e000000"
     )
+    assert len(CODE_A) <= CAVE_A_MAX, len(CODE_A)
+    assert len(CODE_B) <= CAVE_B_MAX, len(CODE_B)
     pick_patched = False
     if (bytes(new[HOOK_A_OFF:HOOK_A_OFF + 11]) == b"\x8b\x01\x89\x45\xbc\x48\x63\x0a\x89\x4d\x8c"
-            and bytes(new[HOOK_B_OFF:HOOK_B_OFF + 12]) == b"\x48\x83\x7c\x24\x70\x00\x0f\x85\x70\x04\x00\x00"):
+            and bytes(new[HOOK_B_OFF:HOOK_B_OFF + 12]) == b"\x48\x83\x7c\x24\x70\x00\x0f\x85\x70\x04\x00\x00"
+            and new[0x7aad0 - 0xC00] == 0xC3
+            and new[0x9fe90 - 0xC00] == 0xC3
+            and bytes(new[STATE_PTR_OFF:STATE_PTR_OFF + 8]) == b"\xcc" * 8):
         relA = 0x7aad8 - (0x8d90b + 5)
         new[HOOK_A_OFF:HOOK_A_OFF + 11] = b"\xe9" + relA.to_bytes(4, "little", signed=True) + b"\x90" * 6
+        new[CAVE_A_OFF:CAVE_A_OFF + CAVE_A_MAX] = b"\x00" * CAVE_A_MAX
         new[CAVE_A_OFF:CAVE_A_OFF + len(CODE_A)] = CODE_A
+        new[STATE_PTR_OFF:STATE_PTR_OFF + 8] = b"\x00" * 8
         relB = 0x9fe98 - (0x8fb34 + 5)
         new[HOOK_B_OFF:HOOK_B_OFF + 12] = b"\xe9" + relB.to_bytes(4, "little", signed=True) + b"\x90" * 7
+        new[CAVE_B_OFF:CAVE_B_OFF + CAVE_B_MAX] = b"\x00" * CAVE_B_MAX
         new[CAVE_B_OFF:CAVE_B_OFF + len(CODE_B)] = CODE_B
         pick_patched = True
     # 补丁 16：禁用插件 toggle 键响应（radio.ini pad_toggle=BACK 借给控制面板「长按调整歌词」行显示）。
@@ -894,9 +922,9 @@ def apply_all(data):
     print("  快进快退禁用补丁: %s" % ("已禁用 seek_by（LT/RT 与键盘 O/U 不再快进快退；LT/RT 改归歌词速度微调）" if seek_disabled else "未应用（字节不匹配/插件版本可能已变）"))
     print("  进度条 LT/RT 提示隐藏: %d/2 处" % trig_disabled)
     print("  切到云电台从头播补丁: %s" % ("已应用（恢复块 target 归零；需 radio_clock=1）" if resume_restart else "未应用（字节不匹配/插件版本可能已变）"))
-    print("  切到网易云换新歌从头播补丁: %s" % ("已应用（永远走换下一首分支 + 溢出量清零；shuffle=1 → 随机新歌）" if next_on_resume else "未应用（字节不匹配/插件版本可能已变）"))
+    print("  切到网易云换新歌从头播补丁: %s" % ("已应用（永远走换下一首分支 + 溢出量清零；随机新歌由 Lua next_request/play_request 指定）" if next_on_resume else "未应用（字节不匹配/插件版本可能已变）"))
     print("  自行车/头盔电台兼容补丁: %d/5 处（轮盘面板/B·X 切歌/轮盘音量/进度条 改用 g_custom_here）" % bike_fixed)
-    print("  选歌钩子补丁: %s" % ("已应用（钩子A 读 play_request → 钩子B 设 order_pos 播指定曲目；cave=pause_row/triggers 函数体）" if pick_patched else "未应用（字节不匹配/插件版本可能已变）"))
+    print("  选歌钩子补丁: %s" % ("已应用（钩子A 800ms 读 play_request → 私有堆块传递 → 钩子B 优先消费设 order_pos；空 files_ 不丢请求）" if pick_patched else "未应用（字节不匹配/插件版本可能已变）"))
     if fails:
         print("  [空间不足，未替换] %d 条:" % len(fails))
         for old, newtxt, lo, ln, av in fails:

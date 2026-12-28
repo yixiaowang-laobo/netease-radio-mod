@@ -122,6 +122,7 @@ EXCLUDE_NAME = {
     "test_split_song_name.py",
     "test_sources.py",
     "test_update.py",      # v2.3 自动更新器离线单测（开发侧）
+    "test_radio_random.py", # 随机切歌/插件机器码/提示档位离线回归测试（开发侧）
     "make_update_manifest.py",  # v2.3 发布脚本：生成 update.json（只给 release workflow 用）
     "SECURITY.md",         # 安全策略（开发 / 提 Issue 用，不给玩家）
     "launcher.py",         # 启动器源码；玩家用打包好的根目录 GTA6云电台.exe
@@ -158,6 +159,7 @@ DEV_PY_NAMES = {"check_repo.py", "make_sums.py", "make_release.py", "make_clean_
                 "bump_version.py",
                 "localize_custom_radio.py", "diagnose_npc_voice.py",
                 "test_split_song_name.py", "test_sources.py", "test_update.py",
+                "test_radio_random.py",
                 "make_update_manifest.py",
                 "launcher.py", "build_exe.py"}
 

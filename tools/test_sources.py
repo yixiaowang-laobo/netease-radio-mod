@@ -1743,7 +1743,12 @@ def test_luau_oplog_src():
                all(k in ly for k in ("log_cfg_step", "flush_cfg_step", 'log_op("toggle"',
                                      'log_op("adjust"', 'log_op("next"', 'log_op("song"',
                                      'log_op("station"', 'log_op("time"')))
-    check_true("lyrics 调整模式各退出分支都 flush 最终档", ly.count('flush_cfg_step("adjust")') >= 5)
+    adj_seg = ly[ly.index('    if state.adjust_on then'):ly.index('    -- 歌词速度微调：呼出电台轮盘')]
+    helper_seg = adj_seg[adj_seg.index('local function end_adjust('):adj_seg.index('    -- 屏蔽游戏控制')]
+    check_true("lyrics 调整模式各退出分支经 end_adjust 统一 flush 最终档（含位置与字号）",
+               'flush_cfg_step("adjust")' in helper_seg and 'flush_cfg_step("adjust_font")' in helper_seg
+               and 'end_adjust("B")' in adj_seg and 'left radio interface' in adj_seg and 'end_adjust("left stick")' in adj_seg
+               and adj_seg.count('state.adjust_on = false') == 1)
     check_true("lyrics 所有歌曲统一默认提前量（LYRIC_LEAD）叠加在绘制时间上",
                "local LYRIC_LEAD = 0.25" in ly
                and "local t = state.t + LYRIC_LEAD + (tonumber(cfg.offset) or 0.0)" in ly)

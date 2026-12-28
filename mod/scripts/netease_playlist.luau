@@ -10,9 +10,12 @@
 --       歌名显示中文：ui_kit_draw.luau 在游戏字体缺字形时回退到 scripts/lib/netease_cjk_atlas.png
 --       （tools/sync_radio.py 生成）；没生成出图集时退回库里的拼音字段 d。
 -- 点播：写 VISE storage 的 play_request = 文件名（本脚本的 .data/netease_playlist.json），
---       插件补丁（tools/localize_custom_radio.py 补丁 15）在 worker 主循环每 400ms 读一次，
+--       插件补丁（tools/localize_custom_radio.py 补丁 15）Cave A 每 ≤800ms 轮询读一次，
 --       在 files_/order 里命中后设 order_pos + station_gen_++ → 换歌播目标；
---       1.5 秒后清空 play_request（下次点同一首还能触发）。
+--       1.5 秒后清空 play_request（用单调递增 play_req_seq 防旧定时器误清新请求）。
+--       其它脚本（歌词脚本随机切回兜底）通过 bridge.play_queue 入队，由本脚本按 ≥0.9s 间隔消费写入。
+-- 设置：最后一个 tab「设置」提供「正在播放 / 下一首」提示三档开关（1 全部开 / 2 仅轮盘内显示 / 3 全部关闭），
+--       持久化在本脚本自己的 storage（hint_mode），并通过 bridge.hint_mode 共享给歌词脚本。
 -- 数据：scripts/lib/netease_playlist.luau（tools/sync_radio.py 的 write_playlist_lib 生成：{ t, a, d, s, f }）。
 --       ⚠ require 缓存：同步/删歌后要重启游戏才刷新。
 
@@ -100,6 +103,51 @@ end
 
 local page_ref = nil
 
+-- 跨脚本共享桥（netease_radio_bridge）：只走内存共享 table，不在这里替别的脚本写 storage。
+local bridge = nil
+do
+    local ok, mod = pcall(require, "netease_radio_bridge")
+    if ok and type(mod) == "table" then
+        bridge = mod
+    end
+end
+
+local function clock_now()
+    local okc, c = pcall(vise.time.clock)
+    if okc and type(c) == "number" then
+        return c
+    end
+    return 0.0
+end
+
+local hint_mode = 1
+if bridge ~= nil and type(bridge.normalize_hint_mode) == "function" then
+    local ok_h, saved_h = pcall(vise.storage.get, "hint_mode")
+    if ok_h and saved_h ~= nil then
+        hint_mode = bridge.normalize_hint_mode(saved_h)
+    else
+        hint_mode = bridge.normalize_hint_mode(bridge.hint_mode)
+    end
+    bridge.hint_mode = hint_mode
+end
+
+-- 写 play_request 到本脚本自己的 storage（netease_playlist.json）。
+-- play_req_seq 单调递增：连续点两首或队列连续消费时，上一次 1.5s 的旧清空定时器不会误清新歌名。
+local play_req_seq = 0
+local last_queue_pop_at = -10.0
+
+local function write_play_request(fn, label)
+    play_req_seq = play_req_seq + 1
+    local seq = play_req_seq
+    pcall(vise.storage.set, "play_request", fn)
+    pcall(vise.timer.after, 1500, function()
+        if seq == play_req_seq then
+            pcall(vise.storage.set, "play_request", "")
+        end
+    end)
+    log_op("play_request -> " .. fn .. (label ~= nil and (" (" .. tostring(label) .. ")") or ""))
+end
+
 local function play_song(s)
     local fn = tostring(s.f or "")
     if fn == "" then
@@ -107,11 +155,17 @@ local function play_song(s)
         pcall(UI.notify, tr("这首歌没有文件名，无法点播", "No filename for this song"), { seconds = 2 })
         return
     end
-    pcall(vise.storage.set, "play_request", fn)
-    log_op("play_request -> " .. fn .. " (" .. row_text(s) .. ")")
-    pcall(vise.timer.after, 1500, function()
-        pcall(vise.storage.set, "play_request", "")
-    end)
+    if bridge ~= nil then
+        -- 手动点歌优先：记录手动时间（歌词脚本 5 秒内让行），并清掉队列里未消费的自动兜底请求
+        bridge.last_manual_play_at = clock_now()
+        if type(bridge.clear_play_requests) == "function" then
+            bridge.clear_play_requests()
+        elseif type(bridge.play_queue) == "table" then
+            bridge.play_queue = {}
+        end
+        last_queue_pop_at = clock_now()
+    end
+    write_play_request(fn, row_text(s))
     pcall(UI.notify, tr("正在播放：", "Playing: ") .. row_text(s), { seconds = 2 })
     if page_ref ~= nil then
         UI.close_all()
@@ -122,7 +176,53 @@ local function page_count(n)
     return math.max(1, math.ceil(n / PAGE_SIZE))
 end
 
+local hint_row = nil
+
+local function hint_detail_body(m)
+    if m == 2 then
+        return tr("当前：仅轮盘内显示\n\n只有按住十字键左（或左方向键）打开电台轮盘时，才在控制面板上方显示「正在播放 / 下一首」。正常驾驶时不弹 4 秒提示。\n\n左右方向键 / A / 右摇杆左右：切换档位\nLB / RB：切换标签\n\n注：只开关提示卡，不影响歌词本身，也不影响切歌逻辑。",
+            "Now: Radio wheel only.\n\nHint cards appear above the control panel only while the radio wheel is open.\n\nLeft / Right: change option")
+    elseif m == 3 then
+        return tr("当前：全部关闭\n\n不显示任何「正在播放 / 下一首」提示卡（换歌不弹、轮盘内也不显示）。\n\n左右方向键 / A / 右摇杆左右：切换档位\nLB / RB：切换标签\n\n注：只开关提示卡，不影响歌词本身，也不影响切歌逻辑。",
+            "Now: Off.\n\nHint cards are hidden everywhere.\n\nLeft / Right: change option")
+    end
+    return tr("当前：全部显示（默认）\n\n换歌后在左下角弹出 4 秒「正在播放 / 下一首」，按住左键打开轮盘时也在控制面板上方常显。\n\n左右方向键 / A / 右摇杆左右：切换档位\nLB / RB：切换标签\n\n注：只开关提示卡，不影响歌词本身，也不影响切歌逻辑。",
+        "Now: Always show (default).\n\nHint cards appear for 4s on song change and stay visible above the control panel while the radio wheel is open.\n\nLeft / Right: change option")
+end
+
+local set_hint_mode
+
+set_hint_mode = function(m)
+    hint_mode = (bridge ~= nil and type(bridge.normalize_hint_mode) == "function") and bridge.normalize_hint_mode(m) or 1
+    if bridge ~= nil then
+        bridge.hint_mode = hint_mode
+    end
+    pcall(vise.storage.set, "hint_mode", hint_mode)
+    if hint_row ~= nil then
+        hint_row.index = hint_mode
+        if type(hint_row.detail) == "table" then
+            hint_row.detail.body = hint_detail_body(hint_mode)
+        end
+    end
+    local labels = (not cjk_ok and bridge ~= nil and bridge.HINT_OPTIONS_EN)
+        and bridge.HINT_OPTIONS_EN or { "全部显示", "仅轮盘内显示", "全部关闭" }
+    log_op("hint_mode -> " .. hint_mode .. " (" .. tostring(labels[hint_mode] or "") .. ")")
+end
+
 local function build_rows(tab)
+    if tab ~= nil and tab.settings then
+        local opts = (not cjk_ok and bridge ~= nil and bridge.HINT_OPTIONS_EN)
+            and bridge.HINT_OPTIONS_EN
+            or (bridge ~= nil and bridge.HINT_OPTIONS) or { "全部显示", "仅轮盘内显示", "全部关闭" }
+        hint_row = UI.choice(tr("正在播放 / 下一首 提示", "Now / Next hints"), opts, hint_mode, function(_opt, idx)
+            set_hint_mode(idx)
+        end)
+        hint_row.detail = {
+            title = tr("正在播放 / 下一首 提示", "Now / Next hints"),
+            body = hint_detail_body(hint_mode),
+        }
+        return { hint_row }
+    end
     local rows = {}
     local total = #tab.songs
     local pages = page_count(total)
@@ -164,6 +264,8 @@ for _, src in ipairs(SRC_ORDER) do
         tabs_data[#tabs_data + 1] = { name = SRC_NAME[src], songs = list, page = 1 }
     end
 end
+-- 最后一个标签：设置（「正在播放 / 下一首」提示三档开关放在 START 歌单菜单里）
+tabs_data[#tabs_data + 1] = { name = tr("设置", "Settings"), settings = true, songs = {}, page = 1 }
 
 local page_tabs = {}
 for i, t in ipairs(tabs_data) do
@@ -171,6 +273,9 @@ for i, t in ipairs(tabs_data) do
 end
 
 local function page_title(tab)
+    if tab ~= nil and tab.settings then
+        return tr("歌单 · 设置", "Playlist · Settings")
+    end
     if cjk_ok then
         return string.format("歌单（%d 首）  %d/%d 页", #tab.songs, tab.page, page_count(#tab.songs))
     end
@@ -180,6 +285,9 @@ end
 local page_hints = cjk_ok
     and { { "accept", "播放" }, { "btn_rs_left", "上一页" }, { "btn_rs_right", "下一页" }, { "tab_left", "切换来源" } }
     or { { "accept", "Play" }, { "btn_rs_left", "Prev" }, { "btn_rs_right", "Next" }, { "tab_left", "Source" } }
+local settings_hints = cjk_ok
+    and { { "left", "左右调档" }, { "accept", "切档" }, { "tab_left", "切标签" } }
+    or { { "left", "Change" }, { "accept", "Cycle" }, { "tab_left", "Tabs" } }
 
 local page = UI.page({
     title = page_title(tabs_data[1]),
@@ -192,13 +300,15 @@ local page = UI.page({
 page_ref = page
 
 local last_tab = 1
+local last_open = false
 
 local function refresh_rows(tab_idx)
     local tab = tabs_data[tab_idx]
     if tab == nil then
         return
     end
-    local list = page:list()
+    local t_entry = page.tabs and page.tabs[tab_idx]
+    local list = (t_entry and t_entry.list) or page:list()
     if list == nil then
         return
     end
@@ -209,6 +319,7 @@ local function refresh_rows(tab_idx)
         pcall(list._fix_selection, list, 1)
     end
     page.title = page_title(tab)
+    page.extra_hints = tab.settings and settings_hints or page_hints
 end
 
 -- 不调用 UI.register：它会给 ui_kit 的 Mods 页加一条（中文在 Mods 页显示成 ??），
@@ -373,6 +484,9 @@ local function tab_state(tab_idx)
     if tab == nil then
         return "tab=? page=?"
     end
+    if tab.settings then
+        return string.format("tab=%s hint_mode=%d", tostring(tab.name), hint_mode)
+    end
     return string.format("tab=%s page=%d/%d (%d songs)", tostring(tab.name), tab.page, page_count(#tab.songs), #tab.songs)
 end
 
@@ -404,25 +518,51 @@ vise.on_tick(function(dt)
     if open then
         local tab_idx = page.tab or 1
         local tab = tabs_data[tab_idx]
-        local dir = page_key()
-        if tab ~= nil and (tab_idx ~= last_tab or dir ~= 0) then
+        if tab ~= nil and (tab_idx ~= last_tab or not last_open) then
             if tab_idx ~= last_tab then
                 last_tab = tab_idx
                 log_op("tab -> " .. tab_state(tab_idx))
             end
-            if dir ~= 0 then
-                local pages = page_count(#tab.songs)
-                local np = tab.page + dir
-                if np < 1 then
-                    np = pages
-                elseif np > pages then
-                    np = 1
-                end
-                tab.page = np
-                log_op(string.format("page %s -> %d/%d (%s)", dir > 0 and "next" or "prev", tab.page, pages, tostring(tab.name)))
-            end
             refresh_rows(tab_idx)
         end
+        if tab ~= nil then
+            local dir = page_key()
+            if dir ~= 0 then
+                if tab.settings then
+                    -- 设置 tab 里右摇杆左/右（或 PageUp/PageDown）直接循环三档，不翻歌曲页
+                    local nm = ((hint_mode - 1 + dir) % 3) + 1
+                    set_hint_mode(nm)
+                else
+                    local pages = page_count(#tab.songs)
+                    local np = tab.page + dir
+                    if np < 1 then
+                        np = pages
+                    elseif np > pages then
+                        np = 1
+                    end
+                    tab.page = np
+                    log_op(string.format("page %s -> %d/%d (%s)", dir > 0 and "next" or "prev", tab.page, pages, tostring(tab.name)))
+                    refresh_rows(tab_idx)
+                end
+            end
+        end
+    else
+        last_tab = -1   -- 关闭后重置：下次打开（哪怕停在设置 tab）也会刷新行、标题和底部按键提示
+    end
+    last_open = open
+
+    -- 消费歌词脚本放进 bridge 的点播队列（随机切回兜底用），写到本脚本自己的 play_request：
+    -- 间隔 ≥0.9s（大于 Cave A 的 800ms 轮询上限）保证每条在写下一条前已被插件读取。
+    if bridge ~= nil and type(bridge.play_queue) == "table" and #bridge.play_queue > 0
+            and (now - last_queue_pop_at) >= 0.9 then
+        local fn = bridge.pop_play_request()
+        if type(fn) == "string" and fn ~= "" then
+            write_play_request(fn, "bridge queue")
+        end
+        last_queue_pop_at = now
+    end
+    if bridge ~= nil then
+        bridge.hint_mode = hint_mode
     end
 
     -- 电台在播 或 歌单开着：持续屏蔽游戏暂停菜单（按 START 不会弹游戏菜单）

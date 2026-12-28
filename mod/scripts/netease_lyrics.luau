@@ -12,8 +12,9 @@
 --   按「歌手 - 歌名」查 scripts/lib/netease_lyrics_index.luau（索引）+ netease_lyrics_sNN.luau（分片，按需 require）；
 --   歌名一变就重置计时，用 vise.time.clock()（墙钟/单调时钟，1:1 真实时间）画进度（不依赖任何后台进程）。
 --   进度同步：快进/快退已整体禁用（asi 补丁 seek_by 入口 ret），歌曲不会再被拖动；
---   **切到云电台（离开 >= 3 秒）时插件会随机换一首新歌从头播**（asi 补丁 13：恢复块永远走
---   「换下一首」分支 + 溢出量清零；radio.ini shuffle=1 时选歌前重新洗牌）。
+--   **切到云电台（离开 >= 3 秒）时随机换一首新歌从头播**：asi 补丁 13 让恢复块走「换下一首」分支
+--   并清零溢出量，具体随机选歌（避开最近播放）由本脚本纯 Lua 选曲（next_request + bridge 队列）完成，
+--   不再依赖 radio.ini shuffle=1（Local Music 分支绕过插件洗牌）。
 --   歌词不靠「切回那一刻」归零，而是靠 probe 认到的歌曲标签 id：id 变了 = 换了新歌 → t 归零；
 --   id 没变 = 切走不足 3 秒、插件没换歌 → 保持 t（⚠ 不能在切回时无条件归零，否则会与歌曲错位）。
 --   ⚠ 插件「离开 >= 3 秒」的门槛**不能去掉**：换歌分支不会把 was_playing 置 1，去掉门槛后
@@ -35,7 +36,8 @@
 --   游戏「设置 → 显示（Display）标签页末尾」的「歌词」分区）；本脚本只读 cfg.font / cfg.right /
 --   cfg.bottom / cfg.offset / cfg.show。**没有 F8 面板**：大小和位置只在设置里调；
 --   **手柄调整模式（2026-12-19，键位不够的解法）**：长按 BACK（View 键）0.8 秒进入/退出，
---   模式中 DPAD 上/下/左/右 = 移动歌词，LT = 缩小、RT = 放大字号，B = 退出；
+--   模式中右摇杆 = 移动歌词（推多少走多快，支持斜向），LT = 缩小、RT = 放大字号；
+--   必须保持电台界面（云电台 + 电台轮盘打开）；松开轮盘/离开云电台立即自动退出调整。
 --   模式中屏蔽游戏控制（ADJUST_BLOCK）并弹一条游戏通知提示；进入时歌词关着会自动打开。
 --   键盘只有 INSERT 一个键（开关歌词），不改字号/位置。
 --   字号只是缩放预渲染的 46px 长条 PNG，放大到 1.4 以上会略微发虚。
@@ -60,10 +62,12 @@ local LABEL_BUF_SIZE = 256      -- VISE::_GET_TEXT_LABEL 输出缓冲（最大 2
 local MAX_DT = 5.0              -- 单帧最多按这么多秒累加（防挂起后一次跳太远；卡顿不再吞时间）
 local KEY_REPEAT = 0.22         -- 按住 LT/RT 时每 0.22s 再调一档
 local ADJUST_HOLD = 0.8         -- 长按 BACK（View 键）这么久 = 进入/退出「歌词调整模式」
-local ADJUST_REPEAT = 0.12      -- 调整模式下按住方向键/扳机时每 0.12s 走一档
-local ADJUST_STICK_EXIT = 3.0   -- 调整模式下晃动左摇杆累计这么久 = 自动退出调整模式
+local ADJUST_REPEAT = 0.12      -- 调整模式下按住 LT/RT 调字号时每 0.12s 走一档
+local ADJUST_STICK_EXIT = 3.0   -- 调整模式下晃动左摇杆累计这么久 = 自动退出调整模式（兜底；常规松开轮盘即退出）
 local ADJUST_STICK_ON = 0.45    -- 左摇杆超过这个幅度算「在动」（带一点滞回，避免抖）
 local ADJUST_STICK_OFF = 0.20   -- 低于这个幅度算回中（清累计）
+local ADJ_POS_DEAD = 0.20       -- 右摇杆移歌词的内层死区（小于该幅度视为回中，防手柄漂移误动）
+local ADJ_POS_SPEED = 0.24      -- 右摇杆推满时每秒钟移动的屏宽/屏高比例（推得越多移动越快，按比例平滑调速）
 
 -- 歌词调整模式里要屏蔽的游戏控制（照抄 ui_kit_game 的 BLOCK，去掉 move——模式中车还能开）。
 -- 方向键/扳机在游戏里各有功能（手机 / 电台轮盘 / 角色轮 / 车灯 / 攻击…），不屏蔽的话调歌词会误触。
@@ -118,6 +122,16 @@ end
 if cfg == nil then
     -- 模块缺失时的兜底（正常不会走到）：只读默认值，保证歌词还能画
     cfg = { show = true, font = 1.0, right = 0.035, bottom = 0.78, offset = 0.0 }
+end
+
+-- 跨脚本共享桥（lib/netease_radio_bridge.luau）：歌单菜单「正在播放/下一首」三档开关、
+-- 随机切回点播兜底队列、手动点歌让行冷却、避开最近播放的随机选曲。只读写内存，不碰 storage。
+local bridge = nil
+do
+    local ok, mod = pcall(require, "netease_radio_bridge")
+    if ok and type(mod) == "table" then
+        bridge = mod
+    end
 end
 
 -- GTA6 主题色：霓虹粉 → 橙（VI 的粉橙渐变 + 白字）
@@ -176,7 +190,7 @@ local state = {
     font_dir = 0,       -- LT/RT 当前按住方向（-1 减慢 / +1 加快 / 0 无）
     font_at = 0.0,      -- 上次调 LT/RT 的时间（按住时按 KEY_REPEAT 重复）
     toggle_at = 0.0,    -- 上次开关歌词的时间（Y / INSERT 的 0.3s 防抖）
-    adjust_on = false,  -- 歌词调整模式（长按 BACK 切换）：方向键移动、LT/RT 缩放字号、B 退出
+    adjust_on = false,  -- 歌词调整模式（轮盘打开时长按 BACK 进入）：右摇杆移动、LT/RT 缩放字号、松开轮盘/B 退出
     back_down = false,  -- BACK 当前是否按住
     back_at = 0.0,      -- BACK 这次按下的开始时间
     back_fired = false, -- 这次长按已经切换过模式（防止一直按住反复切）
@@ -190,6 +204,10 @@ local state = {
     now_png_path = nil, -- 「正在播放：…」提示条 PNG（当前歌，scripts/ 相对路径）
     now_png_w = 0,      -- 正在播放条 PNG 像素宽
     next_at = -1.0,     -- 换歌时间（提示显示到 next_at + NEXT_HINT_SECS）
+    next_fn = nil,      -- 当前排好的「下一首」文件名（与写入的 next_request 一致）
+    cur_fn = nil,       -- 当前歌在歌单库里的文件名（识别到 cur_idx 时更新）
+    pending_random = nil, -- 切回云电台后的随机换歌跟踪 { fn, key, ckey, started, pushed, pushed_at }
+    boot_random_at = nil, -- 本局首次认出歌曲后的开局随机时间点（nil = 已处理或不触发）
     draw_fail = false,
     hud_err = false,
     lib_missing = false,
@@ -485,54 +503,98 @@ local function cut24(str)
     return s
 end
 
+if bridge == nil then
+    -- 兜底（lib/netease_radio_bridge.luau 缺失时不影响歌词与原有提示）：同名最小实现
+    bridge = { HINT_ALL = 1, HINT_WHEEL = 2, HINT_OFF = 3, hint_mode = 1, MANUAL_COOLDOWN = 5.0, last_manual_play_at = -100.0 }
+    function bridge.normalize_hint_mode(v)
+        local n = tonumber(v)
+        if n == nil then return 1 end
+        n = math.floor(n)
+        if n < 1 or n > 3 then return 1 end
+        return n
+    end
+    function bridge.hint_visible(mode, wh)
+        local m = bridge.normalize_hint_mode(mode)
+        if m == 3 then return false end
+        if m == 2 then return not not wh end
+        return true
+    end
+    function bridge.match_current_index(songs, key)
+        if type(songs) ~= "table" or type(key) ~= "string" or key == "" then return nil end
+        for i = 1, #songs do
+            local s = songs[i]
+            local a, t = tostring(s.a or ""), tostring(s.t or "")
+            local k1 = (a ~= "" and (a .. " - " .. t)) or t
+            local k2 = (a ~= "" and (cut24(a) .. " - " .. cut24(t))) or cut24(t)
+            if k1 == key or k2 == key then return i end
+        end
+        return nil
+    end
+    function bridge.pick_random(songs, cur_key, _cur_fn, _avoid, _rng)
+        if type(songs) ~= "table" or #songs == 0 then return nil, nil end
+        local n = #songs
+        local ci = bridge.match_current_index(songs, cur_key)
+        for _ = 1, 10 do
+            local r = math.random(1, n)
+            if r ~= ci then return r, songs[r] end
+        end
+        local r = math.random(1, n)
+        return r, songs[r]
+    end
+end
+
+-- 最近播放避让（纯内存，最多 60 首）：绝不写进 netease_lyrics.json（Cave B 只读前 1023B 找 next_request）
+local recent_list = {}
+local recent_set = {}
+
 local function pick_next(now)
     local songs = plib.songs or {}
     local n = #songs
     if n == 0 then
         state.next_sel = nil
+        state.next_fn = nil
         state.next_png_path = nil
-        return
+        return nil, nil
     end
-    local cur_idx = nil
-    if state.key ~= nil then
-        for i = 1, n do
-            local s = songs[i]
-            local a = tostring(s.a or "")
-            local t = tostring(s.t or "")
-            local k = a ~= "" and (a .. " - " .. t) or t
-            local k2 = a ~= "" and (cut24(a) .. " - " .. cut24(t)) or cut24(t)
-            if k == state.key or k2 == state.key then
-                cur_idx = i
-                break
-            end
-        end
-    end
+    local cur_idx = bridge.match_current_index(songs, state.key)
     -- 当前歌的「正在播放」条（和下一首提示叠成一组；找不到就只画下一首）
     state.now_png_path = nil
     state.now_png_w = 0
+    state.cur_fn = nil
     if cur_idx ~= nil then
         local cs = songs[cur_idx]
         local cfn = tostring(cs and cs.f or "")
+        state.cur_fn = (cfn ~= "") and cfn or nil
         local crec = now_png[cfn]
         if type(crec) == "table" and type(crec[1]) == "string" then
             state.now_png_path = crec[1]
             state.now_png_w = tonumber(crec[2]) or 600
         end
-    end
-    local idx = nil
-    for _ = 1, 10 do
-        local r = math.random(1, n)
-        if r ~= cur_idx and r ~= state.next_sel then
-            idx = r
-            break
+        if type(bridge.remember_recent) == "function" and state.cur_fn ~= nil then
+            bridge.remember_recent(recent_list, recent_set, state.cur_fn, 60)
         end
     end
-    if idx == nil then
-        idx = math.random(1, n)
+    -- 避开当前曲 + 最近播放（最多 60 首）+ 上一轮排过的下一首（曲库够大时）；小曲库自动退避
+    local prev_fn = (state.next_sel ~= nil and songs[state.next_sel] ~= nil)
+        and tostring(songs[state.next_sel].f or "") or ""
+    local avoid = {}
+    for fn, v in pairs(recent_set) do
+        if v then avoid[fn] = true end
+    end
+    if prev_fn ~= "" then
+        avoid[prev_fn] = true
+    end
+    local idx, s = bridge.pick_random(songs, state.key, state.cur_fn, avoid, nil)
+    if idx == nil or type(s) ~= "table" then
+        state.next_sel = nil
+        state.next_fn = nil
+        state.next_png_path = nil
+        state.next_at = -1.0
+        return nil, nil
     end
     state.next_sel = idx
-    local s = songs[idx]
     local fn = tostring(s.f or "")
+    state.next_fn = (fn ~= "") and fn or nil
     if fn ~= "" then
         pcall(vise.storage.set, "next_request", fn)
     end
@@ -545,8 +607,88 @@ local function pick_next(now)
         state.next_png_path = nil
         state.next_at = -1.0
     end
-    local srow = songs[idx]
-    log_op("next", string.format("%s -> %s - %s", fn, tostring(srow.t or ""), tostring(srow.a or "")))
+    log_op("next", string.format("%s -> %s - %s", fn, tostring(s.t or ""), tostring(s.a or "")))
+    return idx, s
+end
+
+local function manual_cooldown_active(now)
+    local last = tonumber(bridge.last_manual_play_at) or -100.0
+    local cd = tonumber(bridge.MANUAL_COOLDOWN) or 5.0
+    return (now - last) < cd
+end
+
+local function arm_random_switch(now, reason, away)
+    local idx, s = pick_next(now)
+    if type(s) ~= "table" or tostring(s.f or "") == "" then
+        return false
+    end
+    local fn = tostring(s.f)
+    state.pending_random = {
+        fn = fn,
+        idx = idx,
+        key = (type(bridge.song_key) == "function") and bridge.song_key(s) or nil,
+        ckey = (type(bridge.song_cut_key) == "function") and bridge.song_cut_key(s) or nil,
+        started = now,
+        pushed = false,
+        pushed_at = 0.0,
+    }
+    log_op("station", string.format("arm random switch (%s, away=%.1fs) -> %s", tostring(reason), tonumber(away) or 0.0, fn))
+    return true
+end
+
+local function step_random_switch(now, dt_real)
+    -- 开局首次认出歌 1 秒后做一次随机换歌（避开插件字典序第 0 首固定开播）
+    if state.boot_random_at ~= nil and state.on_custom and not state.paused and now >= state.boot_random_at then
+        state.boot_random_at = nil
+        if state.pending_random == nil and not manual_cooldown_active(now) then
+            arm_random_switch(now, "boot", 0.0)
+        end
+    end
+    local pr = state.pending_random
+    if pr == nil or not state.on_custom then
+        return
+    end
+    if state.paused then
+        -- 暂停期间不计时（顺延开始时间和兜底发出时间）
+        pr.started = pr.started + dt_real
+        if pr.pushed_at and pr.pushed_at > 0 then
+            pr.pushed_at = pr.pushed_at + dt_real
+        end
+        return
+    end
+    local age = now - pr.started
+    -- 玩家刚在歌单手动点了歌 → 让位给手动点播，不抢播
+    if manual_cooldown_active(now) and age > 0.5 then
+        state.pending_random = nil
+        log_op("station", "random switch yielded to manual play")
+        return
+    end
+    -- 已切到目标歌（probe 已把 state.key 更新成目标且 t 归零在 1 秒内）→ 完成
+    local matched = (state.key ~= nil)
+        and ((pr.key ~= nil and state.key == pr.key) or (pr.ckey ~= nil and state.key == pr.ckey))
+    if matched and age >= 0.2 and (state.t or 0.0) < 1.0 then
+        state.pending_random = nil
+        log_op("station", string.format("random switch ok after %.2fs: %s", age, pr.fn))
+        return
+    end
+    -- 阶段 1（1.2s 内）靠插件切回换歌分支读 next_request（Cave B）；超时未换上走 play_request 兜底
+    if not pr.pushed and age >= 1.2 then
+        if type(bridge.push_play_request) == "function" and bridge.push_play_request(pr.fn) then
+            pr.pushed = true
+            pr.pushed_at = now
+            log_op("station", "random switch fallback push play_request -> " .. pr.fn)
+        else
+            -- lib 兜底模式没有点播队列：停止跟踪（next_request 已写好，留给后续正常切歌用）
+            state.pending_random = nil
+            return
+        end
+    end
+    -- 兜底发出后 4 秒仍未确认换上 → 放弃本轮（不无限重试），重排干净的 next_request 供后续正常切歌
+    if pr.pushed and (now - (pr.pushed_at or pr.started)) >= 4.0 then
+        state.pending_random = nil
+        log_op("station", "random switch timeout, stop retrying")
+        pick_next(now)
+    end
 end
 
 -- ---------------------------------------------------------------------------
@@ -686,6 +828,7 @@ local function probe_song()
     -- 换歌判定用「标签 id」（9900000+n）：id 变了 = 插件换了新歌（切到云电台时会换一首新歌从头播）→ t 归零；
     -- id 没变 = 还是同一首歌（脚本热重载后重新识别、或切走不足 3 秒插件没换歌）→ 保持 t 不动。
     -- 切回云电台时 on_tick 不再动 t，一切以「插件有没有真的换歌」为准。
+    local first_known = (state.key == nil)
     local same_song = (state.song_label ~= nil and found_id == state.song_label)
     state.key = key
     state.song_label = found_id
@@ -701,6 +844,9 @@ local function probe_song()
     end
     state.next_sel = nil
     pick_next(state.now or 0.0)
+    if first_known and state.boot_random_at == nil and state.pending_random == nil then
+        state.boot_random_at = (state.now or 0.0) + 1.0
+    end
     state.entry, state.entry_idx = lookup(key)
     if state.entry ~= nil then
         log_op("song", key .. " -> entry " .. tostring(state.entry_idx)
@@ -756,6 +902,19 @@ vise.on_tick(function(dt)
         end
         log_op("station", string.format("back on Custom after %.1fs away: waiting for song check", away))
         state.away_s = 0.0
+        -- 问题 1（玩家反馈：每次切回电台都是同一首 / 播了旧 next_request）：
+        -- 离开满 3 秒切回时立刻排一首「非当前 + 避开最近播放」的随机歌写 next_request（覆盖陈旧值），
+        -- 并挂 pending_random 在 probe 后核验：1.2s 没换上再经歌单脚本队列发 play_request 强制指定。
+        if away >= 3.0 and not state.paused and not manual_cooldown_active(now) and state.pending_random == nil then
+            arm_random_switch(now, "resume", away)
+        end
+    elseif not on_custom_now and state.on_custom then
+        -- 切离云电台：取消未完成的随机换歌跟踪，并把 next_request 刷成非当前歌的随机曲，
+        -- 避免下次切回时 Cave B 命中几小时前留下的旧 next_request。
+        state.pending_random = nil
+        if not manual_cooldown_active(now) then
+            pick_next(now)
+        end
     end
     if not on_custom_now and not state.paused then
         state.away_s = (state.away_s or 0.0) + dt_real
@@ -814,8 +973,8 @@ vise.on_tick(function(dt)
         log_op("toggle", cfg.show and "on" or "off")
     end
 
-    -- 歌词调整模式（手柄按键不够用的办法：长按 BACK 0.8s 进入/退出，模式里复用方向键 + LT/RT + B）：
-    --   DPAD 上/下/左/右 = 移动歌词（bottom / right），LT = 缩小、RT = 放大字号，B = 退出。
+    -- 歌词调整模式（长按 BACK 0.8s 进入/退出，前提：始终在电台界面即云电台 + 轮盘打开）：
+    --   右摇杆 = 移动歌词（比例调速、支持斜向），LT = 缩小、RT = 放大字号；松开轮盘/离开云电台自动退出，B 也可退出。
     --   进入时若歌词是关的，顺手打开（不然看不到调整效果）。
     --   ⚠ 模式中把 LT/RT 从「速度偏移」拿过来做字号（下面的偏移微调条件带 not state.adjust_on）。
     do
@@ -843,12 +1002,16 @@ vise.on_tick(function(dt)
                             cfg.show = true
                         end
                     end
+                    state.adj_acc_r = 0.0
+                    state.adj_acc_b = 0.0
+                    state.adj_font_key = nil
+                    state.adj_font_at = 0.0
                     log_op("adjust", (state.adjust_on and "on" or "off") .. " (hold BACK) " .. string.format(
                         "show=%s font=%.2f right=%.3f bottom=%.3f offset=%+.2f",
                         tostring(cfg.show), tonumber(cfg.font) or 0, tonumber(cfg.right) or 0,
                         tonumber(cfg.bottom) or 0, tonumber(cfg.offset) or 0))
                     pcall(vise.gameui.notice, "tip", "", state.adjust_on
-                        and "歌词调整：方向键移动 · LT 缩小 / RT 放大 · B 退出 · 晃左摇杆自动退出"
+                        and "歌词调整：右摇杆移动 · LT 缩小 / RT 放大 · 松开轮盘或按 B 退出"
                         or "歌词调整结束", nil, state.adjust_on and 6 or 2)
                 else
                     state.back_fired = true
@@ -862,6 +1025,20 @@ vise.on_tick(function(dt)
     end
 
     if state.adjust_on then
+        local function end_adjust(reason, msg)
+            state.adjust_on = false
+            state.adj_key = nil
+            state.adj_stick_s = 0.0
+            state.adj_acc_r = 0.0
+            state.adj_acc_b = 0.0
+            state.adj_font_key = nil
+            state.adj_font_at = 0.0
+            flush_cfg_step("adjust")
+            flush_cfg_step("adjust_font")
+            log_op("adjust", "off (" .. reason .. ")")
+            pcall(vise.gameui.notice, "tip", "", msg or "歌词调整结束", nil, 2)
+        end
+
         -- 屏蔽游戏控制（方向键/扳机在游戏里各有功能，不屏蔽会误触）
         -- ⚠ 第三参 true 才是禁用（false = 不禁用，2026-12-20 实机发现以前传 false 没生效）
         for _, h in ipairs(ADJUST_BLOCK) do
@@ -869,21 +1046,13 @@ vise.on_tick(function(dt)
         end
         local ok_exit, exit_b = pcall(vise.input.pad_just_pressed, "B")
         if ok_exit and exit_b then
-            state.adjust_on = false
-            state.adj_key = nil
-            state.adj_stick_s = 0.0
-            flush_cfg_step("adjust")
-            log_op("adjust", "off (B)")
-            pcall(vise.gameui.notice, "tip", "", "歌词调整结束", nil, 2)
-        elseif not state.on_custom then
-            -- 电台关了 / 切走：调整模式自动退出（调节歌词只在云电台有效）
-            state.adjust_on = false
-            state.adj_key = nil
-            state.adj_stick_s = 0.0
-            flush_cfg_step("adjust")
-            log_op("adjust", "off (radio not playing)")
+            end_adjust("B")
+        elseif not state.on_custom or not wheel_open() then
+            -- 改歌词前提：必须始终在电台界面（云电台 + 电台轮盘打开）。
+            -- 松开轮盘键 / 键盘左方向键、切出云电台等任何「不在电台界面」的情况都立即自动退出调整。
+            end_adjust("left radio interface", "已离开电台界面，歌词调整结束")
         else
-            -- 晃左摇杆累计几秒 → 自动退出调整模式（继续正常开车）
+            -- 晃左摇杆累计几秒 → 自动退出调整模式（兜底，防止手柄误拿时出不来）
             do
                 local okx, lx = pcall(vise.input.pad_axis, "LX")
                 local oky, ly = pcall(vise.input.pad_axis, "LY")
@@ -897,56 +1066,87 @@ vise.on_tick(function(dt)
                 end
             end
             if (state.adj_stick_s or 0.0) >= ADJUST_STICK_EXIT then
-                state.adjust_on = false
-                state.adj_key = nil
-                state.adj_stick_s = 0.0
-                flush_cfg_step("adjust")
-                log_op("adjust", "off (left stick)")
-                pcall(vise.gameui.notice, "tip", "", "歌词调整结束", nil, 2)
+                end_adjust("left stick")
             else
-            local ok_u, u = pcall(vise.input.pad_is_down, "DPAD_UP")
-            local ok_d, d = pcall(vise.input.pad_is_down, "DPAD_DOWN")
-            local ok_l, l = pcall(vise.input.pad_is_down, "DPAD_LEFT")
-            local ok_r, r = pcall(vise.input.pad_is_down, "DPAD_RIGHT")
-            local ok_t, lt = pcall(vise.input.pad_is_down, "LT")
-            local ok_rt, rt = pcall(vise.input.pad_is_down, "RT")
-            local key = nil
-            if ok_u and u then
-                key = "up"
-            elseif ok_d and d then
-                key = "down"
-            elseif ok_l and l then
-                key = "left"
-            elseif ok_r and r then
-                key = "right"
-            elseif ok_t and lt then
-                key = "lt"
-            elseif ok_rt and rt then
-                key = "rt"
-            end
-            if key ~= nil then
-                local fire = (key ~= state.adj_key) or (now - (state.adj_at or 0.0) >= ADJUST_REPEAT)
-                if fire and type(cfg.step) == "function" then
-                    state.adj_at = now
-                    if key == "up" then
-                        pcall(cfg.step, "bottom", -1)     -- 上移
-                    elseif key == "down" then
-                        pcall(cfg.step, "bottom", 1)      -- 下移
-                    elseif key == "left" then
-                        pcall(cfg.step, "right", 1)       -- 左移（右留白变大）
-                    elseif key == "right" then
-                        pcall(cfg.step, "right", -1)      -- 右移（右留白变小）
-                    elseif key == "lt" then
-                        pcall(cfg.step, "font", -1)       -- 缩小
-                    elseif key == "rt" then
-                        pcall(cfg.step, "font", 1)        -- 放大
+                -- 右摇杆移动歌词：连续模拟量比例调速（带死区消除后从 0 线性过渡），支持斜向同时移。
+                -- SDK 约定 pad_axis("RX"/"RY")：右推为正、上推为正。
+                --   上推 (ry>0) → bottom 减小 = 上移；下推 (ry<0) → bottom 增大 = 下移
+                --   右推 (rx>0) → right 减小 = 右移；左推 (rx<0) → right 增大 = 左移
+                local function pos_axis(axis_name)
+                    local ok, v = pcall(vise.input.pad_axis, axis_name)
+                    local raw_v = (ok and type(v) == "number") and v or 0.0
+                    local mag = math.abs(raw_v)
+                    if mag < ADJ_POS_DEAD then
+                        return 0.0
                     end
-                    log_cfg_step("adjust", key, now)
+                    local s = (mag - ADJ_POS_DEAD) / (1.0 - ADJ_POS_DEAD)
+                    if s > 1.0 then
+                        s = 1.0
+                    end
+                    return raw_v > 0 and s or -s
                 end
-            else
-                flush_cfg_step("adjust")
-            end
-                state.adj_key = key
+                local rx = pos_axis("RX")
+                local ry = pos_axis("RY")
+                local unit_b = tonumber(cfg.BOTTOM_STEP) or 0.01
+                local unit_r = tonumber(cfg.RIGHT_STEP) or 0.01
+                state.adj_acc_b = (state.adj_acc_b or 0.0) + (-ry) * ADJ_POS_SPEED * dt_real
+                state.adj_acc_r = (state.adj_acc_r or 0.0) + (-rx) * ADJ_POS_SPEED * dt_real
+                local log_parts = {}
+                local changed = false
+                for _ = 1, 8 do
+                    local did = false
+                    if state.adj_acc_b <= -unit_b then
+                        pcall(cfg.step, "bottom", -1)
+                        state.adj_acc_b = state.adj_acc_b + unit_b
+                        did = true
+                        log_parts[#log_parts + 1] = "up"
+                    elseif state.adj_acc_b >= unit_b then
+                        pcall(cfg.step, "bottom", 1)
+                        state.adj_acc_b = state.adj_acc_b - unit_b
+                        did = true
+                        log_parts[#log_parts + 1] = "down"
+                    end
+                    if state.adj_acc_r <= -unit_r then
+                        pcall(cfg.step, "right", -1)
+                        state.adj_acc_r = state.adj_acc_r + unit_r
+                        did = true
+                        log_parts[#log_parts + 1] = "right"
+                    elseif state.adj_acc_r >= unit_r then
+                        pcall(cfg.step, "right", 1)
+                        state.adj_acc_r = state.adj_acc_r - unit_r
+                        did = true
+                        log_parts[#log_parts + 1] = "left"
+                    end
+                    if not did then
+                        break
+                    end
+                    changed = true
+                end
+                if not changed then
+                    flush_cfg_step("adjust")
+                elseif #log_parts > 0 then
+                    log_cfg_step("adjust", log_parts[1], now)
+                end
+
+                -- LT / RT 缩放字号（保留原 0.12s 连续档位手感）
+                local ok_t, lt = pcall(vise.input.pad_is_down, "LT")
+                local ok_rt, rt = pcall(vise.input.pad_is_down, "RT")
+                local fkey = nil
+                if ok_t and lt then
+                    fkey = "lt"
+                elseif ok_rt and rt then
+                    fkey = "rt"
+                end
+                if fkey ~= nil then
+                    if fkey ~= state.adj_font_key or (now - (state.adj_font_at or 0.0)) >= ADJUST_REPEAT then
+                        state.adj_font_at = now
+                        pcall(cfg.step, "font", fkey == "lt" and -1 or 1)
+                        log_cfg_step("adjust_font", fkey, now)
+                    end
+                else
+                    flush_cfg_step("adjust_font")
+                end
+                state.adj_font_key = fkey
             end
         end
     end
@@ -1039,6 +1239,12 @@ vise.on_tick(function(dt)
     -- 热重载 / 首次识别后还没排下一首：补排一次（不等换歌）
     if state.on_custom and state.key ~= nil and state.next_sel == nil then
         pick_next(now)
+    end
+    -- 随机换歌跟踪（放在 probe_song 之后：用最新识别到的歌名判断是否已切到目标曲）
+    local ok_r, err_r = pcall(step_random_switch, now, dt_real)
+    if not ok_r then
+        state.pending_random = nil
+        log_once("rand", "random switch error: " .. tostring(err_r))
     end
 end)
 
@@ -1422,6 +1628,12 @@ local function draw_hints()
     if not state.on_custom or state.paused then
         return
     end
+    -- 问题 3（歌单页「设置」标签里的三档开关，1=全部开 / 2=仅轮盘内显示 / 3=全部关闭）：
+    -- hint_mode 由歌单脚本持久化并通过 bridge.hint_mode 共享；只门控提示卡绘制，不动歌词和切歌逻辑。
+    local wh = wheel_open()
+    if not bridge.hint_visible(bridge.hint_mode, wh) then
+        return
+    end
     local okv, sw, sh = pcall(vise.ui.viewport_size)
     if not okv or type(sw) ~= "number" or type(sh) ~= "number" or sw <= 0 or sh <= 0 then
         return
@@ -1432,7 +1644,7 @@ local function draw_hints()
     local block_h = (h + pad * 2) * 2 + gap
     local a = 1.0
     local top = 0.0
-    if wheel_open() then
+    if wh then
         -- 面板顶边按分辨率算（panel_top），提示块贴在面板上方留 1.2% 间距
         top = panel_top(sh) - sh * 0.012 - block_h
         if top < sh * 0.08 then
