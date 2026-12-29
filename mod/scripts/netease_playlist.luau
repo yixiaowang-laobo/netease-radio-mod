@@ -274,7 +274,7 @@ end
 
 local function page_title(tab)
     if tab ~= nil and tab.settings then
-        return tr("歌单 · 设置", "Playlist · Settings")
+        return tr("设置", "Settings")
     end
     if cjk_ok then
         return string.format("歌单（%d 首）  %d/%d 页", #tab.songs, tab.page, page_count(#tab.songs))

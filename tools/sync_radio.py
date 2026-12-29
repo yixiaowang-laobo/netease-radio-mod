@@ -1748,6 +1748,23 @@ CJK_CELL = 40              # 每个字在 40x40 格子里居中
 CJK_EM = 34                # PIL 渲染字号
 CJK_COLS = 51              # 51x51 = 2601 个格子（2040x2040 像素）
 CJK_UI_CHARS = "全部网易云酷狗本地歌单首页播放关闭上一页下下一页来源选择返回正在空未知暂无歌曲按确认操作列表加载中请稍候切换筛选左右翻页第共首"
+# 歌单页脚本里新增的界面文案（设置标签 / 三档提示说明等）都要进图集：直接收集脚本里所有非 ASCII 字符，
+# 免得以后改字又出现 ? 乱码（2026-12-28 设置标签乱码的根因就是静态表没跟上新文案）。
+CJK_UI_SOURCES = (os.path.join("mod", "scripts", "netease_playlist.luau"),)
+
+
+def _script_ui_chars():
+    out = set()
+    root = os.path.dirname(HERE)
+    for rel in CJK_UI_SOURCES:
+        try:
+            with open(os.path.join(root, rel), "r", encoding="utf-8", errors="replace") as f:
+                for ch in f.read():
+                    if ord(ch) > 127:
+                        out.add(ch)
+        except OSError:
+            pass
+    return out
 
 
 def _find_cjk_font():
@@ -1777,7 +1794,7 @@ def write_cjk_atlas(st):
         if not os.path.isdir(lib_dir):
             return 0
         tracks = (st or {}).get("tracks") or {}
-        chars = set(CJK_UI_CHARS)
+        chars = set(CJK_UI_CHARS) | _script_ui_chars()
         for _, it in tracks.items():
             it = it or {}
             for k in ("title", "artists"):
@@ -1841,6 +1858,26 @@ def write_cjk_atlas(st):
         return len(chars)
     except Exception:
         return 0
+
+
+def refresh_cjk_atlas_for_runner(runner):
+    """按 runner 现有歌池状态重生成中文字形图集（安装 / 升级后调用，补上新界面文案的字）。
+    不落盘状态、不改全局 STATE_PATH 之外的任何东西；失败返回 0（保留旧图集或退回英文界面）。"""
+    global STATE_PATH, READ_ONLY
+    old_path, old_ro = STATE_PATH, READ_ONLY
+    try:
+        music_dir = os.path.join(runner, "plugins", "gta6-custom-radio", "music")
+        set_state_dir(music_dir)
+        if os.path.basename(STATE_PATH) != STATE_NAME:
+            return 0
+        READ_ONLY = False
+        st = load_state()
+        return write_cjk_atlas(st)
+    except Exception:
+        return 0
+    finally:
+        STATE_PATH = old_path
+        READ_ONLY = old_ro
 
 
 def write_playlist_lib(st):

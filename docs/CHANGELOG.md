@@ -13,15 +13,16 @@
 
 ### 修复
 
-- 修复打开/切回云电台总是播同一首固定歌：Local Music 分支绕过 `radio.ini` 的 `shuffle=1`，且切回会消费残留 `next_request`；改由纯 Lua 选歌（`netease_lyrics` 写 `next_request` + `netease_radio_bridge` 队列经歌单脚本写 `play_request` 兜底），离开 ≥3 秒切回或开局约 1 秒后自动换随机新歌，避开最近播放（最多 60 首），切走 <3 秒切回保持原曲续播，手动点歌 5 秒冷却优先不被抢播；1.2s 未换上走一次队列兜底、4s 超时停止重试
+- 修复打开/切回云电台总是播同一首固定歌：Local Music 分支绕过 `radio.ini` 的 `shuffle=1`，且切回会消费残留 `next_request`；改由纯 Lua 选歌（`netease_lyrics` 写 `next_request` + `netease_radio_bridge` 队列经歌单脚本写 `play_request` 兜底），离开超过 1 秒切回或开局约 1 秒后自动换随机新歌，避开最近播放（最多 60 首），切走 <1 秒切回保持原曲续播，手动点歌 5 秒冷却优先不被抢播；1.2s 未换上走一次队列兜底、4s 超时停止重试；`localize_custom_radio.py` 补丁 18 只把恢复块 `comisd` 的操作数改指 .rdata 的 double 1.0（把原生 3 秒门槛降到 1 秒，3.0 常量本身不动）
+- 修复歌词空白（v2.5.3 起遗留）：单行小图模式下 `build_strip()` 的 `pages` 存前缀 `lyrics/<sid>`，`lyrics_pregen.py` 收尾清理把前缀当成真实文件名，导致所有 `lyrics/<sid>_l<row>.png` 被当成旧图清掉；新增 `used_png_names()` 展开单行文件名、`prune_unused_png()` 独立清理并补回归测试（只删未引用旧图与 `.tmp`）
 
 ### 新增
 
-- 游戏内歌单（START / F7）新增最后一个「设置 / Settings」标签页：三档控制「正在播放 / 下一首」提示卡——`1` 全部显示（默认）、`2` 仅轮盘内显示、`3` 全部关闭；持久化在歌单 `hint_mode`，立即生效且不影响歌词与切歌逻辑
+- 游戏内歌单（START / F7）新增最后一个「设置 / Settings」标签页：三档控制「正在播放 / 下一首」提示卡——`1` 全部显示（默认）、`2` 仅轮盘内显示、`3` 全部关闭；持久化在歌单 `hint_mode`，立即生效且不影响歌词与切歌逻辑；设置页标题改为「设置」左对齐，`sync_radio.write_cjk_atlas()` 改为把 `netease_playlist.luau` 全部非 ASCII 字符纳入中文字形图集并在 `install_mod.py` 安装后自动刷新（修复设置页标题/标签/说明乱码），补回归断言
 
 ### 改进
 
-- 手柄歌词调整模式改为右摇杆比例调速移动（死区 0.20、支持斜向），LT/RT 调字号；调整期间要求保持云电台 + 轮盘打开（`state.on_custom and wheel_open()`），松开轮盘或切出云电台立即经 `end_adjust` 退出并同时保存位置与字号，B/再长按 BACK 也可退出（原十字键移动与「松开左键不影响」逻辑移除）
+- 手柄歌词调整模式改为**左摇杆**比例调速移动（LX/LY，死区 0.20、支持斜向），LT/RT 调字号；进入仍需云电台 + 轮盘打开时长按 BACK 0.8s，进入后可松开轮盘；离开云电台 / 按 B / 再长按 BACK 经 `end_adjust` 退出并同时保存位置与字号。修复 B 退出无反应（`pad_just_pressed` 不触发，加 `pad_is_down` 上升沿兜底）、LT/RT 半按不响应（`pad_is_down` + `pad_axis > TRIGGER_ON(0.30)` 兜底）与 RT 到 1.60 上限无变化（`FONT_MAX` 1.60→2.00）；移除左摇杆晃动自动退出（左摇杆现在用于移动歌词）
 - 缓解开车一段时间后声音突然卡顿：`radio.ini` 默认 `world_genre=any` 改为 `none`（不再把周边车辆/店铺电台自动替换为云电台触发流重配，`game_sound=1` 保持默认；若仍卡顿可改 `game_sound=0` 对照）；重打 `gta6-custom-radio.asi`：Cave A 点播文件轮询限频 400ms→800ms、路径只解析一次并缓存、内部状态迁入首次 `VirtualAlloc` 的 8KB 私有堆块（不再占用插件 CRT `.bss`），Cave B `WIDEBUF` 栈缓冲移到 `rsp+0x660` 消除与 `READBUF` 的重叠
 
 ## v2.5.4 · 2026-12-25

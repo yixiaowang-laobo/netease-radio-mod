@@ -1747,8 +1747,16 @@ def test_luau_oplog_src():
     helper_seg = adj_seg[adj_seg.index('local function end_adjust('):adj_seg.index('    -- 屏蔽游戏控制')]
     check_true("lyrics 调整模式各退出分支经 end_adjust 统一 flush 最终档（含位置与字号）",
                'flush_cfg_step("adjust")' in helper_seg and 'flush_cfg_step("adjust_font")' in helper_seg
-               and 'end_adjust("B")' in adj_seg and 'left radio interface' in adj_seg and 'end_adjust("left stick")' in adj_seg
+               and 'end_adjust("B")' in adj_seg and 'end_adjust("left radio"' in adj_seg
+               and 'pos_axis("LX")' in adj_seg and 'pos_axis("LY")' in adj_seg
+               and 'pad_is_down, "B"' in adj_seg and 'trigger_down' in adj_seg
+               and 'ADJUST_STICK_EXIT' not in ly
                and adj_seg.count('state.adjust_on = false') == 1)
+    check_true("切回云电台换歌门槛已从 3 秒改为 1 秒",
+               "away >= 1.0" in ly and "away >= 3.0" not in ly)
+    check_true("歌单设置页标题是「设置」且脚本中文都进字形图集",
+               'return tr("设置", "Settings")' in pl
+               and all(ch in __import__("sync_radio")._script_ui_chars() for ch in "设置仅轮盘内显关闭档标签提示显示"))
     check_true("lyrics 所有歌曲统一默认提前量（LYRIC_LEAD）叠加在绘制时间上",
                "local LYRIC_LEAD = 0.25" in ly
                and "local t = state.t + LYRIC_LEAD + (tonumber(cfg.offset) or 0.0)" in ly)
@@ -3469,6 +3477,24 @@ def test_lyrics_line_strips_vram():
         st2 = {}
         L.build_strip(dl, "歌手", "歌名", rows, stats=st2, layout="line")
         check("第二次 build_strip 全部复用不重画", (st2.get("rendered", 0), st2.get("reused")), (0, 60))
+
+        # 3b. 回归：收尾清理旧图时不能误删单行小图（v2.5.3 起线上「歌词全空」根因）
+        used_l = L.used_png_names(info_l)
+        line_pngs = sorted(f for f in os.listdir(os.path.join(dl, "lyrics")) if f.endswith(".png"))
+        check("单行模式 used_png_names 覆盖全部 60 张 _l 小图",
+              (len(used_l), used_l == set(line_pngs)), (60, True))
+        check("页图模式 used_png_names 直接收 pages 里的 .png",
+              L.used_png_names(info_p), {os.path.basename(p) for p in info_p["pages"]})
+        lyr_d = os.path.join(dl, "lyrics")
+        stale = ["00000000000000000000_p0.png", "00000000000000000000_l0.png"]
+        for fn in stale:
+            open(os.path.join(lyr_d, fn), "wb").close()
+        open(os.path.join(lyr_d, "junk.png.123.tmp"), "wb").close()
+        pruned = L.prune_unused_png(lyr_d, used_l)
+        remain = sorted(f for f in os.listdir(lyr_d) if f.endswith(".png"))
+        check("清理只删未引用旧图、保留全部单行小图且清 tmp",
+              (pruned, remain == line_pngs,
+               os.path.exists(os.path.join(lyr_d, "junk.png.123.tmp"))), (2, True, False))
 
         # 4. write_library 写出 line_strips = 1 标记与分片
         lib_dir = os.path.join(dl, "lib")

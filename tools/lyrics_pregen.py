@@ -1273,6 +1273,53 @@ def build_strip(script_dir, artist, title, rows, stats=None, layout="line"):
     }
 
 
+def used_png_names(info):
+    """返回 build_strip 结果实际对应/引用的 PNG 文件名集合（basename）。
+
+    ⚠ 单行模式的 pages 存的是前缀（lyrics/<sid>，不带 .png），真实文件是
+    lyrics/<sid>_l<row>.png；页图模式的 pages 就直接是 .png。
+    收尾清理旧图时只能用本集合比对，不能只把 pages 的 basename 塞进去，
+    否则会把刚生成的单行小图全部当成旧图删光（v2.5.3 起的线上空歌词 bug）。
+    """
+    out = set()
+    if not isinstance(info, dict):
+        return out
+    for p in info.get("pages") or []:
+        b = os.path.basename(str(p))
+        if not b:
+            continue
+        if b.lower().endswith(".png"):
+            out.add(b)
+        else:
+            for ln in info.get("lines") or []:
+                try:
+                    out.add("%s_l%d.png" % (b, int(ln.get("r", 0))))
+                except (TypeError, ValueError, AttributeError):
+                    pass
+    return out
+
+
+def prune_unused_png(lyr_dir, used_png):
+    """删除歌词目录里未被本次歌词库引用的旧 PNG 和残留 .tmp，返回删掉的 PNG 张数。"""
+    pruned = 0
+    if not os.path.isdir(lyr_dir):
+        return pruned
+    used = used_png or set()
+    for fn in os.listdir(lyr_dir):
+        if fn.lower().endswith(".png") and fn not in used:
+            try:
+                os.remove(os.path.join(lyr_dir, fn))
+                pruned += 1
+            except OSError:
+                pass
+        elif fn.lower().endswith(".tmp"):
+            try:
+                os.remove(os.path.join(lyr_dir, fn))
+            except OSError:
+                pass
+    return pruned
+
+
 # ---------------------------------------------------------------------- 库模块（全歌打包）
 LIB_SHARD_SIZE = 120          # 每片多少首（约 100KB；分片按需 require，单模块不超 VISE 上限、也不占太多 VM 内存）
 LIB_SHARD_PREFIX = "netease_lyrics_s"
@@ -1766,8 +1813,7 @@ def pregen(runner_roots, quiet=False, refetch=None, workers=None):
             info["dur"] = float(s.get("dur") or 0.0)
             entries.append(info)
             idx = len(entries)  # Lua 数组从 1 开始
-            for p in info["pages"]:
-                used_png.add(os.path.basename(p))
+            used_png |= used_png_names(info)
             # 查表键：标签名（游戏里轮盘/卡片上显示的字）+ 文件名两套，再各自加截断后的写法
             key_sets = set()
             if s["tt"]:
@@ -1813,22 +1859,9 @@ def pregen(runner_roots, quiet=False, refetch=None, workers=None):
         with open(otmp, "w", encoding="utf-8", newline="\n") as f:
             f.write("\n".join(opl) + "\n")
         _replace_retry(otmp, opath)
-        # 清掉不再被引用的旧 PNG
+        # 清掉不再被引用的旧 PNG（used_png 已含单行模式 pages 前缀展开的 _l<row>.png）
         lyr_dir = os.path.join(script_dir, "lyrics")
-        pruned = 0
-        if os.path.isdir(lyr_dir):
-            for fn in os.listdir(lyr_dir):
-                if fn.lower().endswith(".png") and fn not in used_png:
-                    try:
-                        os.remove(os.path.join(lyr_dir, fn))
-                        pruned += 1
-                    except OSError:
-                        pass
-                elif fn.lower().endswith(".tmp"):
-                    try:
-                        os.remove(os.path.join(lyr_dir, fn))
-                    except OSError:
-                        pass
+        pruned = prune_unused_png(lyr_dir, used_png)
         total_songs += song_n
         with_lyrics += song_lyric
         summary.append((root, song_n, song_lyric, len(used_png), size, pruned, len(index)))

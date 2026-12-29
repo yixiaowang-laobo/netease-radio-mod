@@ -20,12 +20,13 @@ r"""GTA6 Custom Radio 插件补丁工具：菜单汉化 + 稳定性补丁（原�
   4. 稳定期 fresh 门限 80ms -> 400ms（cave；修偶现吞键）
   5. pause_row::install 入口 ret（撤暂停菜单「网络电台设置」入口，修设置串页）
   6. shuffle 键响应禁用（je→jmp）：控制面板「打开歌单 START」行借用 shuffle 绑定（radio.ini pad_shuffle=START）
-  7. 电台时钟续播禁用（jbe→jmp）：离开期间的电台时钟不再补进度（切回时的行为由补丁 11/13 接管：换新歌从头播）
+  7. 电台时钟续播禁用（jbe→jmp）：离开期间的电台时钟不再补进度（切回时的行为由补丁 11/13/18 接管：离开超过 1 秒再切回换新歌从头播）
   8. 快进快退禁用（seek_by 入口 ret）：LT/RT 与键盘 O/U 不再快进快退（LT/RT 改归歌词速度微调）
   9. （已撤销）控制面板隐藏「快进 / 快退」两行 —— 现在复用成「加快歌词 RT / 减慢歌词 LT」两行
  10. 歌曲进度条两端的 LT/RT 提示隐藏（fm::hud::triggers 两个实例化入口 ret）
  11. 恢复块 target 归零（需 radio.ini radio_clock=1；补丁 13 之后恢复块永远走「换下一首」，这条留作 length==0 兜底）
  12. （已撤销）取消恢复块「离开 >= 3 秒」门槛 —— 会导致换歌分支每轮循环重复进入、歌曲不停切换
+ 18. 恢复块「离开 >= 3 秒」门槛降到 1 秒：只把 `comisd` 比较的操作数改指向 .rdata 里的 double 1.0（不动 1.0/3.0 常量本身）
  13. 切到云电台时换一首新歌从头播：永远走「换下一首」分支（jb → NOP）+ 溢出量清零（shuffle=1 → 随机新歌）
  14. 自行车/头盔电台兼容：5 处读取 g_custom_live 改为 g_custom_here（轮盘控制面板 / 标题 / B·X 切歌 / 轮盘音量 / 歌名进度条）
  15. 游戏内歌单点歌：worker 主循环钩子读 scripts\.data\netease_playlist.json 的 play_request，
@@ -37,6 +38,7 @@ r"""GTA6 Custom Radio 插件补丁工具：菜单汉化 + 稳定性补丁（原�
 import argparse
 import hashlib
 import os
+import struct
 import shutil
 import sys
 
@@ -704,7 +706,8 @@ def apply_all(data):
     # 补丁 13：切到云电台时**换一首新歌从头播**（而不是把当前这首歌从头重播）。
     #   恢复块原本：target < length → seek(target)；target >= length（离开期间歌会播完）→ 走「换下一首」
     #   并按溢出秒数 seek 进新歌。补丁 11 把 target 归零后永远走 seek(0)（同一首从头播）。
-    #   现在改成永远走「换下一首」分支，并把溢出量清零 → 换歌 + 从 0 开始：
+    #   2026-12-28 补丁 18 再把恢复块「离开 >= 3 秒」门槛降到 1 秒（超过 1 秒切回就换新歌，不再播之前那首）。
+#   现在改成永远走「换下一首」分支，并把溢出量清零 → 换歌 + 从 0 开始：
     #     ① VA 0x180090c00 `72 77`(jb 0x180090c79；target < length 就去 seek) → 2× NOP，永远往下走；
     #     ② VA 0x180090c34 `44 0F 28 CE`(movaps xmm9, xmm6；xmm9 = 溢出秒数 adv - 剩余) →
     #        `45 0F 57 C9`(xorps xmm9, xmm9)，并把紧跟着的 VA 0x180090c38 `F2 44 0F 5C C8`
@@ -724,6 +727,19 @@ def apply_all(data):
         new[OVERFLOW_OFF:OVERFLOW_OFF + 4] = b"\x45\x0f\x57\xc9"
         new[OVERFLOW_OFF + 4:OVERFLOW_OFF + 9] = b"\x90" * 5
         next_on_resume = True
+    # 补丁 18（2026-12-28）：把恢复块「离开 >= 3 秒」门槛降到 1 秒。
+    #   VA 0x180090b2b `comisd xmm0, [rip+0xe2035]`（xmm0 = away_s，指向 .rdata 的 double 3.0）。
+    #   只把这条指令的 RIP 相对操作数改指向 .rdata 里已有的 double 1.0（rva 0x1742a0，文件 0x172ca0），
+    #   不改 3.0 常量本身（VA 0x180172b68 还被别处初始化引用）。
+    #   安全性：换完歌后 away_s=0 < 1.0，下一轮会走 0x180090cdb（清 away_s、was_playing=1），不会反复换歌。
+    AWAY_CMP_OFF = 0x8FF2B   # VA 0x180090b2b
+    AWAY_ONE_OFF = 0x172CA0  # rva 0x1742a0 的 double 1.0（只读表）
+    away_thresh_1s = False
+    if (bytes(new[AWAY_CMP_OFF:AWAY_CMP_OFF + 8]) == b"\x66\x0f\x2f\x05\x35\x20\x0e\x00"
+            and bytes(new[AWAY_ONE_OFF:AWAY_ONE_OFF + 8]) == struct.pack("<d", 1.0)):
+        _disp = 0x1742A0 - 0x90B33   # 相对下一条指令（VA 0x180090b33）的 rva
+        new[AWAY_CMP_OFF + 4:AWAY_CMP_OFF + 8] = struct.pack("<i", _disp)
+        away_thresh_1s = True
     # 补丁 14：自行车 / 头盔电台也按「云电台正在播」处理（面板 / B·X 切歌 / 轮盘音量 / 进度条）。
     #   现象（2026-12-17 实机）：骑自行车戴上头盔，轮盘选「云电台」歌在播、歌词正常，但
     #     ① 左下控制面板只有「音量加 / 音量减」（标题是「电台控制」而不是「云电台控制」）；
@@ -923,6 +939,7 @@ def apply_all(data):
     print("  进度条 LT/RT 提示隐藏: %d/2 处" % trig_disabled)
     print("  切到云电台从头播补丁: %s" % ("已应用（恢复块 target 归零；需 radio_clock=1）" if resume_restart else "未应用（字节不匹配/插件版本可能已变）"))
     print("  切到网易云换新歌从头播补丁: %s" % ("已应用（永远走换下一首分支 + 溢出量清零；随机新歌由 Lua next_request/play_request 指定）" if next_on_resume else "未应用（字节不匹配/插件版本可能已变）"))
+    print("  切回换歌门槛 3s→1s 补丁: %s" % ("已应用（comisd 操作数改指 double 1.0）" if away_thresh_1s else "未应用（字节不匹配/插件版本可能已变）"))
     print("  自行车/头盔电台兼容补丁: %d/5 处（轮盘面板/B·X 切歌/轮盘音量/进度条 改用 g_custom_here）" % bike_fixed)
     print("  选歌钩子补丁: %s" % ("已应用（钩子A 800ms 读 play_request → 私有堆块传递 → 钩子B 优先消费设 order_pos；空 files_ 不丢请求）" if pick_patched else "未应用（字节不匹配/插件版本可能已变）"))
     if fails:

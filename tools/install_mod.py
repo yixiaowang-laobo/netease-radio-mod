@@ -415,6 +415,14 @@ def main():
 
         install_to(d)
         print("[完成] 已部署 Mod 文件")
+        # 升级 / 安装后按现有歌池重建中文字形图集：新版界面文案若新增了汉字，旧图集缺字会显示成 ?
+        try:
+            import sync_radio as _sync_mod
+            _ncjk = _sync_mod.refresh_cjk_atlas_for_runner(d)
+            if _ncjk:
+                print("[部署] 中文字形图集已刷新（%d 字）" % _ncjk)
+        except Exception:
+            pass
 
         others[d] = other_plugins(d)
 

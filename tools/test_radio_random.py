@@ -1734,15 +1734,23 @@ H.advance(1.6, 0.05, "both") -- 等 1.5s timer 清空 play_request，也验证�
 assert(H.storages.netease_playlist.play_request == "", "play_request not cleared after 1.5s")
 assert(not H.logs_contain("random switch fallback push"), "repeated fallback pushes after switch succeeded")
 
--- 短切走 < 3 秒（1.2s）：不触发随机换歌，走原地续播 t += away
+-- 短切走 < 1 秒（0.6s）：不触发随机换歌，走原地续播 t += away
 H.advance(1.0, 0.05, "lyrics")
+H.logs = {}
+H.station = 0x55667788
+H.advance(0.6, 0.05, "lyrics")
+H.station = 0xF60CF1EA
+H.advance(0.5, 0.05, "lyrics")
+assert(not H.logs_contain("arm random switch (resume"), "short leave (<1s) must not arm random switch")
+assert(H.logs_contain("same song after"), "short leave (<1s) should keep same song and compensate t += away")
+
+-- 切走 1~3 秒（1.2s）：新阈值超过 1 秒就应随机换歌，不再续播原曲
 H.logs = {}
 H.station = 0x55667788
 H.advance(1.2, 0.05, "lyrics")
 H.station = 0xF60CF1EA
-H.advance(0.5, 0.05, "lyrics")
-assert(not H.logs_contain("arm random switch (resume"), "short leave (<3s) must not arm random switch")
-assert(H.logs_contain("same song after"), "short leave (<3s) should keep same song and compensate t += away")
+H.step_one(0.05, "lyrics")
+assert(H.logs_contain("arm random switch (resume"), "leave >1s must arm random switch (new 1s threshold)")
 
 -- 切回后一直不换歌 → 兜底 push 一次，再过 4s 超时放弃且绝不无限重试
 H.logs = {}
@@ -1875,7 +1883,7 @@ local last_idx = #page.tabs
 assert(last_idx >= 2)
 page.tab = last_idx
 H.step_one(0.05, "playlist")
-assert(page.title == "歌单 · 设置", "unexpected settings tab title: " .. tostring(page.title))
+assert(page.title == "设置", "unexpected settings tab title: " .. tostring(page.title))
 assert(type(page.extra_hints) == "table" and #page.extra_hints == 3)
 assert(page.extra_hints[1][1] == "left" and page.extra_hints[2][1] == "accept" and page.extra_hints[3][1] == "tab_left",
     "settings_hints must only use ui_kit-known icon keys 'left'/'accept'/'tab_left'")
@@ -1943,7 +1951,7 @@ bridge.hint_mode = 2
 H.pad_just["START"] = true
 H.step_one(0.05, "playlist")
 assert(H.UI.is_open(page), "reopen via START failed")
-assert(page.title == "歌单 · 设置", "reopened settings tab title wrong: " .. tostring(page.title))
+assert(page.title == "设置", "reopened settings tab title wrong: " .. tostring(page.title))
 list = page.tabs[last_idx].list
 assert(#list.rows == 1 and list.rows[1].kind == "choice")
 
@@ -1973,7 +1981,7 @@ H.step_one(0.05, "playlist")
 assert(H.UI.is_open(page))
 page.tab = #page.tabs
 H.step_one(0.05, "playlist")
-assert(page.title == "Playlist · Settings")
+assert(page.title == "Settings")
 local row = page.tabs[page.tab].list.rows[1]
 assert(row.kind == "choice" and #row.options == 3)
 assert(type(row.options[1]) == "string" and type(row.options[2]) == "string" and type(row.options[3]) == "string")

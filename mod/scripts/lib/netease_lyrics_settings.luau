@@ -35,7 +35,7 @@ M.KEY_RIGHT = "lyrics_right_frac"
 M.KEY_BOTTOM = "lyrics_bottom_frac"
 M.KEY_LAYOUT_VER = "lyrics_layout_ver"   -- 版式版本：3 = 默认底边 0.78（避开右下角载具信息卡，卡片顶约 0.80）
 
-M.FONT_MIN, M.FONT_MAX, M.FONT_STEP = 0.60, 1.60, 0.05
+M.FONT_MIN, M.FONT_MAX, M.FONT_STEP = 0.60, 2.00, 0.05
 M.RIGHT_MIN, M.RIGHT_MAX, M.RIGHT_STEP = 0.0, 0.50, 0.01
 M.BOTTOM_MIN, M.BOTTOM_MAX, M.BOTTOM_STEP = 0.50, 0.98, 0.01
 M.OFFSET_MIN, M.OFFSET_MAX, M.OFFSET_STEP = -4.0, 4.0, 0.1

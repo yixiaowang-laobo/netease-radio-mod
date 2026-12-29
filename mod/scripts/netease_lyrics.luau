@@ -12,12 +12,12 @@
 --   按「歌手 - 歌名」查 scripts/lib/netease_lyrics_index.luau（索引）+ netease_lyrics_sNN.luau（分片，按需 require）；
 --   歌名一变就重置计时，用 vise.time.clock()（墙钟/单调时钟，1:1 真实时间）画进度（不依赖任何后台进程）。
 --   进度同步：快进/快退已整体禁用（asi 补丁 seek_by 入口 ret），歌曲不会再被拖动；
---   **切到云电台（离开 >= 3 秒）时随机换一首新歌从头播**：asi 补丁 13 让恢复块走「换下一首」分支
+--   **切到云电台（离开 >= 1 秒）时随机换一首新歌从头播**：asi 补丁 13 让恢复块走「换下一首」分支
 --   并清零溢出量，具体随机选歌（避开最近播放）由本脚本纯 Lua 选曲（next_request + bridge 队列）完成，
 --   不再依赖 radio.ini shuffle=1（Local Music 分支绕过插件洗牌）。
 --   歌词不靠「切回那一刻」归零，而是靠 probe 认到的歌曲标签 id：id 变了 = 换了新歌 → t 归零；
---   id 没变 = 切走不足 3 秒、插件没换歌 → 保持 t（⚠ 不能在切回时无条件归零，否则会与歌曲错位）。
---   ⚠ 插件「离开 >= 3 秒」的门槛**不能去掉**：换歌分支不会把 was_playing 置 1，去掉门槛后
+--   id 没变 = 切走不足 1 秒、插件没换歌 → 保持 t（⚠ 不能在切回时无条件归零，否则会与歌曲错位）。
+--   ⚠ 插件「离开 >= 1 秒」的门槛**不能去掉**：换歌分支不会把 was_playing 置 1，去掉门槛后
 --   每轮 worker 循环都会再换一首 → 歌曲不停切换（vise.log 刷 custom-radio: next track）。
 --   游戏暂停（暂停菜单/加载/过场：MISC::GET_GAME_TIMER 在墙钟上停走超过 0.5s）时冻结计时。
 --   ⚠ 计时不要用 MISC::GET_GAME_TIMER：按住十字键左打开电台轮盘时游戏会减速（时间膨胀），
@@ -35,9 +35,9 @@
 -- 位置 / 大小：单独一个模块 `scripts/lib/netease_lyrics_settings.luau` 管（storage 持久化 +
 --   游戏「设置 → 显示（Display）标签页末尾」的「歌词」分区）；本脚本只读 cfg.font / cfg.right /
 --   cfg.bottom / cfg.offset / cfg.show。**没有 F8 面板**：大小和位置只在设置里调；
---   **手柄调整模式（2026-12-19，键位不够的解法）**：长按 BACK（View 键）0.8 秒进入/退出，
---   模式中右摇杆 = 移动歌词（推多少走多快，支持斜向），LT = 缩小、RT = 放大字号；
---   必须保持电台界面（云电台 + 电台轮盘打开）；松开轮盘/离开云电台立即自动退出调整。
+--   **手柄调整模式（2026-12-19，键位不够的解法）**：云电台 + 轮盘打开时长按 BACK（View 键）0.8 秒进入；
+--   模式中**左摇杆** = 移动歌词（推多少走多快，支持斜向），LT = 缩小、RT = 放大字号；
+--   进入后可松开轮盘（腾出左手用左摇杆），离开云电台 / 按 B / 再长按 BACK 退出并保存。
 --   模式中屏蔽游戏控制（ADJUST_BLOCK）并弹一条游戏通知提示；进入时歌词关着会自动打开。
 --   键盘只有 INSERT 一个键（开关歌词），不改字号/位置。
 --   字号只是缩放预渲染的 46px 长条 PNG，放大到 1.4 以上会略微发虚。
@@ -63,13 +63,12 @@ local MAX_DT = 5.0              -- 单帧最多按这么多秒累加（防挂起
 local KEY_REPEAT = 0.22         -- 按住 LT/RT 时每 0.22s 再调一档
 local ADJUST_HOLD = 0.8         -- 长按 BACK（View 键）这么久 = 进入/退出「歌词调整模式」
 local ADJUST_REPEAT = 0.12      -- 调整模式下按住 LT/RT 调字号时每 0.12s 走一档
-local ADJUST_STICK_EXIT = 3.0   -- 调整模式下晃动左摇杆累计这么久 = 自动退出调整模式（兜底；常规松开轮盘即退出）
-local ADJUST_STICK_ON = 0.45    -- 左摇杆超过这个幅度算「在动」（带一点滞回，避免抖）
-local ADJUST_STICK_OFF = 0.20   -- 低于这个幅度算回中（清累计）
-local ADJ_POS_DEAD = 0.20       -- 右摇杆移歌词的内层死区（小于该幅度视为回中，防手柄漂移误动）
-local ADJ_POS_SPEED = 0.24      -- 右摇杆推满时每秒钟移动的屏宽/屏高比例（推得越多移动越快，按比例平滑调速）
+local ADJ_POS_DEAD = 0.20       -- 左摇杆移歌词的内层死区（小于该幅度视为回中，防手柄漂移误动）
+local ADJ_POS_SPEED = 0.24      -- 左摇杆推满时每秒钟移动的屏宽/屏高比例（推得越多移动越快，按比例平滑调速）
+local TRIGGER_ON = 0.30         -- LT/RT 模拟量兜底阈值（pad_is_down 没报按下时，轴超过这个值也算按下）
 
--- 歌词调整模式里要屏蔽的游戏控制（照抄 ui_kit_game 的 BLOCK，去掉 move——模式中车还能开）。
+-- 歌词调整模式里要屏蔽的游戏控制（照抄 ui_kit_game 的 BLOCK，含 move：左摇杆现在用于移动歌词，
+-- 不屏蔽 MOVE_LR/MOVE_UD 的话车会跟着转向 / 人物会走动）。
 -- 方向键/扳机在游戏里各有功能（手机 / 电台轮盘 / 角色轮 / 车灯 / 攻击…），不屏蔽的话调歌词会误触。
 local ADJUST_BLOCK = {
     0x4CF871D0, -- phone
@@ -106,6 +105,7 @@ local ADJUST_BLOCK = {
     0x65D24C98, -- handbrake
     0x22E0F7E7, 0x9785CE13, -- radio
     0x889A626F, -- vehicle weapon
+    0x4D8FB4C1, 0xFDA83190, -- move（左摇杆移动歌词时防止车辆转向 / 人物移动）
 }
 
 -- 「位置 / 大小」设置单独一个模块：负责 storage 持久化 + 游戏「设置 → 显示」里的「歌词」分区。
@@ -190,13 +190,14 @@ local state = {
     font_dir = 0,       -- LT/RT 当前按住方向（-1 减慢 / +1 加快 / 0 无）
     font_at = 0.0,      -- 上次调 LT/RT 的时间（按住时按 KEY_REPEAT 重复）
     toggle_at = 0.0,    -- 上次开关歌词的时间（Y / INSERT 的 0.3s 防抖）
-    adjust_on = false,  -- 歌词调整模式（轮盘打开时长按 BACK 进入）：右摇杆移动、LT/RT 缩放字号、松开轮盘/B 退出
+    adjust_on = false,  -- 歌词调整模式（云电台+轮盘打开时长按 BACK 进入）：左摇杆移动、LT/RT 缩放字号、B/长按BACK/离开云电台退出
+    adj_b_down = false, -- 调整模式下 B 键上一帧是否按下（pad_just_pressed 不触发时的上升沿兜底）
     back_down = false,  -- BACK 当前是否按住
     back_at = 0.0,      -- BACK 这次按下的开始时间
     back_fired = false, -- 这次长按已经切换过模式（防止一直按住反复切）
     adj_at = 0.0,       -- 调整模式下上次走档的时间（按住重复）
     adj_key = nil,      -- 调整模式下当前按住的键（换键立刻走一档）
-    adj_stick_s = 0.0,  -- 调整模式下左摇杆累计晃动秒数（到 ADJUST_STICK_EXIT 自动退出）
+    adj_stick_s = 0.0,  -- 旧版左摇杆自动退出累计（保留字段兼容热重载）
     now = 0.0,          -- 本帧的 vise.time.clock（绘制下一首提示用）
     next_sel = nil,     -- 已排好的下一首在歌单库里的下标（nil = 还没排）
     next_png_path = nil, -- 「下一首：…」提示条 PNG（scripts/ 相对路径）
@@ -814,7 +815,7 @@ local function probe_song()
     end
     local key = (artist ~= "" and (artist .. " - " .. title)) or title
     if key == state.key then
-        -- 同一首歌：刚切回云电台（离开 <3 秒、插件没换歌，歌曲原地继续）→ 把离开秒数补进 t。
+        -- 同一首歌：刚切回云电台（离开 <1 秒、插件没换歌，歌曲原地继续）→ 把离开秒数补进 t。
         -- 插件 radio_clock=1：离开期间歌曲仍在「走」（位置照样前进），脚本切走时冻结了 t
         -- → 不补的话歌词会比歌慢「离开的秒数」（切回越快越明显）。
         local pend = state.pending_away or 0.0
@@ -826,7 +827,7 @@ local function probe_song()
         return
     end
     -- 换歌判定用「标签 id」（9900000+n）：id 变了 = 插件换了新歌（切到云电台时会换一首新歌从头播）→ t 归零；
-    -- id 没变 = 还是同一首歌（脚本热重载后重新识别、或切走不足 3 秒插件没换歌）→ 保持 t 不动。
+    -- id 没变 = 还是同一首歌（脚本热重载后重新识别、或切走不足 1 秒插件没换歌）→ 保持 t 不动。
     -- 切回云电台时 on_tick 不再动 t，一切以「插件有没有真的换歌」为准。
     local first_known = (state.key == nil)
     local same_song = (state.song_label ~= nil and found_id == state.song_label)
@@ -886,26 +887,26 @@ vise.on_tick(function(dt)
         dt_real = MAX_DT
     end
 
-    -- 电台切换检测：切到云电台时插件会换一首新歌从头播（asi 补丁 13；需离开 >= 3 秒才触发，
+    -- 电台切换检测：切到云电台时插件会换一首新歌从头播（asi 补丁 13；需离开 >= 1 秒才触发，
     -- 门槛是插件原生的，不能去掉——去掉后换歌分支每轮循环重复进入，歌曲会不停切换）。
     -- ⚠ 这里**不要**直接把 t 归零：到底换没换歌以 probe 认到的歌曲标签 id 为准
-    --   （id 变了 = 新歌从头播 → probe 里归零；id 没变 = 切走不足 3 秒、歌曲原地继续 →
+    --   （id 变了 = 新歌从头播 → probe 里归零；id 没变 = 切走不足 1 秒、歌曲原地继续 →
     --     plugin radio_clock=1 期间歌照走，probe 认到同一首后 t += away，否则歌词偏慢）。
     -- 不在云电台时冻结计时并累计 away 秒。
     local on_custom_now = station_hash() == CUSTOM_HASH
     if on_custom_now and not state.on_custom then
         local away = state.away_s or 0.0
         if away > 0.0 then
-            -- 先挂起：probe 认到「还是同一首歌」→ t += away（离开 <3 秒插件不换歌、歌曲原地继续，
+            -- 先挂起：probe 认到「还是同一首歌」→ t += away（离开 <1 秒插件不换歌、歌曲原地继续，
             -- 但 radio_clock=1 期间歌照走）；认到换歌 → t 归零（pending 一起清掉）。
             state.pending_away = (state.pending_away or 0.0) + away
         end
         log_op("station", string.format("back on Custom after %.1fs away: waiting for song check", away))
         state.away_s = 0.0
         -- 问题 1（玩家反馈：每次切回电台都是同一首 / 播了旧 next_request）：
-        -- 离开满 3 秒切回时立刻排一首「非当前 + 避开最近播放」的随机歌写 next_request（覆盖陈旧值），
+        -- 离开满 1 秒切回时立刻排一首「非当前 + 避开最近播放」的随机歌写 next_request（覆盖陈旧值），
         -- 并挂 pending_random 在 probe 后核验：1.2s 没换上再经歌单脚本队列发 play_request 强制指定。
-        if away >= 3.0 and not state.paused and not manual_cooldown_active(now) and state.pending_random == nil then
+        if away >= 1.0 and not state.paused and not manual_cooldown_active(now) and state.pending_random == nil then
             arm_random_switch(now, "resume", away)
         end
     elseif not on_custom_now and state.on_custom then
@@ -974,7 +975,7 @@ vise.on_tick(function(dt)
     end
 
     -- 歌词调整模式（长按 BACK 0.8s 进入/退出，前提：始终在电台界面即云电台 + 轮盘打开）：
-    --   右摇杆 = 移动歌词（比例调速、支持斜向），LT = 缩小、RT = 放大字号；松开轮盘/离开云电台自动退出，B 也可退出。
+    --   左摇杆 = 移动歌词（比例调速、支持斜向），LT = 缩小、RT = 放大字号；离开云电台 / B / 再长按 BACK 退出。
     --   进入时若歌词是关的，顺手打开（不然看不到调整效果）。
     --   ⚠ 模式中把 LT/RT 从「速度偏移」拿过来做字号（下面的偏移微调条件带 not state.adjust_on）。
     do
@@ -992,7 +993,7 @@ vise.on_tick(function(dt)
                 if allow then
                     state.adjust_on = not state.adjust_on
                     state.adj_key = nil
-                    state.adj_stick_s = 0.0
+                    state.adj_b_down = false
                     flush_cfg_step("adjust")
                     flush_cfg_step("offset")
                     if state.adjust_on and not cfg.show then
@@ -1011,7 +1012,7 @@ vise.on_tick(function(dt)
                         tostring(cfg.show), tonumber(cfg.font) or 0, tonumber(cfg.right) or 0,
                         tonumber(cfg.bottom) or 0, tonumber(cfg.offset) or 0))
                     pcall(vise.gameui.notice, "tip", "", state.adjust_on
-                        and "歌词调整：右摇杆移动 · LT 缩小 / RT 放大 · 松开轮盘或按 B 退出"
+                        and "歌词调整：左摇杆移动 · LT 缩小 / RT 放大 · 按 B 或离开云电台退出"
                         or "歌词调整结束", nil, state.adjust_on and 6 or 2)
                 else
                     state.back_fired = true
@@ -1033,6 +1034,7 @@ vise.on_tick(function(dt)
             state.adj_acc_b = 0.0
             state.adj_font_key = nil
             state.adj_font_at = 0.0
+            state.adj_b_down = false
             flush_cfg_step("adjust")
             flush_cfg_step("adjust_font")
             log_op("adjust", "off (" .. reason .. ")")
@@ -1044,110 +1046,107 @@ vise.on_tick(function(dt)
         for _, h in ipairs(ADJUST_BLOCK) do
             pcall(vise.native.call, "PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, h, true)
         end
+        -- B 退出：pad_just_pressed 在个别手柄/版本上不触发（2026-12-28 实机日志零 adjust off (B)），
+        -- 再加一层 pad_is_down 上升沿兜底，保证按 B 一定能退。
+        local ok_bd, bd = pcall(vise.input.pad_is_down, "B")
+        local b_down = ok_bd and bd == true
         local ok_exit, exit_b = pcall(vise.input.pad_just_pressed, "B")
-        if ok_exit and exit_b then
+        local b_edge = (ok_exit and exit_b == true) or (b_down and not state.adj_b_down)
+        state.adj_b_down = b_down
+        if b_edge then
             end_adjust("B")
-        elseif not state.on_custom or not wheel_open() then
-            -- 改歌词前提：必须始终在电台界面（云电台 + 电台轮盘打开）。
-            -- 松开轮盘键 / 键盘左方向键、切出云电台等任何「不在电台界面」的情况都立即自动退出调整。
-            end_adjust("left radio interface", "已离开电台界面，歌词调整结束")
+        elseif not state.on_custom then
+            -- 离开云电台（切到别的台 / 电台关闭）立即退出；松开电台轮盘不算离开（要用左摇杆移动歌词）
+            end_adjust("left radio", "已离开云电台，歌词调整结束")
         else
-            -- 晃左摇杆累计几秒 → 自动退出调整模式（兜底，防止手柄误拿时出不来）
-            do
-                local okx, lx = pcall(vise.input.pad_axis, "LX")
-                local oky, ly = pcall(vise.input.pad_axis, "LY")
-                local ax = (okx and type(lx) == "number") and math.abs(lx) or 0.0
-                local ay = (oky and type(ly) == "number") and math.abs(ly) or 0.0
-                local mag = math.max(ax, ay)
-                if mag >= ADJUST_STICK_ON then
-                    state.adj_stick_s = (state.adj_stick_s or 0.0) + dt_real
-                elseif mag <= ADJUST_STICK_OFF then
-                    state.adj_stick_s = 0.0
+            -- 左摇杆移动歌词：连续模拟量比例调速（带死区消除后从 0 线性过渡），支持斜向同时移。
+            -- SDK 约定 pad_axis("LX"/"LY")：右推为正、上推为正。
+            --   上推 (ly>0) → bottom 减小 = 上移；下推 (ly<0) → bottom 增大 = 下移
+            --   右推 (lx>0) → right 减小 = 右移；左推 (lx<0) → right 增大 = 左移
+            local function pos_axis(axis_name)
+                local ok, v = pcall(vise.input.pad_axis, axis_name)
+                local raw_v = (ok and type(v) == "number") and v or 0.0
+                local mag = math.abs(raw_v)
+                if mag < ADJ_POS_DEAD then
+                    return 0.0
                 end
+                local k = (mag - ADJ_POS_DEAD) / (1.0 - ADJ_POS_DEAD)
+                if k > 1.0 then
+                    k = 1.0
+                end
+                return raw_v > 0 and k or -k
             end
-            if (state.adj_stick_s or 0.0) >= ADJUST_STICK_EXIT then
-                end_adjust("left stick")
-            else
-                -- 右摇杆移动歌词：连续模拟量比例调速（带死区消除后从 0 线性过渡），支持斜向同时移。
-                -- SDK 约定 pad_axis("RX"/"RY")：右推为正、上推为正。
-                --   上推 (ry>0) → bottom 减小 = 上移；下推 (ry<0) → bottom 增大 = 下移
-                --   右推 (rx>0) → right 减小 = 右移；左推 (rx<0) → right 增大 = 左移
-                local function pos_axis(axis_name)
-                    local ok, v = pcall(vise.input.pad_axis, axis_name)
-                    local raw_v = (ok and type(v) == "number") and v or 0.0
-                    local mag = math.abs(raw_v)
-                    if mag < ADJ_POS_DEAD then
-                        return 0.0
-                    end
-                    local s = (mag - ADJ_POS_DEAD) / (1.0 - ADJ_POS_DEAD)
-                    if s > 1.0 then
-                        s = 1.0
-                    end
-                    return raw_v > 0 and s or -s
+            local lx = pos_axis("LX")
+            local ly = pos_axis("LY")
+            local unit_b = tonumber(cfg.BOTTOM_STEP) or 0.01
+            local unit_r = tonumber(cfg.RIGHT_STEP) or 0.01
+            state.adj_acc_b = (state.adj_acc_b or 0.0) + (-ly) * ADJ_POS_SPEED * dt_real
+            state.adj_acc_r = (state.adj_acc_r or 0.0) + (-lx) * ADJ_POS_SPEED * dt_real
+            local log_parts = {}
+            local changed = false
+            for _ = 1, 8 do
+                local did = false
+                if state.adj_acc_b <= -unit_b then
+                    pcall(cfg.step, "bottom", -1)
+                    state.adj_acc_b = state.adj_acc_b + unit_b
+                    did = true
+                    log_parts[#log_parts + 1] = "up"
+                elseif state.adj_acc_b >= unit_b then
+                    pcall(cfg.step, "bottom", 1)
+                    state.adj_acc_b = state.adj_acc_b - unit_b
+                    did = true
+                    log_parts[#log_parts + 1] = "down"
                 end
-                local rx = pos_axis("RX")
-                local ry = pos_axis("RY")
-                local unit_b = tonumber(cfg.BOTTOM_STEP) or 0.01
-                local unit_r = tonumber(cfg.RIGHT_STEP) or 0.01
-                state.adj_acc_b = (state.adj_acc_b or 0.0) + (-ry) * ADJ_POS_SPEED * dt_real
-                state.adj_acc_r = (state.adj_acc_r or 0.0) + (-rx) * ADJ_POS_SPEED * dt_real
-                local log_parts = {}
-                local changed = false
-                for _ = 1, 8 do
-                    local did = false
-                    if state.adj_acc_b <= -unit_b then
-                        pcall(cfg.step, "bottom", -1)
-                        state.adj_acc_b = state.adj_acc_b + unit_b
-                        did = true
-                        log_parts[#log_parts + 1] = "up"
-                    elseif state.adj_acc_b >= unit_b then
-                        pcall(cfg.step, "bottom", 1)
-                        state.adj_acc_b = state.adj_acc_b - unit_b
-                        did = true
-                        log_parts[#log_parts + 1] = "down"
-                    end
-                    if state.adj_acc_r <= -unit_r then
-                        pcall(cfg.step, "right", -1)
-                        state.adj_acc_r = state.adj_acc_r + unit_r
-                        did = true
-                        log_parts[#log_parts + 1] = "right"
-                    elseif state.adj_acc_r >= unit_r then
-                        pcall(cfg.step, "right", 1)
-                        state.adj_acc_r = state.adj_acc_r - unit_r
-                        did = true
-                        log_parts[#log_parts + 1] = "left"
-                    end
-                    if not did then
-                        break
-                    end
-                    changed = true
+                if state.adj_acc_r <= -unit_r then
+                    pcall(cfg.step, "right", -1)
+                    state.adj_acc_r = state.adj_acc_r + unit_r
+                    did = true
+                    log_parts[#log_parts + 1] = "right"
+                elseif state.adj_acc_r >= unit_r then
+                    pcall(cfg.step, "right", 1)
+                    state.adj_acc_r = state.adj_acc_r - unit_r
+                    did = true
+                    log_parts[#log_parts + 1] = "left"
                 end
-                if not changed then
-                    flush_cfg_step("adjust")
-                elseif #log_parts > 0 then
-                    log_cfg_step("adjust", log_parts[1], now)
+                if not did then
+                    break
                 end
+                changed = true
+            end
+            if not changed then
+                flush_cfg_step("adjust")
+            elseif #log_parts > 0 then
+                log_cfg_step("adjust", log_parts[1], now)
+            end
 
-                -- LT / RT 缩放字号（保留原 0.12s 连续档位手感）
-                local ok_t, lt = pcall(vise.input.pad_is_down, "LT")
-                local ok_rt, rt = pcall(vise.input.pad_is_down, "RT")
-                local fkey = nil
-                if ok_t and lt then
-                    fkey = "lt"
-                elseif ok_rt and rt then
-                    fkey = "rt"
+            -- LT / RT 缩放字号：pad_is_down（过了触发阈值）为主，pad_axis > 0.30 兜底（半按也能响应）；
+            -- 保留原 0.12s 连续档位手感。
+            local function trigger_down(btn)
+                local okt, down = pcall(vise.input.pad_is_down, btn)
+                if okt and down == true then
+                    return true
                 end
-                if fkey ~= nil then
-                    if fkey ~= state.adj_font_key or (now - (state.adj_font_at or 0.0)) >= ADJUST_REPEAT then
-                        state.adj_font_at = now
-                        pcall(cfg.step, "font", fkey == "lt" and -1 or 1)
-                        log_cfg_step("adjust_font", fkey, now)
-                    end
-                else
-                    flush_cfg_step("adjust_font")
-                end
-                state.adj_font_key = fkey
+                local oka, ax = pcall(vise.input.pad_axis, btn)
+                return oka and type(ax) == "number" and ax > TRIGGER_ON
             end
+            local lt = trigger_down("LT")
+            local rt = trigger_down("RT")
+            local fkey = nil
+            if lt then
+                fkey = "lt"
+            elseif rt then
+                fkey = "rt"
+            end
+            if fkey ~= nil then
+                if fkey ~= state.adj_font_key or (now - (state.adj_font_at or 0.0)) >= ADJUST_REPEAT then
+                    state.adj_font_at = now
+                    pcall(cfg.step, "font", fkey == "lt" and -1 or 1)
+                    log_cfg_step("adjust_font", fkey, now)
+                end
+            else
+                flush_cfg_step("adjust_font")
+            end
+            state.adj_font_key = fkey
         end
     end
 
